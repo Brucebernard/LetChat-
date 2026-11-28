@@ -90,14 +90,14 @@ function GlobalFlowKeyboardDock({
   return (
     <div className="fixed inset-x-0 bottom-0 z-[70] w-full flex flex-col bg-[#12121A]">
       {/* Live Field Preview Bar docked flush directly on top of keyboard (0px gap) */}
-      <div className="w-full px-2.5 py-1.5 bg-[#12121A] border-t border-white/15 flex items-center gap-2 text-white shrink-0">
+      <div className="w-full max-w-[560px] mx-auto px-2 py-1 bg-[#12121A] border-t border-white/15 flex items-center gap-2 text-white shrink-0">
         <div className="flex-1 min-w-0">
           {activeField.label && (
-            <p className="text-[9.5px] font-bold uppercase tracking-wider text-[#00E5FF] mb-0.5 truncate">
+            <p className="text-[9px] font-bold uppercase tracking-wider text-[#00E5FF] mb-0.5 truncate">
               {activeField.label}
             </p>
           )}
-          <div className="px-2.5 py-1 rounded-lg bg-white/[0.08] border border-[#7C3AED]/50 text-xs text-white min-h-[30px] max-h-12 overflow-y-auto whitespace-pre-wrap break-words flex items-center">
+          <div className="px-2.5 py-0.5 rounded-lg bg-white/[0.08] border border-[#7C3AED]/50 text-xs text-white min-h-[26px] max-h-10 overflow-y-auto whitespace-pre-wrap break-words flex items-center">
             {activeField.text.length === 0 ? (
               <span className="text-zinc-400">
                 <span className="inline-block w-[2px] h-3.5 bg-[#00E5FF] align-middle animate-pulse mr-1" />
@@ -118,7 +118,7 @@ function GlobalFlowKeyboardDock({
             activeField.onSubmit?.(activeField.text);
             onClose();
           }}
-          className="px-3 min-h-[30px] rounded-lg bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-xs font-bold shrink-0"
+          className="px-3 min-h-[28px] rounded-lg bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-xs font-bold shrink-0"
         >
           {activeField.sendLabel || 'Done'}
         </button>

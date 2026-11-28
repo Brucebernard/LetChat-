@@ -162,12 +162,21 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
         const rawList = resolvedMomentsRows;
         const missingIds = new Set<string>();
         const preNormalized = rawList.map((row) => {
-          const author = row.author
-            ? normalizeProfileRecord(row.author)
-            : row.user_id === profile.id
-              ? profile
-              : getCachedProfile(row.user_id) || undefined;
-          if (!author && row.user_id) {
+          let author: Profile | undefined;
+          if (row.user_id === profile.id) {
+            author = row.author
+              ? { ...normalizeProfileRecord(row.author), ...profile }
+              : profile;
+          } else if (row.author) {
+            author = normalizeProfileRecord(row.author);
+          } else {
+            author = getCachedProfile(row.user_id) || undefined;
+          }
+          const hasAuthorIdentity = Boolean(
+            author &&
+              (author.display_name || author.full_name || author.name || author.username)
+          );
+          if ((!author || !hasAuthorIdentity) && row.user_id && row.user_id !== profile.id) {
             missingIds.add(row.user_id);
           }
           return {
@@ -190,16 +199,15 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
             });
             setCachedProfiles(normalizedMissing);
             for (const m of preNormalized) {
-              if (!m.author && profMap.has(m.user_id)) {
+              if (profMap.has(m.user_id)) {
                 m.author = profMap.get(m.user_id);
               }
             }
           }
-        } else {
-          setCachedProfiles(
-            preNormalized.map((m) => m.author).filter((a): a is Profile => Boolean(a))
-          );
         }
+        setCachedProfiles(
+          preNormalized.map((m) => m.author).filter((a): a is Profile => Boolean(a))
+        );
 
         setMoments(preNormalized);
         setCachedMoments(preNormalized);
@@ -237,7 +245,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
     } finally {
       setLoading(false);
     }
-  }, [profile?.id]);
+  }, [profile]);
 
   useEffect(() => {
     loadAllMomentsData();
@@ -878,8 +886,10 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
               const isPaused = Boolean(pausedMap[m.id]);
               const cCount = commentCounts[m.id] || 0;
               const bursts = heartBursts[m.id] || [];
-              const creatorName = getDisplayName(m.author);
-              const creatorHandle = getUsernameHandle(m.author);
+              const authorProfile = m.author || (isOwn && profile ? profile : getCachedProfile(m.user_id) || undefined);
+              const creatorName = getDisplayName(authorProfile);
+              const creatorHandle = getUsernameHandle(authorProfile);
+              const creatorLabel = creatorName || creatorHandle;
               const parsedTags =
                 Array.isArray(m.hashtags) && m.hashtags.length > 0
                   ? m.hashtags
@@ -999,13 +1009,13 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                     <div className="relative mb-1">
                       <button
                         type="button"
-                        onClick={() => openUserProfile(m.author || { id: m.user_id }, 'moments')}
+                        onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
                         className="block rounded-full cursor-pointer"
-                        aria-label={`View ${creatorName || creatorHandle || 'creator'} profile`}
+                        aria-label={`View ${creatorLabel || 'creator'} profile`}
                       >
                         <ProfileAvatar
-                          profile={m.author}
-                          fallbackName={creatorName}
+                          profile={authorProfile}
+                          fallbackName={creatorLabel}
                           sizeClass="w-12 h-12 text-sm"
                           roundedClass="rounded-full"
                           ringClass="ring-2 ring-[#7C3AED]"
@@ -1103,43 +1113,50 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                     )}
                   </div>
 
-                  {/* Bottom Left Overlay: Photo + Name ✓ + @username + Follow button FIRST, Caption below */}
+                  {/* Bottom Left Overlay: Pic + Actual User Name ✓ + @username on top of Caption */}
                   <div
                     onClick={(e) => e.stopPropagation()}
                     className="absolute left-4 right-20 bottom-5 z-20 space-y-2"
                   >
                     <div className="flex items-center gap-2 flex-wrap">
-                      <button
-                        type="button"
-                        onClick={() => openUserProfile(m.author || { id: m.user_id }, 'moments')}
-                        className="inline-flex items-center gap-2 text-left hover:opacity-90 max-w-full"
-                      >
-                        <ProfileAvatar
-                          profile={m.author}
-                          fallbackName={creatorName || creatorHandle || 'Creator'}
-                          sizeClass="w-9 h-9 text-xs"
-                          roundedClass="rounded-full"
-                          ringClass="ring-2 ring-[#7C3AED]/80"
-                          badgeSize={11}
-                        />
-                        <div className="min-w-0 leading-tight">
+                      <div className="inline-flex items-center gap-2 max-w-full">
+                        <button
+                          type="button"
+                          onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
+                          className="shrink-0 rounded-full hover:opacity-90 active:scale-95 transition cursor-pointer"
+                          aria-label={`View ${creatorLabel || 'creator'} profile`}
+                        >
+                          <ProfileAvatar
+                            profile={authorProfile}
+                            fallbackName={creatorLabel}
+                            sizeClass="w-10 h-10 text-xs"
+                            roundedClass="rounded-full"
+                            ringClass="ring-2 ring-[#7C3AED]"
+                            badgeSize={12}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
+                          className="min-w-0 leading-tight text-left hover:opacity-90 cursor-pointer"
+                        >
                           <div className="flex items-center gap-1">
                             <span className="font-extrabold text-sm text-white drop-shadow truncate">
-                              {creatorName || creatorHandle}
+                              {creatorLabel}
                             </span>
                             <VerifiedNameBadge
-                              isVerified={m.author?.is_verified}
-                              username={m.author?.username}
+                              isVerified={authorProfile?.is_verified}
+                              username={authorProfile?.username}
                               size={14}
                             />
                           </div>
-                          {creatorHandle && creatorHandle !== creatorName && (
+                          {creatorHandle && creatorHandle !== creatorLabel && (
                             <p className="text-[11px] font-semibold text-[#00E5FF] drop-shadow truncate">
                               {creatorHandle}
                             </p>
                           )}
-                        </div>
-                      </button>
+                        </button>
+                      </div>
 
                       {!isOwn && (
                         <button
@@ -1172,7 +1189,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                       {!isOwn && (
                         <button
                           type="button"
-                          onClick={() => handleTogglePinCreator(m.user_id, creatorName || creatorHandle)}
+                          onClick={() => handleTogglePinCreator(m.user_id, creatorLabel)}
                           className={`px-2 py-0.5 rounded-full text-[10px] font-bold flex items-center gap-1 border transition ${
                             pinnedAccountIds.includes(m.user_id)
                               ? 'bg-[#7C3AED]/85 border-[#00E5FF]/60 text-white'

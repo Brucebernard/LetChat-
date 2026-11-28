@@ -667,14 +667,19 @@ export default function LetChatKeyboard({
   const isUpper = shiftMode !== 'off';
   const hasText = allowEmptySend || text.trim().length > 0;
   const keyHeightClass = isMini
-    ? 'h-[26px] sm:h-[30px] rounded-[5px] text-[12px]'
-    : 'h-[29px] sm:h-[33px] rounded-[5px] text-[13px]';
+    ? 'h-[24px] sm:h-[26px] rounded-[5px] text-[12px]'
+    : 'h-[27px] sm:h-[29px] rounded-[6px] text-[13px]';
+  const isUtilityPanel = mode === 'emoji' || mode === 'gif' || mode === 'settings';
 
   return (
     <div
       className={`relative z-30 select-none w-full ${
-        isMini ? 'h-[164px] sm:h-[184px]' : 'h-[184px] sm:h-[206px]'
-      } flex flex-col justify-between overflow-hidden rounded-none shrink-0 pb-[env(safe-area-inset-bottom)] shadow-[0_-4px_18px_rgba(0,0,0,0.22)] transition-all duration-150 ${themeStyles.shell}`}
+        isUtilityPanel
+          ? isMini
+            ? 'h-[140px] sm:h-[150px]'
+            : 'h-[152px] sm:h-[164px]'
+          : 'h-auto'
+      } flex flex-col justify-between overflow-hidden rounded-none shrink-0 pb-[env(safe-area-inset-bottom)] shadow-[0_-4px_16px_rgba(0,0,0,0.22)] transition-all duration-150 ${themeStyles.shell}`}
       onContextMenu={(e) => e.preventDefault()}
     >
       {/* Kente Woven Accent Strip for Ghana theme */}
@@ -686,7 +691,7 @@ export default function LetChatKeyboard({
         </div>
       )}
 
-      <div className="w-full h-full flex-1 flex flex-col justify-between min-h-0">
+      <div className="w-full max-w-[560px] mx-auto flex-1 flex flex-col justify-between min-h-0">
         {/* Top Utility Toolbar: Single horizontally scrollable row with full labels + pinned Settings/Hide */}
         <div className="flex items-center gap-1 px-1.5 pt-1 pb-0.5 shrink-0 min-w-0">
           <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar pr-1">
@@ -976,7 +981,7 @@ export default function LetChatKeyboard({
 
         {/* Main Letters / Symbols Keyboard */}
         {(mode === 'abc' || mode === '123') && (
-          <div className="flex-1 flex flex-col justify-end px-1 pb-1 space-y-[3px] relative min-h-0">
+          <div className="flex flex-col justify-end px-1 pt-0.5 pb-1 space-y-[3px] relative">
             {/* Accent Popup Overlay */}
             {accentPopup && (
               <div className="px-2 pb-0.5 flex justify-center">
@@ -1045,7 +1050,7 @@ export default function LetChatKeyboard({
             {mode === 'abc' ? (
               <>
                 {/* Row 1: Q W E R T Y U I O P */}
-                <div className="grid grid-cols-10 gap-1">
+                <div className="grid grid-cols-10 gap-[3px]">
                   {LETTER_ROWS[0].map((k) => {
                     const char = isUpper ? k.toUpperCase() : k;
                     const glow = activeKey === k;
@@ -1069,7 +1074,7 @@ export default function LetChatKeyboard({
                 </div>
 
                 {/* Row 2: A S D F G H J K L */}
-                <div className="px-3.5 grid grid-cols-9 gap-1">
+                <div className="px-3 grid grid-cols-9 gap-[3px]">
                   {LETTER_ROWS[1].map((k) => {
                     const char = isUpper ? k.toUpperCase() : k;
                     const glow = activeKey === k;
@@ -1093,11 +1098,11 @@ export default function LetChatKeyboard({
                 </div>
 
                 {/* Row 3: Shift | Z X C V B N M | Backspace */}
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-[3px]">
                   <button
                     type="button"
                     onClick={handleShiftPress}
-                    className={`w-[13%] ${keyHeightClass} flex items-center justify-center transition ${
+                    className={`w-[12.5%] ${keyHeightClass} flex items-center justify-center transition ${
                       shiftMode === 'caps'
                         ? 'bg-gradient-to-r from-purple-500 to-pink-500 text-white'
                         : shiftMode === 'once'
@@ -1107,9 +1112,9 @@ export default function LetChatKeyboard({
                     aria-label="Shift"
                     title="Tap for Shift, double-tap for Caps Lock"
                   >
-                    {shiftMode === 'caps' ? <ArrowBigUpDash size={17} /> : <ArrowBigUp size={17} />}
+                    {shiftMode === 'caps' ? <ArrowBigUpDash size={15} /> : <ArrowBigUp size={15} />}
                   </button>
-                  <div className="flex-1 grid grid-cols-7 gap-1">
+                  <div className="flex-1 grid grid-cols-7 gap-[3px]">
                     {LETTER_ROWS[2].map((k) => {
                       const char = isUpper ? k.toUpperCase() : k;
                       const glow = activeKey === k;
@@ -1137,20 +1142,20 @@ export default function LetChatKeyboard({
                     onPointerUp={endBackspacePress}
                     onPointerCancel={cancelBackspaceHold}
                     onPointerLeave={cancelBackspaceHold}
-                    className={`w-[13%] ${keyHeightClass} flex items-center justify-center transition ${
+                    className={`w-[12.5%] ${keyHeightClass} flex items-center justify-center transition ${
                       activeKey === 'backspace' ? themeStyles.activeGlow : themeStyles.fnKey
                     }`}
                     aria-label="Backspace (hold to delete word)"
                     title="Tap to delete, hold to delete word"
                   >
-                    <Delete size={16} />
+                    <Delete size={14} />
                   </button>
                 </div>
               </>
             ) : (
               <>
                 {/* 123 / Symbols Row 1 */}
-                <div className="grid grid-cols-10 gap-1">
+                <div className="grid grid-cols-10 gap-[3px]">
                   {SYMBOL_ROWS[0].map((k) => (
                     <button
                       key={k}
@@ -1169,7 +1174,7 @@ export default function LetChatKeyboard({
                 </div>
 
                 {/* 123 / Symbols Row 2 */}
-                <div className="grid grid-cols-10 gap-1">
+                <div className="grid grid-cols-10 gap-[3px]">
                   {SYMBOL_ROWS[1].map((k) => (
                     <button
                       key={k}
@@ -1188,8 +1193,8 @@ export default function LetChatKeyboard({
                 </div>
 
                 {/* 123 / Symbols Row 3 */}
-                <div className="flex items-center gap-1">
-                  <div className="flex-1 grid grid-cols-9 gap-1">
+                <div className="flex items-center gap-[3px]">
+                  <div className="flex-1 grid grid-cols-9 gap-[3px]">
                     {SYMBOL_ROWS[2].map((k) => (
                       <button
                         key={k}
@@ -1212,19 +1217,19 @@ export default function LetChatKeyboard({
                     onPointerUp={endBackspacePress}
                     onPointerCancel={cancelBackspaceHold}
                     onPointerLeave={cancelBackspaceHold}
-                    className={`w-[13%] ${keyHeightClass} flex items-center justify-center transition ${
+                    className={`w-[12.5%] ${keyHeightClass} flex items-center justify-center transition ${
                       activeKey === 'backspace' ? themeStyles.activeGlow : themeStyles.fnKey
                     }`}
                     aria-label="Backspace"
                   >
-                    <Delete size={16} />
+                    <Delete size={14} />
                   </button>
                 </div>
               </>
             )}
 
             {/* Bottom Bar: [123/ABC] [Emoji] [Space - Swipe Cursor] [ . ] [Send Gradient] */}
-            <div className="flex items-center gap-1 pt-0.5">
+            <div className="flex items-center gap-[3px] pt-0.5">
               <button
                 type="button"
                 onClick={() => {

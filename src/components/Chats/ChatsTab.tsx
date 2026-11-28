@@ -481,19 +481,9 @@ export default function ChatsTab({
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
-              {/* Tap Name -> Open Profile Details */}
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (item.peer?.id) {
-                    openUserProfile(item.peer, 'details');
-                  }
-                }}
-                className="font-bold text-sm text-white truncate hover:text-[#00E5FF] transition text-left"
-              >
+              <span className="font-bold text-sm text-white truncate">
                 {item.title}
-              </button>
+              </span>
               <VerifiedNameBadge
                 isVerified={item.peer?.is_verified}
                 username={item.peer?.username}
@@ -775,7 +765,7 @@ export default function ChatsTab({
       </div>
 
       <div
-        className={`flex-1 h-full ${
+        className={`flex-1 min-w-0 min-h-0 h-full ${
           activeChat ? 'block' : 'hidden lg:flex lg:items-center lg:justify-center'
         }`}
       >

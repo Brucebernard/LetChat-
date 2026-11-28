@@ -466,31 +466,64 @@ export function CreateMomentModal({
         .select('*, author:profiles(*)')
         .single();
 
-      // Graceful fallback if Supabase schema doesn't yet have new optional columns
-      if (error && (error.code === '42703' || error.code === 'PGRST204')) {
-        const fallbackPayload = {
-          user_id: profile.id,
-          caption: cleanCaption,
-          text: cleanCaption,
-          media_url: uploadedUrl,
-          video_url: mediaType === 'video' ? uploadedUrl : null,
-          image_url: mediaType === 'image' ? uploadedUrl : null,
-          category,
-          likes_count: 0,
-        };
+      // Graceful fallback if Supabase schema lacks optional columns or FK join cache
+      if (error) {
+        const isSchemaColErr = error.code === '42703' || error.code === 'PGRST204';
+        const fallbackPayload = isSchemaColErr
+          ? {
+              user_id: profile.id,
+              caption: cleanCaption,
+              text: cleanCaption,
+              media_url: uploadedUrl,
+              video_url: mediaType === 'video' ? uploadedUrl : null,
+              image_url: mediaType === 'image' ? uploadedUrl : null,
+              category,
+              likes_count: 0,
+            }
+          : fullPayload;
+
         const retry = await supabase
           .from('moments')
           .insert(fallbackPayload)
-          .select('*, author:profiles(*)')
+          .select('*')
           .single();
-        data = retry.data;
-        error = retry.error;
+        if (!retry.error && retry.data) {
+          data = retry.data;
+          error = null;
+        } else if (!isSchemaColErr && retry.error) {
+          const minimalPayload = {
+            user_id: profile.id,
+            caption: cleanCaption,
+            text: cleanCaption,
+            media_url: uploadedUrl,
+            video_url: mediaType === 'video' ? uploadedUrl : null,
+            image_url: mediaType === 'image' ? uploadedUrl : null,
+            category,
+            likes_count: 0,
+          };
+          const retryMinimal = await supabase
+            .from('moments')
+            .insert(minimalPayload)
+            .select('*')
+            .single();
+          data = retryMinimal.data;
+          error = retryMinimal.error;
+        } else {
+          data = retry.data;
+          error = retry.error;
+        }
       }
 
       if (error || !data) {
         showToast(error?.message || 'Failed to publish Moment', 'error');
         return;
       }
+
+      const publishedRow = data as unknown as MomentItem;
+      const hydratedMoment: MomentItem = {
+        ...publishedRow,
+        author: publishedRow.author || profile,
+      };
 
       // Remove from drafts if published from a draft
       if (initialDraft?.id) {
@@ -501,7 +534,7 @@ export function CreateMomentModal({
       }
 
       showToast('Moment posted!', 'success');
-      onPublished(data as unknown as MomentItem);
+      onPublished(hydratedMoment);
       onClose();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Upload failed', 'error');

@@ -284,7 +284,8 @@ export default function FriendsModal({
                       <button
                         type="button"
                         onClick={() => openUserProfile(friend, 'details')}
-                        className="flex items-center gap-3 min-w-0 flex-1 text-left hover:opacity-90"
+                        className="shrink-0 rounded-2xl hover:opacity-90"
+                        aria-label={`View ${friendName} profile`}
                       >
                         <ProfileAvatar
                           profile={friend}
@@ -293,17 +294,28 @@ export default function FriendsModal({
                           roundedClass="rounded-2xl"
                           badgeSize={13}
                         />
-                        <div className="min-w-0 flex-1">
-                          <p className="font-bold text-sm text-white truncate flex items-center gap-1">
-                            <span className="truncate">{friendName}</span>
-                            <VerifiedNameBadge
-                              isVerified={friend.is_verified}
-                              username={friend.username}
-                              size={13}
-                            />
-                          </p>
-                          <p className="text-xs text-[#00E5FF] truncate">{friendHandle}</p>
-                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onOpenChat) {
+                            onClose();
+                            onOpenChat(friend);
+                          } else {
+                            openUserProfile(friend, 'details');
+                          }
+                        }}
+                        className="min-w-0 flex-1 text-left hover:opacity-90"
+                      >
+                        <p className="font-bold text-sm text-white truncate flex items-center gap-1">
+                          <span className="truncate">{friendName}</span>
+                          <VerifiedNameBadge
+                            isVerified={friend.is_verified}
+                            username={friend.username}
+                            size={13}
+                          />
+                        </p>
+                        <p className="text-xs text-[#00E5FF] truncate">{friendHandle}</p>
                       </button>
                       <div className="flex items-center gap-1.5 shrink-0">
                         {onStartCall && (

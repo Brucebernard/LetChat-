@@ -118,18 +118,59 @@ export default function App() {
             setCachedChats(profile.id, items);
           })(),
           (async () => {
-            const { data: momentsRows } = await supabase
+            let { data: momentsRows, error: mErr } = await supabase
               .from('moments')
               .select('*, author:profiles(*)')
               .order('created_at', { ascending: false })
               .limit(30);
+            if (mErr) {
+              const fb = await supabase
+                .from('moments')
+                .select('*')
+                .order('created_at', { ascending: false })
+                .limit(30);
+              momentsRows = fb.data;
+            }
             if (cancelled || !momentsRows) return;
-            const normalized = (momentsRows as Array<MomentItem & { author?: Record<string, unknown> | null }>).map(
-              (row) => ({
+            const missingIds = new Set<string>();
+            const normalized = (
+              momentsRows as Array<MomentItem & { author?: Record<string, unknown> | null }>
+            ).map((row) => {
+              const author =
+                row.user_id === profile.id
+                  ? row.author
+                    ? { ...normalizeProfileRecord(row.author), ...profile }
+                    : profile
+                  : row.author
+                    ? normalizeProfileRecord(row.author)
+                    : undefined;
+              if (
+                (!author || !(author.display_name || author.full_name || author.name || author.username)) &&
+                row.user_id
+              ) {
+                missingIds.add(row.user_id);
+              }
+              return {
                 ...row,
-                author: row.author ? normalizeProfileRecord(row.author) : undefined,
-              })
-            );
+                author,
+              };
+            });
+            if (missingIds.size > 0) {
+              const { data: profRows } = await supabase
+                .from('profiles')
+                .select('*')
+                .in('id', Array.from(missingIds));
+              if (!cancelled && profRows) {
+                const profMap = new Map<string, Profile>();
+                for (const rawP of profRows as Record<string, unknown>[]) {
+                  const np = normalizeProfileRecord(rawP);
+                  profMap.set(np.id, np);
+                }
+                for (const m of normalized) {
+                  if (profMap.has(m.user_id)) m.author = profMap.get(m.user_id);
+                }
+              }
+            }
             setCachedProfiles(normalized.map((m) => m.author).filter((a): a is Profile => Boolean(a)));
             setCachedMoments(normalized);
           })(),
@@ -452,7 +493,7 @@ export default function App() {
           )}
 
           {/* Main Content */}
-          <main className="flex-1 overflow-hidden">
+          <main className="flex-1 min-h-0 overflow-hidden">
             {activeTab === 'Chats' && (
               <ChatsTab
                 onStartCall={startCall}
@@ -479,6 +520,11 @@ export default function App() {
             {activeTab === 'Profile' && (
               <ProfileTab
                 onOpenAdmin={openAdmin}
+                onOpenMoments={() => {
+                  setActiveTab('Moments');
+                  setIsDetailOpen(false);
+                  setShowBottomTabs(true);
+                }}
                 onDetailViewChange={(isDetail) => setShowBottomTabs(!isDetail)}
               />
             )}
