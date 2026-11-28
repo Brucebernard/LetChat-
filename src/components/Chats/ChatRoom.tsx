@@ -24,16 +24,21 @@ import {
   Palette,
   Search,
   UserCheck,
-  Sparkles,
+  Pencil,
+  Copy,
+  Ban,
+  Send,
 } from 'lucide-react';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
 import { useToast } from '../../context/ToastContext';
+import { useUserProfile } from '../../context/UserProfileContext';
 import {
   compressImage,
   compressVideoTo720p,
+  copyToClipboard,
   detectFlaggedContent,
   formatBytes,
   formatDuration,
@@ -42,7 +47,9 @@ import {
   isUserOnline,
 } from '../../utils/mediaUtils';
 import {
+  canEditMessageWithinWindow,
   deleteCompatibleMessage,
+  editCompatibleMessage,
   fetchConversationMessages,
   getDmChatId,
   insertCompatibleMessage,
@@ -64,7 +71,6 @@ import {
   setCachedMessages,
 } from '../../utils/appCache';
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
-import FlowAiChatModal from '../AI/FlowAiChatModal';
 import { WeChatHoldToRecordButton, VoiceNotePlayer } from '../Voice/WeChatVoiceBar';
 import StickerPicker from '../Stickers/StickerPicker';
 import ReportModal from '../Modals/ReportModal';
@@ -88,6 +94,12 @@ import {
   loadMessageDraft,
   saveMessageDraft,
 } from '../../utils/draftStorage';
+import {
+  ChatUserPrefs,
+  getChatPrefs,
+  markDeletedForMe,
+  toggleBlockUser,
+} from '../../utils/chatPrefsStorage';
 
 const QUICK_EMOJIS = ['😀', '😂', '❤️', '🔥', '👍', '🙌', '🇬🇭', '⚽', '🎉', '🙏', '😍', '💯'];
 const REACTION_EMOJIS = ['❤️', '😂', '😮', '😢', '🙏', '👍', '🔥'];
@@ -132,6 +144,7 @@ export default function ChatRoom({
     customWallpaperUrl: globalCustomWallpaperUrl,
   } = useSettings();
   const { showToast } = useToast();
+  const { openUserProfile } = useUserProfile();
 
   const initialReceiverId = !chat.isGroup
     ? propReceiverId || chat.receiverId || chat.peer?.id || null
@@ -176,6 +189,15 @@ export default function ChatRoom({
     setCursorPos(draft.length);
   }, [chat.id, profile?.id]);
 
+  useEffect(() => {
+    if (showKeyboard) {
+      const t = setTimeout(() => {
+        bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }, 60);
+      return () => clearTimeout(t);
+    }
+  }, [showKeyboard]);
+
   const updateDraftText = (
     nextValOrFn: string | ((prev: string) => string),
     explicitCursor?: number
@@ -196,6 +218,7 @@ export default function ChatRoom({
   const [showMenu, setShowMenu] = useState(false);
 
   const [replyTo, setReplyTo] = useState<Message | null>(null);
+  const [editingMsg, setEditingMsg] = useState<Message | null>(null);
   const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
   const [activeMsgMenu, setActiveMsgMenu] = useState<Message | null>(null);
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
@@ -203,11 +226,18 @@ export default function ChatRoom({
   const [showSqlModal, setShowSqlModal] = useState(false);
   const [showAppearanceModal, setShowAppearanceModal] = useState(false);
   const [showToneModal, setShowToneModal] = useState(false);
-  const [showFlowAi, setShowFlowAi] = useState(false);
+  const [chatPrefs, setChatPrefs] = useState<ChatUserPrefs>(() => getChatPrefs(profile?.id));
   const [appearanceRev, setAppearanceRev] = useState(0);
   const [showMsgSearch, setShowMsgSearch] = useState(false);
   const [msgSearchQuery, setMsgSearchQuery] = useState('');
   const [relationshipStatus, setRelationshipStatus] = useState<RelationshipStatus>('accepted');
+
+  useEffect(() => {
+    setChatPrefs(getChatPrefs(profile?.id));
+    const onPrefsChanged = () => setChatPrefs(getChatPrefs(profile?.id));
+    window.addEventListener('flow:chat-prefs-changed', onPrefsChanged);
+    return () => window.removeEventListener('flow:chat-prefs-changed', onPrefsChanged);
+  }, [profile?.id]);
 
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [typingUsers, setTypingUsers] = useState<string[]>([]);
@@ -364,7 +394,10 @@ export default function ChatRoom({
           for (const r of rows) {
             if (!knownMessageIdsRef.current.has(r.id)) {
               knownMessageIdsRef.current.add(r.id);
-              if (r.sender_id !== profile.id) {
+              if (
+                r.sender_id !== profile.id &&
+                !getChatPrefs(profile.id).mutedChatIds.includes(chat.id)
+              ) {
                 playReceiveSound({ messageId: r.id, vibrate: true });
               }
             }
@@ -513,7 +546,7 @@ export default function ChatRoom({
             const fallbackName =
               (!chat.isGroup && chat.peer?.id === uid ? chat.peer.name : undefined) ||
               friendsList.find((f) => f.id === uid)?.name ||
-              'User';
+              'Someone';
             activeNames.push(entry.name || fallbackName);
           }
         }
@@ -535,7 +568,12 @@ export default function ChatRoom({
               (row.sender_id === peerIdForRealtime && row.receiver_id === profile?.id))) ||
           payload.eventType === 'DELETE';
         if (matchesChat) {
-          if (payload.eventType === 'INSERT' && row.sender_id && row.sender_id !== profile?.id) {
+          if (
+            payload.eventType === 'INSERT' &&
+            row.sender_id &&
+            row.sender_id !== profile?.id &&
+            !getChatPrefs(profile?.id).mutedChatIds.includes(chat.id)
+          ) {
             playReceiveSound({
               messageId: typeof row.id === 'string' ? row.id : undefined,
               vibrate: true,
@@ -567,6 +605,51 @@ export default function ChatRoom({
           prev.map((m) => (m.id === p.messageId ? { ...m, reactions: nextMap } : m))
         );
       })
+      .on('broadcast', { event: 'message_edited' }, ({ payload }) => {
+        const p = payload as {
+          messageId?: string;
+          text?: string;
+          editedAt?: string;
+        } | null;
+        if (!p?.messageId || typeof p.text !== 'string') return;
+        const messageId = p.messageId;
+        const nextText = p.text;
+        const nextEditedAt = p.editedAt || new Date().toISOString();
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  text: nextText,
+                  content: nextText,
+                  is_edited: true,
+                  edited_at: nextEditedAt,
+                }
+              : m
+          )
+        );
+      })
+      .on('broadcast', { event: 'message_deleted' }, ({ payload }) => {
+        const p = payload as { messageId?: string } | null;
+        if (!p?.messageId) return;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === p.messageId
+              ? {
+                  ...m,
+                  deleted_for_everyone: true,
+                  text: 'This message was deleted',
+                  image_url: null,
+                  video_url: null,
+                  sticker_url: null,
+                  voice_url: null,
+                  file_url: null,
+                  media_url: null,
+                }
+              : m
+          )
+        );
+      })
       .on('presence', { event: 'sync' }, syncPresenceTyping)
       .on('presence', { event: 'join' }, syncPresenceTyping)
       .on('presence', { event: 'leave' }, syncPresenceTyping)
@@ -576,7 +659,7 @@ export default function ChatRoom({
           if (profile?.id) {
             await ch.track({
               userId: profile.id,
-              name: profile.name || profile.username || 'User',
+              name: getDisplayName(profile) || profile.username || 'Account',
               isTyping: false,
               typingAt: 0,
             });
@@ -685,7 +768,7 @@ export default function ChatRoom({
         channelRef.current
           .track({
             userId: profile.id,
-            name: profile.name || profile.username || 'User',
+            name: getDisplayName(profile) || profile.username || 'Account',
             isTyping: true,
             typingAt: now,
           })
@@ -700,7 +783,7 @@ export default function ChatRoom({
       channelRef.current
         .track({
           userId: profile.id,
-          name: profile.name || profile.username || 'User',
+          name: getDisplayName(profile) || profile.username || 'Account',
           isTyping: false,
           typingAt: 0,
         })
@@ -758,14 +841,82 @@ export default function ChatRoom({
     setReplyTo(null);
   };
 
+  const saveEditedMessage = async (msg: Message, rawNewText: string) => {
+    const trimmed = rawNewText.trim();
+    if (!trimmed) {
+      showToast('Message cannot be empty', 'error');
+      return;
+    }
+    if (!canEditMessageWithinWindow(msg.created_at)) {
+      showToast('Messages can only be edited within 15 minutes of sending.', 'error');
+      setEditingMsg(null);
+      return;
+    }
+
+    const { editedAt, error } = await editCompatibleMessage(supabase, msg, trimmed);
+    if (error) {
+      showToast(error, 'error');
+      return;
+    }
+
+    const finalEditedAt = editedAt || new Date().toISOString();
+    setMessages((prev) => {
+      const next = prev.map((m) =>
+        m.id === msg.id
+          ? {
+              ...m,
+              text: trimmed,
+              content: trimmed,
+              is_edited: true,
+              edited_at: finalEditedAt,
+            }
+          : m
+      );
+      setCachedMessages(chat.id, next);
+      return next;
+    });
+
+    if (channelRef.current && channelSubscribedRef.current) {
+      channelRef.current
+        .send({
+          type: 'broadcast',
+          event: 'message_edited',
+          payload: {
+            messageId: msg.id,
+            text: trimmed,
+            editedAt: finalEditedAt,
+          },
+        })
+        .catch(() => {});
+    }
+
+    setEditingMsg(null);
+    setText('');
+    setCursorPos(0);
+    clearMessageDraft(profile?.id, chat.id);
+    setTypingPresence(false);
+    showToast('Message edited', 'success');
+  };
+
   const sendPlainText = async (rawTextToSend: string) => {
     const trimmed = rawTextToSend.trim();
     if (!trimmed) return;
+
+    if (editingMsg) {
+      await saveEditedMessage(editingMsg, trimmed);
+      return;
+    }
+
     const targetReceiverId = getActiveReceiverId();
     if (!chat.isGroup && !targetReceiverId) {
       showToast('Select a chat first', 'error');
       return;
     }
+    if (!chat.isGroup && targetReceiverId && chatPrefs.blockedUserIds.includes(targetReceiverId)) {
+      showToast('Unblock this contact first to send messages.', 'error');
+      return;
+    }
+
     playSendSound();
     setText('');
     setCursorPos(0);
@@ -1399,10 +1550,20 @@ export default function ChatRoom({
                 sticker_url: null,
                 voice_url: null,
                 file_url: null,
+                media_url: null,
               }
             : m
         )
       );
+      if (channelRef.current && channelSubscribedRef.current) {
+        channelRef.current
+          .send({
+            type: 'broadcast',
+            event: 'message_deleted',
+            payload: { messageId: msg.id },
+          })
+          .catch(() => {});
+      }
     }
     setActiveMsgMenu(null);
   };
@@ -1442,139 +1603,142 @@ export default function ChatRoom({
 
   return (
     <div
-      className="flex flex-col h-full"
+      className="w-full max-w-full flex flex-col h-full min-h-0 overflow-hidden"
       style={{ backgroundColor: activeTheme.surfaceBg, color: activeTheme.topBarText }}
     >
       {/* Top Bar */}
       <div
-        className="flex items-center justify-between px-3 py-2 border-b shrink-0"
+        className="flex items-center justify-between px-2 py-1.5 min-h-[52px] border-b shrink-0 w-full gap-1"
         style={{
           backgroundColor: activeTheme.topBarBg,
           borderColor: activeTheme.topBarBorder,
           color: activeTheme.topBarText,
         }}
       >
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
           <button
             type="button"
             onClick={onBack}
-            className="min-h-[40px] min-w-[36px] flex items-center justify-center rounded-lg hover:opacity-75"
+            className="min-h-[36px] min-w-[32px] flex items-center justify-center rounded-lg hover:opacity-75 shrink-0"
             style={{ color: activeTheme.topBarText }}
             aria-label="Back"
           >
-            <ArrowLeft size={21} strokeWidth={2.2} />
+            <ArrowLeft size={19} strokeWidth={2.2} />
           </button>
-          <ProfileAvatar
-            profile={
-              chat.isGroup
-                ? { name: chat.title, avatar_url: chat.avatar || undefined }
-                : peerProfile || chat.peer
-            }
-            fallbackName={chat.title}
-            sizeClass="w-9 h-9 text-sm"
-            roundedClass="rounded-xl"
-            badgeSize={12}
-          />
-          <div className="min-w-0">
-            <p
-              className="font-bold text-[17px] leading-tight truncate flex items-center gap-1"
-              style={{ color: activeTheme.topBarText }}
-            >
-              <span className="truncate">{chat.title}</span>
-              {!chat.isGroup && (
-                <VerifiedNameBadge isVerified={(peerProfile || chat.peer)?.is_verified} size={14} />
-              )}
-            </p>
-            {(() => {
-              const peerOnline = !chat.isGroup && isUserOnline(peerProfile?.last_seen);
-              const isSomeoneTyping = typingUsers.length > 0;
-              const typingLabel =
-                typingUsers.length === 1
-                  ? `${typingUsers[0]} is typing...`
-                  : typingUsers.length > 1
-                    ? `${typingUsers[0]} and ${typingUsers.length - 1} more are typing...`
-                    : '';
-              const statusText = isSomeoneTyping
-                ? typingLabel
-                : chat.isGroup
-                  ? 'Group Chat'
-                  : formatLastSeen(peerProfile?.last_seen, peerProfile?.created_at);
-              return (
-                <p
-                  className={`text-[11px] leading-tight truncate mt-0.5 ${
-                    isSomeoneTyping ? 'font-semibold' : peerOnline ? 'font-medium' : ''
-                  }`}
-                  style={{
-                    color:
-                      isSomeoneTyping || peerOnline
-                        ? activeTheme.accentColor
-                        : activeTheme.topBarSubtext,
-                  }}
-                >
-                  {statusText}
-                </p>
-              );
-            })()}
-          </div>
+          <button
+            type="button"
+            disabled={chat.isGroup || !(peerProfile?.id || chat.peer?.id)}
+            onClick={() => {
+              const target = peerProfile || chat.peer;
+              if (!chat.isGroup && target?.id) openUserProfile(target, 'details');
+            }}
+            className="flex items-center gap-1.5 min-w-0 flex-1 text-left disabled:cursor-default"
+          >
+            <ProfileAvatar
+              profile={
+                chat.isGroup
+                  ? { name: chat.title, avatar_url: chat.avatar || undefined }
+                  : peerProfile || chat.peer
+              }
+              fallbackName={chat.title}
+              sizeClass="w-8 h-8 text-xs"
+              roundedClass="rounded-xl"
+              badgeSize={11}
+            />
+            <div className="min-w-0 flex-1">
+              <p
+                className="font-bold text-[15px] leading-tight truncate flex items-center gap-1"
+                style={{ color: activeTheme.topBarText }}
+              >
+                <span className="truncate">{chat.title}</span>
+                {!chat.isGroup && (
+                  <VerifiedNameBadge
+                    isVerified={(peerProfile || chat.peer)?.is_verified}
+                    username={(peerProfile || chat.peer)?.username}
+                    size={13}
+                  />
+                )}
+              </p>
+              {(() => {
+                const peerOnline = !chat.isGroup && isUserOnline(peerProfile?.last_seen);
+                const isSomeoneTyping = typingUsers.length > 0;
+                const typingLabel =
+                  typingUsers.length === 1
+                    ? `${typingUsers[0]} is typing...`
+                    : typingUsers.length > 1
+                      ? `${typingUsers[0]} and ${typingUsers.length - 1} more are typing...`
+                      : '';
+                const statusText = isSomeoneTyping
+                  ? typingLabel
+                  : chat.isGroup
+                    ? 'Group Chat'
+                    : formatLastSeen(peerProfile?.last_seen, peerProfile?.created_at);
+                return (
+                  <p
+                    className={`text-[11px] leading-tight truncate mt-0.5 ${
+                      isSomeoneTyping ? 'font-semibold' : peerOnline ? 'font-medium' : ''
+                    }`}
+                    style={{
+                      color:
+                        isSomeoneTyping || peerOnline
+                          ? activeTheme.accentColor
+                          : activeTheme.topBarSubtext,
+                    }}
+                  >
+                    {statusText}
+                  </p>
+                );
+              })()}
+            </div>
+          </button>
         </div>
 
-        <div className="flex items-center gap-1 relative shrink-0">
+        <div className="flex items-center gap-0.5 relative shrink-0">
           {!chat.isGroup && peerProfile && (
             <>
               <button
                 type="button"
                 onClick={() => onStartCall(peerProfile, 'voice')}
-                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl hover:bg-white/10"
+                className="w-8 h-8 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
                 style={{ color: activeTheme.topBarText }}
                 aria-label="Voice Call"
                 title="Voice Call"
               >
-                <Phone size={18} />
+                <Phone size={16} />
               </button>
               <button
                 type="button"
                 onClick={() => onStartCall(peerProfile, 'video')}
-                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl hover:bg-white/10"
+                className="w-8 h-8 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
                 style={{ color: '#00E5FF' }}
                 aria-label="Video Call"
                 title="Video Call"
               >
-                <Video size={19} />
+                <Video size={17} />
               </button>
             </>
           )}
-          <button
-            type="button"
-            onClick={() => setShowFlowAi(true)}
-            className="min-h-[34px] px-2 flex items-center gap-1 rounded-xl bg-gradient-to-r from-[#7C3AED]/25 to-[#00E5FF]/15 border border-[#7C3AED]/50 text-[#00E5FF] hover:bg-[#7C3AED]/35 text-[11px] font-extrabold shrink-0"
-            title="Open @FLOW AI Assistant"
-            aria-label="Open @FLOW AI Assistant"
-          >
-            <Sparkles size={13} className="text-[#7C3AED]" />
-            <span className="hidden sm:inline">@FLOW AI</span>
-            <span className="sm:hidden">AI</span>
-          </button>
           <button
             type="button"
             onClick={() => {
               setShowMsgSearch((s) => !s);
               setMsgSearchQuery('');
             }}
-            className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl hover:bg-white/10"
+            className="w-8 h-8 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
             style={{ color: showMsgSearch ? '#00E5FF' : activeTheme.topBarText }}
             aria-label="Search messages"
             title="Search messages"
           >
-            <Search size={18} />
+            <Search size={16} />
           </button>
           <button
             type="button"
             onClick={() => setShowMenu(!showMenu)}
-            className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl hover:bg-white/10"
+            className="w-8 h-8 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
             style={{ color: activeTheme.topBarText }}
             aria-label="Chat options"
           >
-            <MoreHorizontal size={20} />
+            <MoreHorizontal size={18} />
           </button>
 
           {showMenu && (
@@ -1662,44 +1826,57 @@ export default function ChatRoom({
       )}
 
       {/* Messages Feed */}
-      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-3" style={surfaceStyle}>
-        {loadingMessages ? (
-          <div
-            className={`h-full flex items-center justify-center text-center text-xs ${
-              isDarkBackdrop ? 'text-white/75' : 'text-zinc-400'
-            }`}
-          >
-            Loading conversation...
-          </div>
-        ) : messages.length === 0 ? (
-          <div
-            className={`h-full flex items-center justify-center text-center text-xs ${
-              isDarkBackdrop ? 'text-white/75' : 'text-zinc-400'
-            }`}
-          >
-            No messages yet. Say hello!
-          </div>
-        ) : null}
+      <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3" style={surfaceStyle}>
+        {(() => {
+          const clearedAtIso = chatPrefs.clearedChatAt[chat.id];
+          const clearedAtMs = clearedAtIso ? new Date(clearedAtIso).getTime() : 0;
+          const visibleMessages = messages
+            .filter((m) => !chatPrefs.deletedForMeIds[m.id])
+            .filter((m) => !clearedAtMs || new Date(m.created_at).getTime() > clearedAtMs)
+            .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
+            .filter((m) => {
+              if (!msgSearchQuery.trim()) return true;
+              const q = msgSearchQuery.trim().toLowerCase();
+              return (
+                (m.text || m.content || '').toLowerCase().includes(q) ||
+                (m.file_name || '').toLowerCase().includes(q)
+              );
+            });
 
-        {messages
-          .filter((m) => {
-            if (!msgSearchQuery.trim()) return true;
-            const q = msgSearchQuery.trim().toLowerCase();
+          if (loadingMessages) {
             return (
-              (m.text || m.content || '').toLowerCase().includes(q) ||
-              (m.file_name || '').toLowerCase().includes(q)
+              <div
+                className={`h-full flex items-center justify-center text-center text-xs ${
+                  isDarkBackdrop ? 'text-white/75' : 'text-zinc-400'
+                }`}
+              >
+                Loading conversation...
+              </div>
             );
-          })
-          .map((msg, idx, visibleList) => {
-          const isMine = msg.sender_id === profile?.id;
-          const hiddenByReports = chat.isGroup && (msg.report_count || 0) >= 3;
-          const parentMsg = msg.reply_to_id ? messages.find((m) => m.id === msg.reply_to_id) : null;
+          }
 
+          if (visibleMessages.length === 0) {
+            return (
+              <div
+                className={`h-full flex items-center justify-center text-center text-xs ${
+                  isDarkBackdrop ? 'text-white/75' : 'text-zinc-400'
+                }`}
+              >
+                No messages yet. Say hello!
+              </div>
+            );
+          }
+
+          return visibleMessages.map((msg, idx, visibleList) => {
           const prevMsg = idx > 0 ? visibleList[idx - 1] : null;
           const showTimePill =
             !prevMsg ||
             new Date(msg.created_at).getTime() - new Date(prevMsg.created_at).getTime() >=
               5 * 60 * 1000;
+
+          const isMine = msg.sender_id === profile?.id;
+          const hiddenByReports = chat.isGroup && (msg.report_count || 0) >= 3;
+          const parentMsg = msg.reply_to_id ? messages.find((m) => m.id === msg.reply_to_id) : null;
 
           const detectedMediaType =
             normalizeMediaKind(msg.media_type) || normalizeMediaKind(msg.type) || msg.type;
@@ -1741,13 +1918,23 @@ export default function ChatRoom({
               : chat.title || 'Member';
 
           const avatarEl = (
-            <ProfileAvatar
-              profile={senderProfile}
-              fallbackName={senderName}
-              sizeClass="w-10 h-10 text-sm"
-              roundedClass="rounded-xl"
-              badgeSize={13}
-            />
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (senderProfile?.id) openUserProfile(senderProfile, 'details');
+              }}
+              className="shrink-0"
+              aria-label={`View ${senderName} profile`}
+            >
+              <ProfileAvatar
+                profile={senderProfile}
+                fallbackName={senderName}
+                sizeClass="w-10 h-10 text-sm"
+                roundedClass="rounded-xl"
+                badgeSize={13}
+              />
+            </button>
           );
 
           const isMediaOnlyBubble =
@@ -1798,10 +1985,21 @@ export default function ChatRoom({
                   className={`flex flex-col ${isMine ? 'items-end' : 'items-start'} max-w-[74%]`}
                 >
                   {!isMine && chat.isGroup && (
-                    <p className="text-[11px] font-medium mb-1 px-0.5 text-white/80 flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (msg.sender?.id) openUserProfile(msg.sender, 'details');
+                      }}
+                      className="text-[11px] font-medium mb-1 px-0.5 text-white/80 flex items-center gap-1 hover:underline"
+                    >
                       <span>{getDisplayName(msg.sender)}</span>
-                      <VerifiedNameBadge isVerified={msg.sender?.is_verified} size={11} />
-                    </p>
+                      <VerifiedNameBadge
+                        isVerified={msg.sender?.is_verified}
+                        username={msg.sender?.username}
+                        size={11}
+                      />
+                    </button>
                   )}
 
                   {isAudioMsg && !hiddenByReports && !msg.deleted_for_everyone ? (
@@ -1817,13 +2015,7 @@ export default function ChatRoom({
                         </div>
                       )}
                       <div
-                        className="relative inline-block px-3 py-2 rounded-2xl border border-white/10 shadow-sm"
-                        style={{
-                          backgroundColor: isMine
-                            ? activeTheme.myBubbleBg
-                            : activeTheme.peerBubbleBg,
-                          color: isMine ? activeTheme.myBubbleText : activeTheme.peerBubbleText,
-                        }}
+                        className="relative inline-block"
                         onClick={(e) => {
                           e.stopPropagation();
                           markAudioAsPlayed(msg.id);
@@ -1980,6 +2172,9 @@ export default function ChatRoom({
                     }`}
                   >
                     {msg.isSending && <span className="italic">Sending...</span>}
+                    {msg.is_edited && !msg.deleted_for_everyone && (
+                      <span className="italic opacity-80">Edited ·</span>
+                    )}
                     <span className="tabular-nums">
                       {new Date(msg.created_at).toLocaleTimeString([], {
                         hour: '2-digit',
@@ -2025,7 +2220,8 @@ export default function ChatRoom({
               </div>
             </React.Fragment>
           );
-        })}
+          });
+        })()}
 
         {typingUsers.length > 0 && (
           <div className="flex items-start gap-2.5">
@@ -2119,7 +2315,7 @@ export default function ChatRoom({
             <p className="text-xs font-bold text-white flex items-center gap-1.5">
               <UserCheck size={14} className="text-[#00E5FF]" />
               {relationshipStatus === 'pending_incoming'
-                ? `${peerProfile.full_name || peerProfile.name} sent you a friend request`
+                ? `${getDisplayName(peerProfile)} sent you a friend request`
                 : relationshipStatus === 'pending_outgoing'
                   ? `Waiting for @${peerProfile.username} to accept`
                   : `Add @${peerProfile.username} as a friend to chat`}
@@ -2364,16 +2560,68 @@ export default function ChatRoom({
       />
       <input ref={docInputRef} type="file" className="hidden" onChange={handleDocUpload} />
 
-      {/* Bottom Input Bar — Tapping input opens LetChatKeyboard (NEVER phone OS keyboard) */}
+      {/* Blocked Contact Notice */}
+      {!chat.isGroup && receiverId && profile?.id && chatPrefs.blockedUserIds.includes(receiverId) && (
+        <div className="px-3 py-2 border-t border-red-500/30 bg-red-500/10 flex items-center justify-between gap-2 text-xs">
+          <span className="text-red-300 font-semibold flex items-center gap-1.5 truncate">
+            <Ban size={14} className="shrink-0" />
+            You blocked this contact.
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              toggleBlockUser(profile.id, receiverId);
+              showToast('Contact unblocked', 'success');
+            }}
+            className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold shrink-0"
+          >
+            Unblock
+          </button>
+        </div>
+      )}
+
+      {/* Editing Message Banner */}
+      {editingMsg && (
+        <div
+          className="px-3 py-1.5 border-t flex items-center justify-between text-xs"
+          style={{
+            backgroundColor: activeTheme.sheetBg,
+            borderColor: activeTheme.sheetBorder,
+            color: activeTheme.sheetText,
+          }}
+        >
+          <div className="truncate flex items-center gap-1.5">
+            <Pencil size={13} className="text-[#00E5FF] shrink-0" />
+            <span className="font-semibold text-[#00E5FF] shrink-0">Editing:</span>
+            <span className="truncate opacity-80">{editingMsg.text || editingMsg.content}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setEditingMsg(null);
+              setText('');
+              setCursorPos(0);
+              clearMessageDraft(profile?.id, chat.id);
+            }}
+            className="p-1 opacity-70 hover:opacity-100 shrink-0"
+            aria-label="Cancel edit"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
+
+      {/* Bottom Input Bar — Compact max 48px, always-visible Send arrow above keyboard */}
       <form
         onSubmit={handleSendText}
-        className="px-2.5 py-2 border-t flex items-center gap-2 shrink-0"
+        className="px-2 py-1 max-h-[48px] min-h-[44px] border-t flex items-center gap-1.5 shrink-0 w-full"
         style={{
           backgroundColor: activeTheme.inputBarBg,
           borderColor: activeTheme.inputBarBorder,
         }}
       >
         <WeChatHoldToRecordButton
+          compact
           activeBg={activeTheme.myBubbleBg}
           activeText={activeTheme.myBubbleText}
           iconColor={activeTheme.inputIconColor}
@@ -2382,12 +2630,12 @@ export default function ChatRoom({
         />
 
         {recordingVoice ? (
-          <div className="flex-1 flex items-center justify-between gap-2 px-3.5 min-h-[40px] rounded-2xl text-xs font-semibold select-none border bg-[#7C3AED]/20 border-[#00E5FF]/50 text-white">
-            <span className="flex items-center gap-2 truncate">
+          <div className="flex-1 flex items-center justify-between gap-2 px-3 min-h-[34px] rounded-xl text-xs font-semibold select-none border bg-[#7C3AED]/20 border-[#00E5FF]/50 text-white">
+            <span className="flex items-center gap-1.5 truncate">
               <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
-              <span className="truncate">Recording voice note...</span>
+              <span className="truncate">Recording...</span>
             </span>
-            <span className="text-[11px] text-[#00E5FF] shrink-0">Release to send</span>
+            <span className="text-[10px] text-[#00E5FF] shrink-0">Release to send</span>
           </div>
         ) : (
           <div
@@ -2410,18 +2658,18 @@ export default function ChatRoom({
               borderColor: showKeyboard ? activeTheme.accentColor : activeTheme.inputBoxBorder,
               color: activeTheme.inputBoxText,
             }}
-            className="flex-1 min-w-0 px-3 py-2 min-h-[40px] max-h-24 overflow-y-auto rounded-[6px] border text-[15px] leading-snug cursor-text select-none flex items-center"
+            className="flex-1 min-w-0 px-2.5 py-1 min-h-[34px] max-h-[38px] overflow-y-auto rounded-lg border text-[14px] leading-tight cursor-text select-none flex items-center"
           >
             {text.length === 0 ? (
-              <span className="flex items-center" style={{ color: activeTheme.inputPlaceholder }}>
+              <span className="flex items-center truncate" style={{ color: activeTheme.inputPlaceholder }}>
                 {showKeyboard && (
                   <span
                     aria-hidden="true"
-                    className="inline-block w-[2px] h-[18px] mr-0.5 animate-pulse"
+                    className="inline-block w-[2px] h-[16px] mr-0.5 animate-pulse shrink-0"
                     style={{ backgroundColor: activeTheme.accentColor }}
                   />
                 )}
-                <span>Type a message...</span>
+                <span className="truncate">Message...</span>
               </span>
             ) : (
               <span
@@ -2432,7 +2680,7 @@ export default function ChatRoom({
                 {showKeyboard && (
                   <span
                     aria-hidden="true"
-                    className="inline-block w-[2px] h-[18px] align-text-bottom animate-pulse mx-[0.5px]"
+                    className="inline-block w-[2px] h-[16px] align-text-bottom animate-pulse mx-[0.5px]"
                     style={{ backgroundColor: activeTheme.accentColor }}
                   />
                 )}
@@ -2454,40 +2702,42 @@ export default function ChatRoom({
             setShowStickers(false);
             setShowAttach(false);
           }}
-          className="min-h-[40px] min-w-[38px] flex items-center justify-center rounded-full hover:opacity-75 shrink-0"
+          className="h-8 w-8 flex items-center justify-center rounded-full hover:opacity-75 shrink-0"
           style={{ color: activeTheme.inputIconColor }}
           title="Emoji"
           aria-label="Emoji"
         >
-          <Smile size={22} />
+          <Smile size={19} />
         </button>
 
-        {text.trim() ? (
-          <button
-            type="submit"
-            className="min-h-[38px] px-3.5 flex items-center justify-center rounded-[6px] text-white text-sm font-semibold shrink-0 transition hover:opacity-90"
-            style={{ backgroundColor: activeTheme.accentColor }}
-            aria-label="Send"
-          >
-            Send
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => {
-              setShowKeyboard(false);
-              setShowAttach(!showAttach);
-              setShowStickers(false);
-              setShowEmoji(false);
-            }}
-            className="min-h-[40px] min-w-[38px] flex items-center justify-center rounded-full hover:opacity-75 shrink-0"
-            style={{ color: activeTheme.inputIconColor }}
-            title="More"
-            aria-label="Attachments"
-          >
-            <Plus size={22} />
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => {
+            setShowKeyboard(false);
+            setShowAttach(!showAttach);
+            setShowStickers(false);
+            setShowEmoji(false);
+          }}
+          className="h-8 w-8 flex items-center justify-center rounded-full hover:opacity-75 shrink-0"
+          style={{ color: activeTheme.inputIconColor }}
+          title="More"
+          aria-label="Attachments"
+        >
+          <Plus size={19} />
+        </button>
+
+        <button
+          type="submit"
+          disabled={!text.trim()}
+          className="h-8 w-8 flex items-center justify-center rounded-lg text-white shrink-0 transition active:scale-95 disabled:opacity-40"
+          style={{
+            backgroundColor: text.trim() ? activeTheme.accentColor : 'rgba(124,58,237,0.45)',
+          }}
+          aria-label={editingMsg ? 'Save edited message' : 'Send message'}
+          title={editingMsg ? 'Save edit' : 'Send'}
+        >
+          {editingMsg ? <Check size={16} /> : <Send size={15} />}
+        </button>
       </form>
 
       {/* Personalized Custom In-App LetChat Keyboard (No system phone keyboard) */}
@@ -2617,9 +2867,31 @@ export default function ChatRoom({
                 })}
               </div>
             )}
+            {activeMsgMenu.sender_id === profile?.id &&
+              !activeMsgMenu.deleted_for_everyone &&
+              Boolean((activeMsgMenu.text || activeMsgMenu.content || '').trim()) &&
+              (normalizeMediaKind(activeMsgMenu.media_type) || normalizeMediaKind(activeMsgMenu.type) || activeMsgMenu.type) === 'text' &&
+              canEditMessageWithinWindow(activeMsgMenu.created_at) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const msgText = activeMsgMenu.text || activeMsgMenu.content || '';
+                    setReplyTo(null);
+                    setEditingMsg(activeMsgMenu);
+                    setText(msgText);
+                    setCursorPos(msgText.length);
+                    setShowKeyboard(true);
+                    setActiveMsgMenu(null);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 min-h-[48px] hover:bg-white/10"
+                >
+                  <Pencil size={16} className="text-[#00E5FF]" /> Edit
+                </button>
+              )}
             <button
               type="button"
               onClick={() => {
+                setEditingMsg(null);
                 setReplyTo(activeMsgMenu);
                 setActiveMsgMenu(null);
               }}
@@ -2627,6 +2899,20 @@ export default function ChatRoom({
             >
               <Reply size={16} className="text-[#00E5FF]" /> Reply
             </button>
+            {Boolean((activeMsgMenu.text || activeMsgMenu.content || '').trim()) &&
+              !activeMsgMenu.deleted_for_everyone && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyToClipboard(activeMsgMenu.text || activeMsgMenu.content || '');
+                    showToast(ok ? 'Copied to clipboard' : 'Copy failed', ok ? 'success' : 'error');
+                    setActiveMsgMenu(null);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 min-h-[48px] hover:bg-white/10"
+                >
+                  <Copy size={16} className="text-zinc-300" /> Copy
+                </button>
+              )}
             <button
               type="button"
               onClick={() => {
@@ -2667,6 +2953,19 @@ export default function ChatRoom({
                 className="w-full flex items-center gap-3 px-4 min-h-[48px] text-red-400 hover:bg-white/10"
               >
                 <Trash2 size={16} /> Delete for Everyone
+              </button>
+            )}
+            {profile?.id && (
+              <button
+                type="button"
+                onClick={() => {
+                  markDeletedForMe(profile.id, activeMsgMenu.id);
+                  setActiveMsgMenu(null);
+                  showToast('Deleted for you', 'info');
+                }}
+                className="w-full flex items-center gap-3 px-4 min-h-[48px] text-zinc-300 hover:bg-white/10"
+              >
+                <Trash2 size={16} /> Delete for Me
               </button>
             )}
             {chat.isGroup && (
@@ -2744,7 +3043,7 @@ export default function ChatRoom({
                       if (error) {
                         showToast(error, 'error');
                       } else {
-                        showToast(`Forwarded to ${f.full_name || f.name}`, 'success');
+                        showToast(`Forwarded to ${getDisplayName(f)}`, 'success');
                       }
                       setForwardMsg(null);
                     }}
@@ -2758,7 +3057,11 @@ export default function ChatRoom({
                     />
                     <span className="flex items-center gap-1 min-w-0">
                       <span className="truncate">{getDisplayName(f)}</span>
-                      <VerifiedNameBadge isVerified={f.is_verified} size={12} />
+                      <VerifiedNameBadge
+                        isVerified={f.is_verified}
+                        username={f.username}
+                        size={12}
+                      />
                       <span className="text-zinc-400 text-xs">(@{f.username})</span>
                     </span>
                   </button>
@@ -2782,25 +3085,6 @@ export default function ChatRoom({
         open={showToneModal}
         initialTab="chat"
         onClose={() => setShowToneModal(false)}
-      />
-      <FlowAiChatModal
-        open={showFlowAi}
-        mode="assist"
-        contextMessages={messages.slice(-15).map((m) => ({
-          sender:
-            m.sender_id === profile?.id
-              ? 'Me'
-              : m.sender
-                ? getDisplayName(m.sender)
-                : chat.title,
-          text: m.text || m.content || m.type,
-        }))}
-        draftText={text}
-        onClose={() => setShowFlowAi(false)}
-        onInsertText={(aiText) => {
-          updateDraftText(aiText, aiText.length);
-          setShowKeyboard(true);
-        }}
       />
     </div>
   );

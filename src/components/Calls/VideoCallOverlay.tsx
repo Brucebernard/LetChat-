@@ -19,6 +19,12 @@ import { CallRow, CallSession, Profile } from '../../types';
 import { playCallRingtoneCycle } from '../../utils/messageSounds';
 import { getDisplayName, setCachedProfile } from '../../utils/appCache';
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
+import {
+  applyOutputSinkPreference,
+  CallAudioBoostController,
+  createCallAudioBoost,
+  HIGH_QUALITY_CALL_AUDIO,
+} from '../../utils/callAudioBoost';
 
 const FALLBACK_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.metered.ca:80' },
@@ -49,7 +55,9 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
   const [peerConnected, setPeerConnected] = useState(false);
   const [remoteHasVideo, setRemoteHasVideo] = useState(false);
   const [muted, setMuted] = useState(false);
-  const [speakerOn, setSpeakerOn] = useState(!isVoiceCall);
+  const [speakerOn, setSpeakerOn] = useState(true);
+  const [callVolume, setCallVolume] = useState<number>(100);
+  const [webAudioActive, setWebAudioActive] = useState(false);
   const [cameraOff, setCameraOff] = useState(isVoiceCall);
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [callSeconds, setCallSeconds] = useState(0);
@@ -58,6 +66,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteMediaRef = useRef<HTMLVideoElement | null>(null);
+  const audioBoostRef = useRef<CallAudioBoostController | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const signalChannelRef = useRef<RealtimeChannel | null>(null);
   const rowChannelRef = useRef<RealtimeChannel | null>(null);
@@ -73,6 +82,12 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
   const startedAtRef = useRef<string | null>(null);
   const endedRef = useRef(false);
   const roleRef = useRef<'caller' | 'callee'>(isCaller ? 'caller' : 'callee');
+
+  if (!audioBoostRef.current) {
+    audioBoostRef.current = createCallAudioBoost((active) => {
+      setWebAudioActive(active);
+    });
+  }
 
   useEffect(() => {
     peerConnectedRef.current = peerConnected;
@@ -150,14 +165,21 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
     }
   }, [cameraOff, status]);
 
-  // Sync speaker volume
+  // Sync speaker gain, sink preference, and element fallback volume
   useEffect(() => {
+    audioBoostRef.current?.setSpeakerAndVolume(speakerOn, callVolume);
     const el = remoteMediaRef.current;
     if (!el) return;
-    el.volume = speakerOn ? 1.0 : 0.45;
-  }, [speakerOn]);
+    el.muted = webAudioActive;
+    el.volume = speakerOn ? Math.min(1.0, callVolume / 100) : Math.min(0.6, (callVolume / 100) * 0.6);
+    applyOutputSinkPreference(el, speakerOn).catch(() => {});
+  }, [speakerOn, callVolume, webAudioActive]);
 
   const cleanupCallResources = useCallback(() => {
+    if (audioBoostRef.current) {
+      audioBoostRef.current.destroy();
+      audioBoostRef.current = null;
+    }
     if (rowChannelRef.current) {
       supabase.removeChannel(rowChannelRef.current);
       rowChannelRef.current = null;
@@ -210,11 +232,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
       if (localStreamRef.current) return localStreamRef.current;
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
+          audio: HIGH_QUALITY_CALL_AUDIO,
           video: wantVideo
             ? { facingMode, width: { ideal: 640 }, height: { ideal: 480 } }
             : false,
@@ -229,11 +247,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
         if (wantVideo) {
           try {
             const audioOnly = await navigator.mediaDevices.getUserMedia({
-              audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
-              },
+              audio: HIGH_QUALITY_CALL_AUDIO,
               video: false,
             });
             localStreamRef.current = audioOnly;
@@ -317,10 +331,13 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
         }
 
         if (remoteMediaRef.current) {
+          remoteMediaRef.current.volume = speakerOn ? Math.min(1.0, callVolume / 100) : 0.55;
           remoteMediaRef.current.play().catch(() => {});
         }
 
         const activeStream = incomingStream || fallbackStream;
+        audioBoostRef.current?.attachStream(activeStream);
+        audioBoostRef.current?.resume().catch(() => {});
         const hasAnyVideo =
           event.track?.kind === 'video' ||
           activeStream.getVideoTracks().some((t) => t.readyState !== 'ended' && t.enabled);
@@ -740,6 +757,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
   const acceptCall = async () => {
     const cid = activeCallIdRef.current || callSession.id;
     if (!cid) return;
+    audioBoostRef.current?.resume().catch(() => {});
     setStatus('accepted');
     setConnectionHint('Connecting...');
     const startedIso = new Date().toISOString();
@@ -923,7 +941,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
           <div className="space-y-1">
             <h2 className="text-2xl font-extrabold tracking-tight flex items-center justify-center gap-1.5">
               <span>{peerDisplayName}</span>
-              <VerifiedNameBadge isVerified={peerProfile?.is_verified} size={18} />
+              <VerifiedNameBadge isVerified={peerProfile?.is_verified} username={peerProfile?.username} size={18} />
             </h2>
             {peerProfile?.username && (
               <p className="text-xs text-zinc-400">@{peerProfile.username}</p>
@@ -961,8 +979,32 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
         />
       )}
 
-      {/* Bottom Controls */}
-      <div className="relative z-20 pb-10 pt-6 px-4 flex items-center justify-center gap-4 bg-gradient-to-t from-black/95 via-black/60 to-transparent">
+      {/* Bottom Controls + High-Output Volume Slider */}
+      <div className="relative z-20 pb-8 pt-5 px-4 flex flex-col items-center gap-3.5 bg-gradient-to-t from-black/95 via-black/65 to-transparent">
+        {(status === 'accepted' || isCaller) && (
+          <div className="w-full max-w-xs px-3.5 py-2 rounded-2xl bg-black/55 backdrop-blur-xl border border-white/15 flex items-center gap-2.5">
+            <Volume2 size={16} className={speakerOn ? 'text-[#00E5FF]' : 'text-zinc-400'} />
+            <input
+              type="range"
+              min={0}
+              max={150}
+              step={5}
+              value={callVolume}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setCallVolume(v);
+                audioBoostRef.current?.resume().catch(() => {});
+              }}
+              aria-label="Call volume"
+              className="flex-1 accent-[#00E5FF] cursor-pointer h-1.5"
+            />
+            <span className="text-[11px] font-bold tabular-nums text-[#00E5FF] min-w-[36px] text-right">
+              {callVolume}%
+            </span>
+          </div>
+        )}
+
+        <div className="flex items-center justify-center gap-4">
         {!isCaller && status === 'ringing' ? (
           <>
             <button
@@ -1000,7 +1042,10 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
 
             <button
               type="button"
-              onClick={() => setSpeakerOn((s) => !s)}
+              onClick={() => {
+                setSpeakerOn((s) => !s);
+                audioBoostRef.current?.resume().catch(() => {});
+              }}
               className={`min-h-[54px] min-w-[54px] flex items-center justify-center rounded-full transition border ${
                 speakerOn
                   ? 'bg-[#7C3AED] text-white border-[#7C3AED]'
@@ -1049,6 +1094,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
             </button>
           </>
         )}
+        </div>
       </div>
     </div>
   );

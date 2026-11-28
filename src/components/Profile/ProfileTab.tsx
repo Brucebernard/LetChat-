@@ -26,6 +26,13 @@ import {
   Moon,
   Sun,
   Monitor,
+  Edit3,
+  Film,
+  Play,
+  Heart,
+  X,
+  Music2,
+  Trash,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { KeyboardTheme, useSettings } from '../../context/SettingsContext';
@@ -33,11 +40,12 @@ import { useTheme } from '../../context/ThemeContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useToast } from '../../context/ToastContext';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
-import { compressImage, copyToClipboard } from '../../utils/mediaUtils';
+import { compressImage, copyToClipboard, formatDuration } from '../../utils/mediaUtils';
 import { getChatThemeById, getChatWallpaperById } from '../../utils/chatThemes';
 import { CALL_TONE_OPTIONS, CHAT_TONE_OPTIONS } from '../../utils/messageSounds';
-import { getDisplayName, getUsernameHandle } from '../../utils/appCache';
+import { getDisplayName, getUsernameHandle, isVerifiedAccount } from '../../utils/appCache';
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
+import { MomentItem } from '../../types';
 import RulesModal from '../Modals/RulesModal';
 import SetupSqlModal from '../Modals/SetupSqlModal';
 import ShareAppModal from '../Modals/ShareAppModal';
@@ -103,12 +111,55 @@ export default function ProfileTab({
 
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [myVideos, setMyVideos] = useState<MomentItem[]>([]);
+  const [loadingVideos, setLoadingVideos] = useState(true);
+  const [selectedMoment, setSelectedMoment] = useState<MomentItem | null>(null);
 
   useEffect(() => {
     setFullName(profile?.full_name || profile?.name || '');
     setPhone(profile?.phone || '');
     setAbout(profile?.about || profile?.bio || 'On LetChat FLOW');
   }, [profile]);
+
+  useEffect(() => {
+    const onOpenEdit = () => setEditingProfile(true);
+    window.addEventListener('flow:open-edit-profile', onOpenEdit);
+    return () => window.removeEventListener('flow:open-edit-profile', onOpenEdit);
+  }, []);
+
+  useEffect(() => {
+    if (!profile?.id) return;
+    let cancelled = false;
+    const loadMyVideos = async () => {
+      setLoadingVideos(true);
+      try {
+        const { data } = await supabase
+          .from('moments')
+          .select('*')
+          .eq('user_id', profile.id)
+          .order('created_at', { ascending: false });
+        if (!cancelled) {
+          setMyVideos((data as MomentItem[] | null) || []);
+        }
+      } finally {
+        if (!cancelled) setLoadingVideos(false);
+      }
+    };
+    loadMyVideos();
+    const ch = supabase
+      .channel(`my-profile-videos-${profile.id}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'moments', filter: `user_id=eq.${profile.id}` },
+        loadMyVideos
+      )
+      .subscribe();
+    return () => {
+      cancelled = true;
+      supabase.removeChannel(ch);
+    };
+  }, [profile?.id]);
 
   useEffect(() => {
     onDetailViewChange?.(
@@ -197,12 +248,24 @@ export default function ProfileTab({
       }
       if (error) throw new Error(error.message);
       await refreshProfile();
+      setEditingProfile(false);
       showToast('Profile saved', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to save profile', 'error');
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleDeleteOwnMoment = async (momentId: string) => {
+    const { error } = await supabase.from('moments').delete().eq('id', momentId);
+    if (error) {
+      showToast(error.message || 'Could not delete video', 'error');
+      return;
+    }
+    setMyVideos((prev) => prev.filter((m) => m.id !== momentId));
+    setSelectedMoment(null);
+    showToast('Video removed', 'info');
   };
 
   const handleDeleteAccount = async () => {
@@ -246,166 +309,285 @@ export default function ProfileTab({
     }
   };
 
+  const isAccountVerified = isVerifiedAccount(profile);
+  const profileBio = (profile.about || profile.bio || profile.status_text || '').trim();
+
   return (
     <div className="h-full overflow-y-auto p-4 space-y-5 max-w-2xl mx-auto pb-8 bg-[#0A0A0A] text-white">
-      {/* Profile Card */}
+      {/* Simple My Profile Card: Photo + Name ✓ + @username + Bio */}
       <form
         onSubmit={saveProfile}
         className="rounded-3xl border border-white/10 p-5 space-y-4 bg-[#12121A]/90 backdrop-blur-xl shadow-xl"
       >
-        <div className="flex items-center gap-4">
+        <div className="flex items-start gap-4">
           <label className="relative cursor-pointer shrink-0">
             <ProfileAvatar
               profile={profile}
-              sizeClass="w-18 h-18 text-xl"
+              sizeClass="w-20 h-20 text-2xl"
               roundedClass="rounded-full"
-              badgeSize={16}
-              ringClass="ring-2 ring-[#7C3AED]/50 shadow-lg shadow-[#7C3AED]/25"
+              badgeSize={17}
+              ringClass="ring-2 ring-[#7C3AED]/60 shadow-lg shadow-[#7C3AED]/25"
             />
             <div className="absolute -bottom-0.5 -left-0.5 w-7 h-7 rounded-full bg-[#7C3AED] border-2 border-[#12121A] flex items-center justify-center text-white shadow">
               <Camera size={13} />
             </div>
             <input type="file" accept="image/*" className="hidden" onChange={handleAvatarChange} />
           </label>
-          <div className="min-w-0 flex-1">
-            <h2 className="font-extrabold text-base text-white flex items-center gap-1.5">
+          <div className="min-w-0 flex-1 space-y-1">
+            <h2 className="font-extrabold text-lg text-white flex items-center gap-1.5">
               <span className="truncate">{displayName}</span>
-              <VerifiedNameBadge isVerified={profile.is_verified} size={16} />
+              <VerifiedNameBadge
+                isVerified={isAccountVerified}
+                username={profile.username}
+                size={17}
+              />
             </h2>
-            <p className="text-xs text-[#00E5FF] font-semibold">
-              {getUsernameHandle(profile) || '@member'}
-            </p>
-            <p className="text-[11px] text-zinc-400">
-              {profile.is_verified
-                ? 'Verified Owner Account'
-                : isAdmin
-                  ? 'Admin'
-                  : 'LetChat Member'}
-              {profile.phone ? ` · ${profile.phone}` : ''}
-            </p>
+            {getUsernameHandle(profile) && (
+              <p className="text-xs text-[#00E5FF] font-semibold">
+                {getUsernameHandle(profile)}
+              </p>
+            )}
+            {profileBio && (
+              <p className="text-xs text-zinc-300 leading-relaxed pt-0.5">{profileBio}</p>
+            )}
+            {(isAdmin || profile.phone) && (
+              <p className="text-[11px] text-zinc-400">
+                {[isAdmin ? 'Admin' : '', profile.phone || ''].filter(Boolean).join(' · ')}
+              </p>
+            )}
           </div>
         </div>
 
-        {/* QR & Friends Quick Actions */}
-        <div className="grid grid-cols-2 gap-2">
+        {/* Actions: Edit Profile + QR Code + Scan Friend QR */}
+        <div className="grid grid-cols-3 gap-2">
+          <button
+            type="button"
+            onClick={() => setEditingProfile((v) => !v)}
+            className={`min-h-[40px] px-2.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+              editingProfile
+                ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] border-transparent text-white'
+                : 'border-white/15 bg-white/[0.06] hover:bg-white/[0.1] text-white'
+            }`}
+          >
+            <Edit3 size={14} /> {editingProfile ? 'Close Edit' : 'Edit Profile'}
+          </button>
           <button
             type="button"
             onClick={() => openFriendsModal('my-qr')}
-            className="min-h-[42px] px-3 rounded-xl border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-xs font-bold flex items-center justify-center gap-1.5 transition"
+            className="min-h-[40px] px-2.5 rounded-xl border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-xs font-bold flex items-center justify-center gap-1.5 transition"
           >
-            <QrCode size={16} className="text-[#00E5FF]" /> My QR Code
+            <QrCode size={15} className="text-[#00E5FF]" /> My QR
           </button>
           <button
             type="button"
             onClick={() => openFriendsModal('scan')}
-            className="min-h-[42px] px-3 rounded-xl bg-[#7C3AED]/20 border border-[#7C3AED]/40 text-[#00E5FF] hover:bg-[#7C3AED]/30 text-xs font-bold flex items-center justify-center gap-1.5 transition"
+            className="min-h-[40px] px-2.5 rounded-xl bg-[#7C3AED]/20 border border-[#7C3AED]/40 text-[#00E5FF] hover:bg-[#7C3AED]/30 text-xs font-bold flex items-center justify-center gap-1.5 transition"
           >
-            <ScanLine size={16} /> Scan Friend QR
+            <ScanLine size={15} /> Scan QR
           </button>
         </div>
 
-        <div className="space-y-3 text-sm">
-          <div>
-            <label className="block text-xs font-bold text-zinc-400 mb-1">Full Name</label>
-            <div className="flex items-center gap-2 px-3.5 min-h-[42px] rounded-xl border border-white/10 bg-white/[0.04] focus-within:border-[#00E5FF]">
-              <input
-                value={fullName}
+        {editingProfile && (
+          <div className="space-y-3 text-sm pt-2 border-t border-white/10">
+            <div>
+              <label className="block text-xs font-bold text-zinc-400 mb-1">Full Name</label>
+              <div className="flex items-center gap-2 px-3.5 min-h-[42px] rounded-xl border border-white/10 bg-white/[0.04] focus-within:border-[#00E5FF]">
+                <input
+                  value={fullName}
+                  onChange={(e) => {
+                    setFullName(e.target.value);
+                    syncFieldText('profile-fullname', e.target.value);
+                  }}
+                  placeholder="Your name"
+                  className="w-full bg-transparent text-white outline-none text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    openKeyboard({
+                      id: 'profile-fullname',
+                      label: 'Full Name',
+                      placeholder: 'Your name',
+                      text: fullName,
+                      onChange: setFullName,
+                    })
+                  }
+                  className="text-zinc-400 hover:text-[#00E5FF] shrink-0"
+                  aria-label="Open FLOW Keyboard for Full Name"
+                >
+                  <Keyboard size={15} />
+                </button>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-zinc-400 mb-1">Phone Number</label>
+              <div className="flex items-center gap-2 px-3.5 min-h-[42px] rounded-xl border border-white/10 bg-white/[0.04] focus-within:border-[#00E5FF]">
+                <Phone size={15} className="text-zinc-500 shrink-0" />
+                <input
+                  value={phone}
+                  onChange={(e) => {
+                    setPhone(e.target.value);
+                    syncFieldText('profile-phone', e.target.value);
+                  }}
+                  placeholder="+233241234567"
+                  className="w-full bg-transparent text-white outline-none text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    openKeyboard({
+                      id: 'profile-phone',
+                      label: 'Phone Number',
+                      placeholder: '+233241234567',
+                      text: phone,
+                      onChange: setPhone,
+                    })
+                  }
+                  className="text-zinc-400 hover:text-[#00E5FF] shrink-0"
+                  aria-label="Open FLOW Keyboard for Phone Number"
+                >
+                  <Keyboard size={15} />
+                </button>
+              </div>
+            </div>
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-bold text-zinc-400">Bio</label>
+                <button
+                  type="button"
+                  onClick={() =>
+                    openKeyboard({
+                      id: 'profile-about',
+                      label: 'Bio',
+                      placeholder: 'Tell friends about yourself...',
+                      text: about,
+                      onChange: setAbout,
+                    })
+                  }
+                  className="text-[11px] font-semibold text-[#00E5FF] flex items-center gap-1"
+                >
+                  <Keyboard size={13} /> FLOW Keyboard
+                </button>
+              </div>
+              <textarea
+                rows={2}
+                value={about}
                 onChange={(e) => {
-                  setFullName(e.target.value);
-                  syncFieldText('profile-fullname', e.target.value);
+                  setAbout(e.target.value);
+                  syncFieldText('profile-about', e.target.value);
                 }}
-                placeholder="Your name"
-                className="w-full bg-transparent text-white outline-none text-sm"
+                placeholder="Tell friends about yourself..."
+                className="w-full px-3.5 py-2.5 rounded-xl border border-white/10 bg-white/[0.04] text-white outline-none focus:border-[#00E5FF]"
               />
-              <button
-                type="button"
-                onClick={() =>
-                  openKeyboard({
-                    id: 'profile-fullname',
-                    label: 'Full Name',
-                    placeholder: 'Your name',
-                    text: fullName,
-                    onChange: setFullName,
-                  })
-                }
-                className="text-zinc-400 hover:text-[#00E5FF] shrink-0"
-                aria-label="Open FLOW Keyboard for Full Name"
-              >
-                <Keyboard size={15} />
-              </button>
             </div>
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full min-h-[44px] rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-bold text-sm flex items-center justify-center gap-1.5 shadow-lg shadow-[#7C3AED]/25 disabled:opacity-60"
+            >
+              <Check size={16} /> {saving ? 'Saving...' : 'Save Profile'}
+            </button>
           </div>
-          <div>
-            <label className="block text-xs font-bold text-zinc-400 mb-1">Phone Number</label>
-            <div className="flex items-center gap-2 px-3.5 min-h-[42px] rounded-xl border border-white/10 bg-white/[0.04] focus-within:border-[#00E5FF]">
-              <Phone size={15} className="text-zinc-500 shrink-0" />
-              <input
-                value={phone}
-                onChange={(e) => {
-                  setPhone(e.target.value);
-                  syncFieldText('profile-phone', e.target.value);
-                }}
-                placeholder="+233241234567"
-                className="w-full bg-transparent text-white outline-none text-sm"
-              />
-              <button
-                type="button"
-                onClick={() =>
-                  openKeyboard({
-                    id: 'profile-phone',
-                    label: 'Phone Number',
-                    placeholder: '+233241234567',
-                    text: phone,
-                    onChange: setPhone,
-                  })
-                }
-                className="text-zinc-400 hover:text-[#00E5FF] shrink-0"
-                aria-label="Open FLOW Keyboard for Phone Number"
-              >
-                <Keyboard size={15} />
-              </button>
-            </div>
-          </div>
-          <div>
-            <div className="flex items-center justify-between mb-1">
-              <label className="block text-xs font-bold text-zinc-400">About</label>
-              <button
-                type="button"
-                onClick={() =>
-                  openKeyboard({
-                    id: 'profile-about',
-                    label: 'About',
-                    placeholder: 'Tell friends about yourself...',
-                    text: about,
-                    onChange: setAbout,
-                  })
-                }
-                className="text-[11px] font-semibold text-[#00E5FF] flex items-center gap-1"
-              >
-                <Keyboard size={13} /> FLOW Keyboard
-              </button>
-            </div>
-            <textarea
-              rows={2}
-              value={about}
-              onChange={(e) => {
-                setAbout(e.target.value);
-                syncFieldText('profile-about', e.target.value);
-              }}
-              placeholder="Tell friends about yourself..."
-              className="w-full px-3.5 py-2.5 rounded-xl border border-white/10 bg-white/[0.04] text-white outline-none focus:border-[#00E5FF]"
-            />
-          </div>
+        )}
+      </form>
+
+      {/* Videos Grid ONLY (No Liked Tab, No Following/Followers counts) */}
+      <div className="rounded-3xl border border-white/10 bg-[#12121A]/90 backdrop-blur-xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
+          <h3 className="text-xs font-extrabold uppercase tracking-wider text-white flex items-center gap-1.5">
+            <Film size={15} className="text-[#00E5FF]" />
+            <span>Videos ({myVideos.length})</span>
+          </h3>
         </div>
 
-        <button
-          type="submit"
-          disabled={saving}
-          className="w-full min-h-[46px] rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-bold text-sm flex items-center justify-center gap-1.5 shadow-lg shadow-[#7C3AED]/25 disabled:opacity-60"
-        >
-          <Check size={16} /> {saving ? 'Saving...' : 'Save Profile'}
-        </button>
-      </form>
+        <div className="p-2">
+          {loadingVideos ? (
+            <div className="grid grid-cols-3 gap-1.5">
+              {[1, 2, 3].map((n) => (
+                <div
+                  key={n}
+                  className="aspect-[9/14] rounded-xl bg-white/[0.05] animate-pulse"
+                />
+              ))}
+            </div>
+          ) : myVideos.length === 0 ? (
+            <div className="py-10 text-center space-y-1.5">
+              <Film size={24} className="mx-auto text-zinc-600" />
+              <p className="text-xs font-bold text-zinc-300">No videos posted yet</p>
+              <p className="text-[11px] text-zinc-500">
+                Videos you post in Moments appear here.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-3 gap-1.5">
+              {myVideos.map((m) => {
+                const isVideo = Boolean(m.video_url);
+                const mediaUrl = m.video_url || m.media_url || m.image_url;
+                const thumbUrl = m.thumbnail_url || m.image_url;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setSelectedMoment(m)}
+                    className="relative aspect-[9/14] rounded-xl overflow-hidden bg-black border border-white/10 text-left group"
+                  >
+                    {isVideo && mediaUrl ? (
+                      <>
+                        {thumbUrl && (
+                          <img
+                            src={thumbUrl}
+                            alt={m.caption || 'Video'}
+                            className="absolute inset-0 w-full h-full object-cover"
+                          />
+                        )}
+                        <video
+                          src={
+                            mediaUrl.startsWith('http') && !mediaUrl.includes('#')
+                              ? `${mediaUrl}#t=0.05`
+                              : mediaUrl
+                          }
+                          poster={thumbUrl || undefined}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          className="relative z-[1] w-full h-full object-cover"
+                        />
+                      </>
+                    ) : mediaUrl ? (
+                      <img
+                        src={mediaUrl}
+                        alt={m.caption || 'Moment'}
+                        loading="lazy"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full p-2 flex items-center justify-center bg-gradient-to-br from-[#7C3AED]/35 to-[#00E5FF]/20 text-[11px] font-semibold text-center leading-snug">
+                        <span className="line-clamp-4">{m.caption || m.text}</span>
+                      </div>
+                    )}
+
+                    <div className="absolute inset-0 z-[2] bg-gradient-to-t from-black/75 via-transparent to-black/20" />
+
+                    {isVideo && (
+                      <span className="absolute top-1.5 right-1.5 z-[3] px-1.5 py-0.5 rounded bg-black/70 text-white text-[9px] font-bold flex items-center gap-0.5">
+                        <Play size={8} fill="currentColor" />
+                        {(m.duration || 0) > 0 ? formatDuration(m.duration) : ''}
+                      </span>
+                    )}
+
+                    <div className="absolute bottom-1.5 left-1.5 right-1.5 z-[3] flex items-center justify-between text-[10px] font-bold text-white">
+                      <span className="flex items-center gap-0.5 tabular-nums">
+                        <Heart size={10} /> {m.likes_count || 0}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
 
       {/* Settings List */}
       <div className="rounded-3xl border border-white/10 divide-y divide-white/10 bg-[#12121A]/90 backdrop-blur-xl text-sm overflow-hidden">
@@ -948,6 +1130,91 @@ export default function ProfileTab({
         onClose={() => setShowFriendsModal(false)}
         onAdded={() => showToast('Friend request updated!', 'success')}
       />
+
+      {/* Fullscreen Video Player for My Profile Videos Grid */}
+      {selectedMoment && (
+        <div
+          className="fixed inset-0 z-[75] bg-black flex flex-col"
+          onClick={() => setSelectedMoment(null)}
+        >
+          <div className="absolute top-3 right-3 z-20 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleDeleteOwnMoment(selectedMoment.id);
+              }}
+              className="w-10 h-10 rounded-full bg-black/60 backdrop-blur-md border border-red-500/35 flex items-center justify-center text-red-400 hover:bg-red-500/20"
+              aria-label="Delete video"
+              title="Delete video"
+            >
+              <Trash size={17} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedMoment(null)}
+              className="w-10 h-10 rounded-full bg-black/60 backdrop-blur-md border border-white/15 flex items-center justify-center text-white"
+              aria-label="Close video"
+            >
+              <X size={18} />
+            </button>
+          </div>
+
+          <div
+            className="flex-1 relative flex items-center justify-center overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {selectedMoment.video_url ? (
+              <video
+                src={selectedMoment.video_url}
+                poster={selectedMoment.thumbnail_url || selectedMoment.image_url || undefined}
+                controls
+                autoPlay
+                playsInline
+                loop
+                className="w-full h-full object-contain bg-black"
+              />
+            ) : selectedMoment.media_url || selectedMoment.image_url ? (
+              <img
+                src={selectedMoment.media_url || selectedMoment.image_url || undefined}
+                alt={selectedMoment.caption || 'Moment'}
+                className="w-full h-full object-contain bg-black"
+              />
+            ) : (
+              <div className="w-full h-full bg-gradient-to-br from-[#7C3AED]/45 via-[#0A0A0A] to-[#00E5FF]/30 flex items-center justify-center p-8 text-center">
+                <p className="text-xl font-extrabold">{selectedMoment.caption || selectedMoment.text}</p>
+              </div>
+            )}
+
+            <div className="absolute bottom-4 left-4 right-4 z-10 pointer-events-none">
+              <div className="bg-black/60 backdrop-blur-md rounded-2xl p-3 border border-white/10 max-w-md pointer-events-auto space-y-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-extrabold text-xs text-white">{displayName}</span>
+                  <VerifiedNameBadge
+                    isVerified={isAccountVerified}
+                    username={profile.username}
+                    size={13}
+                  />
+                  {getUsernameHandle(profile) && (
+                    <span className="text-[11px] text-[#00E5FF] font-semibold">
+                      {getUsernameHandle(profile)}
+                    </span>
+                  )}
+                </div>
+                {(selectedMoment.caption || selectedMoment.text) && (
+                  <p className="text-xs text-zinc-100 line-clamp-3">
+                    {selectedMoment.caption || selectedMoment.text}
+                  </p>
+                )}
+                <div className="flex items-center gap-1.5 text-[11px] text-zinc-300">
+                  <Music2 size={11} className="text-[#00E5FF]" />
+                  <span>{selectedMoment.music_name || 'Original Sound'}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -147,7 +147,7 @@ interface AggregatedNewsArticle {
 }
 
 let cachedNewsFeed: { items: AggregatedNewsArticle[]; fetchedAt: number } | null = null;
-const NEWS_CACHE_TTL_MS = 3 * 60 * 1000;
+const NEWS_CACHE_TTL_MS = 10 * 60 * 1000;
 
 function isSafePublicHttpUrl(raw?: string | null): boolean {
   if (!raw || typeof raw !== 'string') return false;
@@ -595,19 +595,78 @@ async function createApp() {
     res.json({ items });
   });
 
-  // Real Aggregated News Feed for Moments > News tab
-  app.get('/api/news/feed', requireSupabaseUser, async (req: Request, res: Response) => {
+async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
+  const apiKey = process.env.TMDB_API_KEY?.trim();
+  const token = process.env.TMDB_ACCESS_TOKEN?.trim();
+  if (!apiKey && !token) return [];
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    const url = token
+      ? 'https://api.themoviedb.org/3/trending/movie/week?language=en-US'
+      : `https://api.themoviedb.org/3/trending/movie/week?api_key=${encodeURIComponent(apiKey!)}&language=en-US`;
+    const res = await fetch(url, {
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      results?: {
+        id?: number;
+        title?: string;
+        overview?: string;
+        backdrop_path?: string | null;
+        poster_path?: string | null;
+        release_date?: string;
+        vote_average?: number;
+      }[];
+    };
+    return (json.results || []).slice(0, 6).map((m) => {
+      const title = `Trending Movie: ${decodeHtml(m.title || 'New Release')}`;
+      const imgPath = m.backdrop_path || m.poster_path;
+      const publishedAt =
+        m.release_date && !Number.isNaN(Date.parse(m.release_date))
+          ? new Date(m.release_date).toISOString()
+          : new Date().toISOString();
+      return {
+        id: `tmdb-${m.id || stableNewsId('tmdb', title, title)}`,
+        title,
+        summary: decodeHtml(m.overview || '').slice(0, 260),
+        sourceName: m.vote_average ? `TMDB · ★ ${m.vote_average.toFixed(1)}` : 'TMDB Trending',
+        category: 'Entertainment' as NewsCategory,
+        imageUrl: imgPath ? `https://image.tmdb.org/t/p/w780${imgPath}` : '',
+        videoUrl: null,
+        articleUrl: `https://www.themoviedb.org/movie/${m.id || ''}`,
+        publishedAt,
+        isBreaking: false,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+  // Real Aggregated News Feed for Moments > News tab (10-min cache + category filter)
+  app.get('/api/news/feed', async (req: Request, res: Response) => {
     const forceRefresh = req.query.refresh === '1';
+    const requestedCategory = String(req.query.category || 'All').trim();
+    const filterItems = (list: AggregatedNewsArticle[]) =>
+      !requestedCategory || requestedCategory === 'All'
+        ? list
+        : list.filter((it) => it.category.toLowerCase() === requestedCategory.toLowerCase());
+
     if (!forceRefresh && cachedNewsFeed && Date.now() - cachedNewsFeed.fetchedAt < NEWS_CACHE_TTL_MS) {
+      const filtered = filterItems(cachedNewsFeed.items);
       res.json({
-        items: cachedNewsFeed.items,
-        articles: cachedNewsFeed.items,
+        items: filtered,
+        articles: filtered,
         fetchedAt: new Date(cachedNewsFeed.fetchedAt).toISOString(),
       });
       return;
     }
 
-    const [rssResults, gWorld, gSports, gTech, gEnt, gGhana, ytFootball] = await Promise.all([
+    const [rssResults, gWorld, gSports, gTech, gEnt, gGhana, ytFootball, tmdbEnt] = await Promise.all([
       Promise.all(NEWS_RSS_FEEDS.map(fetchOneNewsRss)),
       fetchGNewsBatch('top-headlines', 'world', 'Global'),
       fetchGNewsBatch('search', 'football premier league champions league', 'Football'),
@@ -615,10 +674,20 @@ async function createApp() {
       fetchGNewsBatch('top-headlines', 'entertainment', 'Entertainment'),
       fetchGNewsBatch('search', 'Ghana news', 'Ghana'),
       fetchYouTubeFootballHighlights(),
+      fetchTmdbEntertainmentNews(),
     ]);
 
     const seenTitles = new Set<string>();
-    const items = [...ytFootball, ...gGhana, ...gSports, ...gWorld, ...gTech, ...gEnt, ...rssResults.flat()]
+    const items = [
+      ...ytFootball,
+      ...tmdbEnt,
+      ...gGhana,
+      ...gSports,
+      ...gWorld,
+      ...gTech,
+      ...gEnt,
+      ...rssResults.flat(),
+    ]
       .filter((item) => {
         const key = item.title.toLowerCase().slice(0, 64);
         if (seenTitles.has(key)) return false;
@@ -629,15 +698,16 @@ async function createApp() {
       .slice(0, 90);
 
     cachedNewsFeed = { items, fetchedAt: Date.now() };
+    const filtered = filterItems(items);
     res.json({
-      items,
-      articles: items,
+      items: filtered,
+      articles: filtered,
       fetchedAt: new Date(cachedNewsFeed.fetchedAt).toISOString(),
     });
   });
 
   // Safe In-App Full Article Reader Proxy (validates public URL & blocks private IPs)
-  app.get('/api/news/article', requireSupabaseUser, async (req: Request, res: Response) => {
+  app.get('/api/news/article', async (req: Request, res: Response) => {
     const targetUrl = String(req.query.url || '').trim();
     if (!isSafePublicHttpUrl(targetUrl)) {
       res.status(400).json({ error: 'Invalid article URL.' });
@@ -726,9 +796,9 @@ async function createApp() {
     } else if (action === 'summarize') {
       taskPrompt = `Summarize this conversation in 3 crisp bullet points focusing on key updates, plans, and decisions:\n${recentChat || userPrompt}`;
     } else if (action === 'suggest_reply') {
-      taskPrompt = `Based on the recent chat below, write ONE short, natural, friendly reply ready to send. Output ONLY the reply text:\n${recentChat}${userPrompt ? `\nNote: ${userPrompt}` : ''}`;
+      taskPrompt = `Based on the recent chat below, write 3 short, natural, friendly reply options ready to send (put each option on its own line, with no numbering or quotes):\n${recentChat}${userPrompt ? `\nNote: ${userPrompt}` : ''}`;
     } else if (action === 'moment_caption') {
-      taskPrompt = `Create an engaging short Moment video caption plus 3 relevant hashtags for:\n${userPrompt || 'a cool Moment video'}`;
+      taskPrompt = `Create 3 engaging short Moment video captions, each with 3 relevant hashtags on its own line, for:\n${userPrompt || 'a cool Moment video'}`;
     } else if (historyBlock) {
       taskPrompt = `Previous conversation:\n${historyBlock}\n\nUser: ${userPrompt}`;
     }

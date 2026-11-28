@@ -23,8 +23,12 @@ import {
   Download,
   Search,
   AlertTriangle,
-  Sparkles,
   Keyboard,
+  Pencil,
+  Copy,
+  Pin,
+  PinOff,
+  Check,
 } from 'lucide-react';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
@@ -32,9 +36,11 @@ import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
 import { useToast } from '../../context/ToastContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
+import { useUserProfile } from '../../context/UserProfileContext';
 import {
   compressImage,
   compressVideoTo720p,
+  copyToClipboard,
   formatBytes,
 } from '../../utils/mediaUtils';
 import {
@@ -42,6 +48,13 @@ import {
   playSendSound,
 } from '../../utils/messageSounds';
 import { normalizeProfileRecord } from '../../utils/friendService';
+import { canEditMessageWithinWindow } from '../../utils/chatMessageCodec';
+import {
+  ChatUserPrefs,
+  getChatPrefs,
+  markDeletedForMe,
+  togglePinAccount,
+} from '../../utils/chatPrefsStorage';
 import {
   getCachedGroupMessages,
   getDisplayName,
@@ -50,7 +63,6 @@ import {
 } from '../../utils/appCache';
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
 import { WeChatHoldToRecordButton, VoiceNotePlayer } from '../Voice/WeChatVoiceBar';
-import FlowAiChatModal from '../AI/FlowAiChatModal';
 import StickerPicker from '../Stickers/StickerPicker';
 import GroupCallOverlay from './GroupCallOverlay';
 import {
@@ -82,6 +94,7 @@ export default function GroupChatRoom({
   const { lowDataMode } = useSettings();
   const { showToast } = useToast();
   const { openKeyboard, syncFieldText } = useFlowKeyboard();
+  const { openUserProfile } = useUserProfile();
 
   const [group, setGroup] = useState<GroupItem>(initialGroup);
   const [members, setMembers] = useState<GroupMember[]>([]);
@@ -91,11 +104,11 @@ export default function GroupChatRoom({
   const [loading, setLoading] = useState(() => !getCachedGroupMessages(initialGroup.id));
   const [text, setText] = useState('');
   const [replyTo, setReplyTo] = useState<GroupMessage | null>(null);
+  const [editingMsg, setEditingMsg] = useState<GroupMessage | null>(null);
   const [showAttach, setShowAttach] = useState(false);
   const [showStickers, setShowStickers] = useState(false);
   const [showMembersSheet, setShowMembersSheet] = useState(false);
   const [showAddMember, setShowAddMember] = useState(false);
-  const [showFlowAi, setShowFlowAi] = useState(false);
   const [memberSearch, setMemberSearch] = useState('');
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
   const [activeMsgMenu, setActiveMsgMenu] = useState<GroupMessage | null>(null);
@@ -103,6 +116,14 @@ export default function GroupChatRoom({
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [typingNames, setTypingNames] = useState<string[]>([]);
   const [groupCall, setGroupCall] = useState<GroupCallSession | null>(null);
+  const [chatPrefs, setChatPrefs] = useState<ChatUserPrefs>(() => getChatPrefs(profile?.id));
+
+  useEffect(() => {
+    setChatPrefs(getChatPrefs(profile?.id));
+    const onPrefsChanged = () => setChatPrefs(getChatPrefs(profile?.id));
+    window.addEventListener('flow:chat-prefs-changed', onPrefsChanged);
+    return () => window.removeEventListener('flow:chat-prefs-changed', onPrefsChanged);
+  }, [profile?.id]);
 
   // Voice recording state
   const [recordingVoice, setRecordingVoice] = useState(false);
@@ -183,6 +204,8 @@ export default function GroupChatRoom({
           r.reactions && typeof r.reactions === 'object'
             ? (r.reactions as Record<string, string[]>)
             : {},
+        is_edited: Boolean(r.is_edited),
+        edited_at: typeof r.edited_at === 'string' ? r.edited_at : null,
         deleted_for_everyone: Boolean(r.deleted_for_everyone),
         created_at: String(r.created_at || new Date().toISOString()),
         sender: r.sender
@@ -245,6 +268,19 @@ export default function GroupChatRoom({
           onGroupUpdated();
         }
       )
+      .on('broadcast', { event: 'group_message_edited' }, ({ payload }) => {
+        const p = payload as { messageId?: string; content?: string; editedAt?: string };
+        if (!p?.messageId || typeof p.content !== 'string') return;
+        setMessages((prev) => {
+          const next = prev.map((m) =>
+            m.id === p.messageId
+              ? { ...m, content: p.content!, is_edited: true, edited_at: p.editedAt || new Date().toISOString() }
+              : m
+          );
+          setCachedGroupMessages(group.id, next);
+          return next;
+        });
+      })
       .on('presence', { event: 'sync' }, syncTyping)
       .on('presence', { event: 'join' }, syncTyping)
       .on('presence', { event: 'leave' }, syncTyping)
@@ -362,9 +398,60 @@ export default function GroupChatRoom({
     onGroupUpdated();
   };
 
+  const saveEditedGroupMessage = async (msg: GroupMessage, rawNewText: string) => {
+    const trimmed = rawNewText.trim();
+    if (!trimmed) return;
+    if (!canEditMessageWithinWindow(msg.created_at)) {
+      showToast('Messages can only be edited within 15 minutes', 'error');
+      setEditingMsg(null);
+      setText('');
+      return;
+    }
+    const editedAt = new Date().toISOString();
+    setMessages((prev) => {
+      const next = prev.map((m) =>
+        m.id === msg.id ? { ...m, content: trimmed, is_edited: true, edited_at: editedAt } : m
+      );
+      setCachedGroupMessages(group.id, next);
+      return next;
+    });
+    setEditingMsg(null);
+    setText('');
+    setTyping(false);
+
+    let { error } = await supabase
+      .from('group_messages')
+      .update({ content: trimmed, is_edited: true, edited_at: editedAt })
+      .eq('id', msg.id);
+    if (error) {
+      const retry = await supabase
+        .from('group_messages')
+        .update({ content: trimmed })
+        .eq('id', msg.id);
+      error = retry.error;
+    }
+    if (error) {
+      showToast(error.message || 'Could not save edit', 'error');
+      loadMessages();
+      return;
+    }
+    channelRef.current
+      ?.send({
+        type: 'broadcast',
+        event: 'group_message_edited',
+        payload: { messageId: msg.id, content: trimmed, editedAt },
+      })
+      .catch(() => {});
+    onGroupUpdated();
+  };
+
   const sendGroupPlainText = async (rawText: string) => {
     const trimmed = rawText.trim();
     if (!trimmed) return;
+    if (editingMsg) {
+      await saveEditedGroupMessage(editingMsg, trimmed);
+      return;
+    }
     setText('');
     setTyping(false);
     playSendSound();
@@ -573,9 +660,9 @@ export default function GroupChatRoom({
   );
 
   return (
-    <div className="h-full flex flex-col bg-[#0A0A0A] text-white relative">
+    <div className="w-full max-w-full h-full min-h-0 flex flex-col bg-[#0A0A0A] text-white relative overflow-hidden">
       {/* Header */}
-      <header className="h-14 px-2.5 border-b border-white/10 bg-[#12121A]/95 backdrop-blur-xl flex items-center justify-between gap-2 shrink-0">
+      <header className="h-14 px-2 border-b border-white/10 bg-[#12121A]/95 backdrop-blur-xl flex items-center justify-between gap-1.5 shrink-0 w-full">
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <button
             type="button"
@@ -617,17 +704,6 @@ export default function GroupChatRoom({
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={() => setShowFlowAi(true)}
-            className="min-h-[36px] px-2.5 flex items-center gap-1 rounded-xl bg-gradient-to-r from-[#7C3AED]/25 to-[#00E5FF]/15 border border-[#7C3AED]/50 text-[#00E5FF] hover:bg-[#7C3AED]/35 text-[11px] font-extrabold shrink-0"
-            title="Open @FLOW AI Assistant"
-            aria-label="Open @FLOW AI Assistant"
-          >
-            <Sparkles size={13} className="text-[#7C3AED]" />
-            <span className="hidden sm:inline">@FLOW AI</span>
-            <span className="sm:hidden">AI</span>
-          </button>
-          <button
-            type="button"
             onClick={() =>
               profile &&
               setGroupCall({ group, callType: 'voice', initiatorId: profile.id })
@@ -652,24 +728,27 @@ export default function GroupChatRoom({
       </header>
 
       {/* Messages Feed */}
-      <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3">
+      <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-3">
         {loading ? (
           <p className="text-center text-xs text-zinc-500 py-12">Loading group messages...</p>
-        ) : messages.length === 0 ? (
+        ) : messages.filter((m) => !chatPrefs.deletedForMeIds[m.id]).length === 0 ? (
           <div className="py-16 text-center space-y-2">
             <Users size={30} className="mx-auto text-[#7C3AED]/60" />
             <p className="text-sm font-bold text-zinc-300">Welcome to {group.name}</p>
             <p className="text-xs text-zinc-500">Say hello or start a group call!</p>
           </div>
         ) : (
-          messages.map((msg) => {
-            const isMine = msg.sender_id === profile?.id;
-            const memberProfile = members.find((m) => m.user_id === msg.sender_id)?.profile;
-            const senderProfile = isMine ? profile : msg.sender || memberProfile;
-            const senderName = senderProfile ? getDisplayName(senderProfile) : 'Member';
-            const parentMsg = msg.reply_to_id
-              ? messages.find((m) => m.id === msg.reply_to_id)
-              : null;
+          messages
+            .filter((m) => !chatPrefs.deletedForMeIds[m.id])
+            .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
+            .map((msg) => {
+              const isMine = msg.sender_id === profile?.id;
+              const memberProfile = members.find((m) => m.user_id === msg.sender_id)?.profile;
+              const senderProfile = isMine ? profile : msg.sender || memberProfile;
+              const senderName = senderProfile ? getDisplayName(senderProfile) : 'Member';
+              const parentMsg = msg.reply_to_id
+                ? messages.find((m) => m.id === msg.reply_to_id)
+                : null;
             const reactionEntries = Object.entries(msg.reactions || {}).filter(
               ([, users]) => Array.isArray(users) && users.length > 0
             );
@@ -680,8 +759,12 @@ export default function GroupChatRoom({
                 className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
               >
                 {/* Sender Name + Avatar Above Each Message */}
-                <div
-                  className={`flex items-center gap-1.5 mb-1 px-0.5 ${
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (senderProfile?.id) openUserProfile(senderProfile, 'details');
+                  }}
+                  className={`flex items-center gap-1.5 mb-1 px-0.5 hover:opacity-90 ${
                     isMine ? 'flex-row-reverse' : 'flex-row'
                   }`}
                 >
@@ -694,11 +777,30 @@ export default function GroupChatRoom({
                   />
                   <span className="text-[11px] font-bold text-zinc-300 flex items-center gap-1">
                     <span>{isMine ? 'You' : senderName}</span>
-                    {!isMine && <VerifiedNameBadge isVerified={senderProfile?.is_verified} size={11} />}
+                    <VerifiedNameBadge
+                      isVerified={senderProfile?.is_verified}
+                      username={senderProfile?.username}
+                      size={11}
+                    />
                   </span>
-                </div>
+                </button>
 
                 {/* Message Bubble */}
+                {(msg.type === 'voice' || msg.type === 'audio') && msg.media_url && !msg.deleted_for_everyone ? (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setActiveMsgMenu(msg);
+                    }}
+                  >
+                    <VoiceNotePlayer
+                      url={msg.media_url}
+                      duration={msg.duration}
+                      isMine={isMine}
+                    />
+                  </div>
+                ) : (
                 <div
                   onClick={() => setActiveMsgMenu(activeMsgMenu?.id === msg.id ? null : msg)}
                   className={`max-w-[80%] sm:max-w-[68%] rounded-2xl px-3.5 py-2.5 text-sm border cursor-pointer transition ${
@@ -741,14 +843,6 @@ export default function GroupChatRoom({
                         </span>
                       </span>
                     </button>
-                  ) : (msg.type === 'voice' || msg.type === 'audio') && msg.media_url ? (
-                    <div onClick={(e) => e.stopPropagation()}>
-                      <VoiceNotePlayer
-                        url={msg.media_url}
-                        duration={msg.duration}
-                        isMine={isMine}
-                      />
-                    </div>
                   ) : msg.type === 'document' && msg.media_url ? (
                     <a
                       href={msg.media_url}
@@ -776,6 +870,7 @@ export default function GroupChatRoom({
                     <p className="whitespace-pre-wrap break-words">{msg.content}</p>
                   )}
                 </div>
+                )}
 
                 {/* Reaction Pills */}
                 {reactionEntries.length > 0 && !msg.deleted_for_everyone && (
@@ -797,16 +892,21 @@ export default function GroupChatRoom({
                   </div>
                 )}
 
-                <span className="text-[10px] text-zinc-500 mt-0.5 px-1 tabular-nums">
-                  {new Date(msg.created_at).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
+                <span className="text-[10px] text-zinc-500 mt-0.5 px-1 tabular-nums flex items-center gap-1.5">
+                  <span>
+                    {new Date(msg.created_at).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                  {msg.is_edited && !msg.deleted_for_everyone && (
+                    <span className="italic text-[#00E5FF]/85">Edited</span>
+                  )}
                 </span>
 
                 {/* Message Action Popup */}
                 {activeMsgMenu?.id === msg.id && !msg.deleted_for_everyone && (
-                  <div className="mt-1 p-1.5 rounded-2xl bg-[#1A1A26] border border-white/15 flex items-center gap-1 shadow-xl z-10">
+                  <div className="mt-1 p-1.5 rounded-2xl bg-[#1A1A26] border border-white/15 flex flex-wrap items-center gap-1 shadow-xl z-10">
                     {REACTION_EMOJIS.map((em) => (
                       <button
                         key={em}
@@ -820,6 +920,7 @@ export default function GroupChatRoom({
                     <button
                       type="button"
                       onClick={() => {
+                        setEditingMsg(null);
                         setReplyTo(msg);
                         setActiveMsgMenu(null);
                       }}
@@ -828,12 +929,55 @@ export default function GroupChatRoom({
                     >
                       <Reply size={14} />
                     </button>
+                    {msg.content && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await copyToClipboard(msg.content);
+                          showToast('Copied', 'info');
+                          setActiveMsgMenu(null);
+                        }}
+                        className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-200"
+                        title="Copy"
+                      >
+                        <Copy size={14} />
+                      </button>
+                    )}
+                    {isMine && msg.type === 'text' && canEditMessageWithinWindow(msg.created_at) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplyTo(null);
+                          setEditingMsg(msg);
+                          setText(msg.content || '');
+                          setActiveMsgMenu(null);
+                        }}
+                        className="p-1.5 rounded-lg hover:bg-white/10 text-emerald-400"
+                        title="Edit (15 min)"
+                      >
+                        <Pencil size={14} />
+                      </button>
+                    )}
+                    {profile?.id && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextPrefs = markDeletedForMe(profile.id, msg.id);
+                          setChatPrefs(nextPrefs);
+                          setActiveMsgMenu(null);
+                        }}
+                        className="px-2 py-1 rounded-lg hover:bg-white/10 text-[10px] font-bold text-zinc-300"
+                        title="Delete for Me"
+                      >
+                        Del Me
+                      </button>
+                    )}
                     {(isMine || isAdmin) && (
                       <button
                         type="button"
                         onClick={() => deleteMessage(msg)}
                         className="p-1.5 rounded-lg hover:bg-white/10 text-red-400"
-                        title="Delete"
+                        title="Delete for Everyone"
                       >
                         <Trash2 size={14} />
                       </button>
@@ -869,8 +1013,29 @@ export default function GroupChatRoom({
         </div>
       )}
 
+      {/* Editing Preview */}
+      {editingMsg && (
+        <div className="px-3 py-1.5 bg-[#12121A] border-t border-white/10 flex items-center justify-between text-xs">
+          <span className="truncate text-emerald-300 flex items-center gap-1.5">
+            <Pencil size={12} />
+            <strong>Editing:</strong>
+            <span className="text-zinc-300 truncate">{editingMsg.content}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setEditingMsg(null);
+              setText('');
+            }}
+            className="p-1 text-zinc-400 hover:text-white"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {/* Reply Preview */}
-      {replyTo && (
+      {replyTo && !editingMsg && (
         <div className="px-3 py-1.5 bg-[#12121A] border-t border-white/10 flex items-center justify-between text-xs">
           <span className="truncate text-zinc-300">
             <strong className="text-[#00E5FF]">Replying to: </strong>
@@ -950,30 +1115,27 @@ export default function GroupChatRoom({
       {/* Composer */}
       <form
         onSubmit={handleSendText}
-        className="px-2.5 py-2 border-t border-white/10 bg-[#12121A] flex items-center gap-2 shrink-0"
+        className="px-2 py-1 max-h-[48px] min-h-[44px] border-t border-white/10 bg-[#12121A] flex items-center gap-1.5 shrink-0 w-full"
       >
-        <button
-          type="button"
-          onClick={() => {
-            setShowStickers(false);
-            setShowAttach((s) => !s);
-          }}
-          className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-white/[0.06] text-zinc-300 hover:text-white"
-          aria-label="Attach media"
-        >
-          <Plus size={19} />
-        </button>
+        <WeChatHoldToRecordButton
+          compact
+          activeBg="#7C3AED"
+          activeText="#FFFFFF"
+          iconColor="#00E5FF"
+          onRecordingChange={setRecordingVoice}
+          onSendVoice={handleGroupWeChatVoice}
+        />
 
         {recordingVoice ? (
-          <div className="flex-1 flex items-center justify-between gap-2 px-3 min-h-[40px] rounded-xl bg-[#7C3AED]/20 border border-[#00E5FF]/40 text-xs">
-            <span className="flex items-center gap-2 font-bold">
+          <div className="flex-1 flex items-center justify-between gap-2 px-3 min-h-[34px] rounded-xl bg-[#7C3AED]/20 border border-[#00E5FF]/40 text-xs">
+            <span className="flex items-center gap-2 font-bold truncate">
               <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
-              <span className="text-zinc-200">Recording voice note...</span>
+              <span className="text-zinc-200 truncate">Recording...</span>
             </span>
-            <span className="text-[11px] text-[#00E5FF] font-semibold">Release to send</span>
+            <span className="text-[10px] text-[#00E5FF] font-semibold shrink-0">Release to send</span>
           </div>
         ) : (
-          <div className="flex-1 flex items-center gap-1.5 min-w-0 px-3 min-h-[40px] rounded-xl bg-white/[0.06] border border-white/10 focus-within:border-[#00E5FF]">
+          <div className="flex-1 flex items-center gap-1 min-w-0 px-2.5 min-h-[34px] max-h-[38px] rounded-xl bg-white/[0.06] border border-white/10 focus-within:border-[#00E5FF]">
             <input
               value={text}
               onChange={(e) => {
@@ -982,7 +1144,7 @@ export default function GroupChatRoom({
                 setTyping(e.target.value.trim().length > 0);
               }}
               placeholder={`Message ${group.name}...`}
-              className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder:text-zinc-500 outline-none"
+              className="flex-1 min-w-0 bg-transparent text-[14px] text-white placeholder:text-zinc-500 outline-none"
             />
             <button
               type="button"
@@ -1004,28 +1166,31 @@ export default function GroupChatRoom({
               title="Open FLOW Keyboard"
               aria-label="Open FLOW Keyboard"
             >
-              <Keyboard size={16} />
+              <Keyboard size={15} />
             </button>
           </div>
         )}
 
-        {text.trim().length > 0 && !recordingVoice ? (
-          <button
-            type="submit"
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white"
-            aria-label="Send message"
-          >
-            <Send size={17} />
-          </button>
-        ) : (
-          <WeChatHoldToRecordButton
-            activeBg="#7C3AED"
-            activeText="#FFFFFF"
-            iconColor="#00E5FF"
-            onRecordingChange={setRecordingVoice}
-            onSendVoice={handleGroupWeChatVoice}
-          />
-        )}
+        <button
+          type="button"
+          onClick={() => {
+            setShowStickers(false);
+            setShowAttach((s) => !s);
+          }}
+          className="h-8 w-8 flex items-center justify-center rounded-xl bg-white/[0.06] text-zinc-300 hover:text-white shrink-0"
+          aria-label="Attach media"
+        >
+          <Plus size={17} />
+        </button>
+
+        <button
+          type="submit"
+          disabled={!text.trim()}
+          className="h-8 w-8 flex items-center justify-center rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white shrink-0 disabled:opacity-40"
+          aria-label={editingMsg ? 'Save edit' : 'Send message'}
+        >
+          {editingMsg ? <Check size={15} /> : <Send size={15} />}
+        </button>
       </form>
 
       {/* Group Members & Admin Info Sheet */}
@@ -1129,15 +1294,34 @@ export default function GroupChatRoom({
               )}
 
               <div className="space-y-2">
-                {members.map((m) => {
+                {[...members]
+                  .sort((a, b) => {
+                    const aPin = chatPrefs.pinnedAccountIds.indexOf(a.user_id);
+                    const bPin = chatPrefs.pinnedAccountIds.indexOf(b.user_id);
+                    if (aPin !== -1 && bPin !== -1) return aPin - bPin;
+                    if (aPin !== -1) return -1;
+                    if (bPin !== -1) return 1;
+                    return 0;
+                  })
+                  .map((m) => {
                   const mName = m.profile ? getDisplayName(m.profile) : 'Member';
                   const isMe = m.user_id === profile?.id;
+                  const isPinnedMember = chatPrefs.pinnedAccountIds.includes(m.user_id);
                   return (
                     <div
                       key={m.user_id}
                       className="flex items-center justify-between gap-2 p-2.5 rounded-2xl bg-white/[0.03] border border-white/10"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (m.profile?.id) {
+                            setShowMembersSheet(false);
+                            openUserProfile(m.profile, 'details');
+                          }
+                        }}
+                        className="flex items-center gap-2.5 min-w-0 text-left flex-1 hover:opacity-90"
+                      >
                         <ProfileAvatar
                           profile={m.profile}
                           fallbackName={mName}
@@ -1150,7 +1334,14 @@ export default function GroupChatRoom({
                             <span className="truncate">
                               {mName} {isMe ? '(You)' : ''}
                             </span>
-                            <VerifiedNameBadge isVerified={m.profile?.is_verified} size={12} />
+                            <VerifiedNameBadge
+                              isVerified={m.profile?.is_verified}
+                              username={m.profile?.username}
+                              size={12}
+                            />
+                            {isPinnedMember && (
+                              <span className="text-[10px] text-[#00E5FF] shrink-0">📌</span>
+                            )}
                           </p>
                           <p className="text-[11px] text-zinc-400 truncate">
                             {getUsernameHandle(m.profile) || '@member'}
@@ -1159,29 +1350,52 @@ export default function GroupChatRoom({
                             )}
                           </p>
                         </div>
-                      </div>
+                      </button>
 
-                      {isAdmin && !isMe && (
-                        <div className="flex items-center gap-1 shrink-0">
+                      <div className="flex items-center gap-1 shrink-0">
+                        {!isMe && profile?.id && (
                           <button
                             type="button"
-                            onClick={() => toggleAdminRole(m)}
-                            className="px-2 py-1 rounded-lg bg-white/10 hover:bg-[#7C3AED]/40 text-[11px] font-bold flex items-center gap-1"
-                            title={m.role === 'admin' ? 'Remove Admin' : 'Make Admin'}
+                            onClick={() => {
+                              const { prefs, pinned } = togglePinAccount(profile.id, m.user_id);
+                              setChatPrefs(prefs);
+                              showToast(
+                                pinned ? `Pinned ${mName} to top` : `Unpinned ${mName}`,
+                                'info'
+                              );
+                            }}
+                            className={`p-1.5 rounded-lg border transition ${
+                              isPinnedMember
+                                ? 'bg-[#7C3AED]/25 border-[#00E5FF]/50 text-[#00E5FF]'
+                                : 'bg-white/5 border-white/10 text-zinc-400 hover:text-white'
+                            }`}
+                            title={isPinnedMember ? 'Unpin account' : 'Pin account to top'}
                           >
-                            <ShieldCheck size={12} className="text-[#00E5FF]" />
-                            {m.role === 'admin' ? 'Demote' : 'Make Admin'}
+                            {isPinnedMember ? <PinOff size={12} /> : <Pin size={12} />}
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => removeMemberFromGroup(m.user_id)}
-                            className="p-1.5 rounded-lg bg-red-500/15 text-red-400 hover:bg-red-500/25"
-                            title="Remove Member"
-                          >
-                            <UserMinus size={13} />
-                          </button>
-                        </div>
-                      )}
+                        )}
+                        {isAdmin && !isMe && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => toggleAdminRole(m)}
+                              className="px-2 py-1 rounded-lg bg-white/10 hover:bg-[#7C3AED]/40 text-[11px] font-bold flex items-center gap-1"
+                              title={m.role === 'admin' ? 'Remove Admin' : 'Make Admin'}
+                            >
+                              <ShieldCheck size={12} className="text-[#00E5FF]" />
+                              {m.role === 'admin' ? 'Demote' : 'Make Admin'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeMemberFromGroup(m.user_id)}
+                              className="p-1.5 rounded-lg bg-red-500/15 text-red-400 hover:bg-red-500/25"
+                              title="Remove Member"
+                            >
+                              <UserMinus size={13} />
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -1268,24 +1482,6 @@ export default function GroupChatRoom({
           onEnd={() => setGroupCall(null)}
         />
       )}
-
-      {/* @FLOW AI Assistant Modal */}
-      <FlowAiChatModal
-        open={showFlowAi}
-        mode="assist"
-        contextMessages={messages.slice(-15).map((m) => ({
-          sender:
-            m.sender_id === profile?.id
-              ? 'Me'
-              : m.sender
-                ? getDisplayName(m.sender)
-                : 'Member',
-          text: m.content || m.type,
-        }))}
-        draftText={text}
-        onClose={() => setShowFlowAi(false)}
-        onInsertText={(aiText) => setText(aiText)}
-      />
     </div>
   );
 }

@@ -21,24 +21,30 @@ import {
   Trash2,
   Sticker,
   Keyboard,
+  Pin,
+  PinOff,
 } from 'lucide-react';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
+import { useUserProfile } from '../../context/UserProfileContext';
 import { useViewportVideoFeed } from '../../hooks/useViewportVideoFeed';
 import { loadFriendshipsAndRequests, normalizeProfileRecord } from '../../utils/friendService';
 import { copyToClipboard, formatDuration } from '../../utils/mediaUtils';
 import {
+  getCachedMoments,
   getCachedProfile,
   getDisplayName,
   getUsernameHandle,
   isProfileComplete,
+  setCachedMoments,
   setCachedProfiles,
 } from '../../utils/appCache';
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
 import { WeChatHoldToRecordButton, VoiceNotePlayer } from '../Voice/WeChatVoiceBar';
 import { getDmChatId, insertCompatibleMessage } from '../../utils/chatMessageCodec';
+import { getChatPrefs, togglePinAccount } from '../../utils/chatPrefsStorage';
 import StickerPicker from '../Stickers/StickerPicker';
 import ReportModal from '../Modals/ReportModal';
 import SearchMomentsView from './SearchMomentsView';
@@ -75,17 +81,21 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
   const { profile } = useAuth();
   const { showToast } = useToast();
   const { openKeyboard } = useFlowKeyboard();
+  const { openUserProfile } = useUserProfile();
 
   const [subTab, setSubTab] = useState<MomentsSubTab>('forYou');
   const [searchSeed, setSearchSeed] = useState('');
-  const [moments, setMoments] = useState<MomentItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [moments, setMoments] = useState<MomentItem[]>(() => getCachedMoments() || []);
+  const [loading, setLoading] = useState(() => !(getCachedMoments()?.length));
 
   const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
   const [savedIds, setSavedIds] = useState<Set<string>>(new Set());
   const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
   const [acceptedFriendIds, setAcceptedFriendIds] = useState<Set<string>>(new Set());
   const [commentCounts, setCommentCounts] = useState<Record<string, number>>({});
+  const [pinnedAccountIds, setPinnedAccountIds] = useState<string[]>(() =>
+    getChatPrefs(profile?.id).pinnedAccountIds
+  );
 
   // Fullscreen modals / subviews
   const [showMyMoments, setShowMyMoments] = useState(false);
@@ -133,15 +143,30 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
           loadFriendshipsAndRequests(supabase, profile.id),
         ]);
 
-      if (momentsRes.data) {
-        const rawList = momentsRes.data as unknown as Array<
+      let resolvedMomentsRows = momentsRes.data as
+        | Array<MomentItem & { author?: Record<string, unknown> | null }>
+        | null;
+
+      if (momentsRes.error) {
+        const fallbackRes = await supabase
+          .from('moments')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(80);
+        resolvedMomentsRows = (fallbackRes.data || []) as unknown as Array<
           MomentItem & { author?: Record<string, unknown> | null }
         >;
+      }
+
+      if (resolvedMomentsRows) {
+        const rawList = resolvedMomentsRows;
         const missingIds = new Set<string>();
         const preNormalized = rawList.map((row) => {
           const author = row.author
             ? normalizeProfileRecord(row.author)
-            : getCachedProfile(row.user_id) || undefined;
+            : row.user_id === profile.id
+              ? profile
+              : getCachedProfile(row.user_id) || undefined;
           if (!author && row.user_id) {
             missingIds.add(row.user_id);
           }
@@ -177,6 +202,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
         }
 
         setMoments(preNormalized);
+        setCachedMoments(preNormalized);
       }
       if (likesRes.data) {
         setLikedIds(
@@ -221,6 +247,30 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
     onDetailViewChange?.(showMyMoments || showCreateModal || Boolean(reportTarget));
   }, [showMyMoments, showCreateModal, reportTarget, onDetailViewChange]);
 
+  useEffect(() => {
+    const onFollowChanged = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ targetId?: string; isFollowing?: boolean }>).detail;
+      if (!detail?.targetId) return;
+      setFollowingIds((prev) => {
+        const next = new Set(prev);
+        if (detail.isFollowing) next.add(detail.targetId!);
+        else next.delete(detail.targetId!);
+        return next;
+      });
+    };
+    window.addEventListener('flow:follow-changed', onFollowChanged);
+    return () => window.removeEventListener('flow:follow-changed', onFollowChanged);
+  }, []);
+
+  useEffect(() => {
+    setPinnedAccountIds(getChatPrefs(profile?.id).pinnedAccountIds);
+    const onPrefsChanged = () => {
+      setPinnedAccountIds(getChatPrefs(profile?.id).pinnedAccountIds);
+    };
+    window.addEventListener('flow:chat-prefs-changed', onPrefsChanged);
+    return () => window.removeEventListener('flow:chat-prefs-changed', onPrefsChanged);
+  }, [profile?.id]);
+
   // Realtime updates for Moments, Likes, Comments, Follows
   useEffect(() => {
     if (!profile?.id) return;
@@ -238,17 +288,26 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
     };
   }, [profile?.id, loadAllMomentsData]);
 
-  // Filter Moments by visibility ('everyone' | 'friends' | 'only_me')
+  // Filter Moments by visibility ('everyone' | 'friends' | 'only_me') and prioritize pinned creators
   const visibleMoments = useMemo(() => {
     if (!profile?.id) return [];
-    return moments.filter((m) => {
+    const filtered = moments.filter((m) => {
       const vis = m.visibility || 'everyone';
       if (m.user_id === profile.id) return true;
       if (vis === 'only_me') return false;
       if (vis === 'friends') return acceptedFriendIds.has(m.user_id);
       return true;
     });
-  }, [moments, profile?.id, acceptedFriendIds]);
+    if (pinnedAccountIds.length === 0) return filtered;
+    return [...filtered].sort((a, b) => {
+      const aPin = pinnedAccountIds.indexOf(a.user_id);
+      const bPin = pinnedAccountIds.indexOf(b.user_id);
+      if (aPin !== -1 && bPin !== -1) return aPin - bPin;
+      if (aPin !== -1) return -1;
+      if (bPin !== -1) return 1;
+      return 0;
+    });
+  }, [moments, profile?.id, acceptedFriendIds, pinnedAccountIds]);
 
   const myMoments = useMemo(() => {
     if (!profile?.id) return [];
@@ -428,6 +487,16 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
         );
       if (!error) showToast('Following creator', 'success');
     }
+  };
+
+  const handleTogglePinCreator = (creatorId: string, creatorLabel: string) => {
+    if (!profile?.id || creatorId === profile.id) return;
+    const { prefs, pinned } = togglePinAccount(profile.id, creatorId);
+    setPinnedAccountIds(prefs.pinnedAccountIds);
+    showToast(
+      pinned ? `Pinned ${creatorLabel} to top` : `Unpinned ${creatorLabel}`,
+      'info'
+    );
   };
 
   const triggerHeartBurst = (momentId: string, clientX: number, clientY: number, rect: DOMRect) => {
@@ -754,9 +823,28 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
           className="flow-immersive-dark h-full w-full overflow-y-scroll snap-y snap-mandatory no-scrollbar overscroll-y-contain bg-black"
         >
           {loading ? (
-            <div className="h-full w-full flex flex-col items-center justify-center gap-3">
-              <div className="w-10 h-10 rounded-full border-2 border-[#00E5FF] border-t-transparent animate-spin" />
-              <p className="text-xs text-zinc-400 font-semibold">Loading Moments...</p>
+            <div className="h-full w-full relative bg-[#0A0A0A] overflow-hidden p-4 flex flex-col justify-end">
+              <div
+                aria-hidden="true"
+                className="absolute inset-0 animate-pulse"
+                style={{
+                  background:
+                    'radial-gradient(circle at 50% 35%, rgba(124, 58, 237, 0.25), transparent 60%), radial-gradient(circle at 25% 80%, rgba(0, 229, 255, 0.16), transparent 55%)',
+                }}
+              />
+              <div className="relative z-10 flex items-end justify-between gap-4 pb-2">
+                <div className="flex-1 space-y-2.5 animate-pulse">
+                  <div className="h-4 w-36 rounded-lg bg-white/15" />
+                  <div className="h-3.5 w-60 max-w-full rounded-lg bg-white/10" />
+                  <div className="h-3 w-44 rounded-lg bg-white/10" />
+                </div>
+                <div className="flex flex-col items-center gap-3.5 animate-pulse">
+                  <div className="w-11 h-11 rounded-full bg-white/15" />
+                  <div className="w-11 h-11 rounded-full bg-white/10" />
+                  <div className="w-11 h-11 rounded-full bg-white/10" />
+                  <div className="w-11 h-11 rounded-full bg-white/10" />
+                </div>
+              </div>
             </div>
           ) : visibleMoments.length === 0 ? (
             <div className="h-full w-full flex flex-col items-center justify-center p-6 text-center space-y-4 bg-[#0A0A0A]">
@@ -813,23 +901,59 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                   {/* Video / Photo / Text Background — Lazy load video only for active +/- 1 slide */}
                   {isVideo && mediaUrl ? (
                     isNearViewport ? (
-                      <video
-                        ref={registerVideoRef(m.id)}
-                        src={mediaUrl}
-                        loop
-                        playsInline
-                        preload="metadata"
+                      <div
+                        className="w-full h-full relative"
+                        style={{
+                          background:
+                            'radial-gradient(circle at 50% 40%, rgba(124, 58, 237, 0.28), #0A0A0A 72%)',
+                        }}
+                      >
+                        {(m.thumbnail_url || m.image_url) && (
+                          <img
+                            src={m.thumbnail_url || m.image_url || undefined}
+                            alt=""
+                            aria-hidden="true"
+                            className="absolute inset-0 w-full h-full object-cover opacity-85"
+                          />
+                        )}
+                        <video
+                          ref={registerVideoRef(m.id)}
+                          src={
+                            mediaUrl.startsWith('http') && !mediaUrl.includes('#')
+                              ? `${mediaUrl}#t=0.05`
+                              : mediaUrl
+                          }
+                          poster={m.thumbnail_url || m.image_url || undefined}
+                          loop
+                          playsInline
+                          preload={idx === activeSlideIndex ? 'auto' : 'metadata'}
+                          className="relative z-[1] w-full h-full object-cover"
+                        />
+                      </div>
+                    ) : m.thumbnail_url || m.image_url ? (
+                      <img
+                        src={m.thumbnail_url || m.image_url || undefined}
+                        alt={m.caption || 'Moment video thumbnail'}
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover"
                       />
                     ) : (
-                      <div className="w-full h-full bg-[#0A0A0A] flex items-center justify-center">
-                        <Film size={40} className="text-[#7C3AED]/40" />
+                      <div className="w-full h-full bg-gradient-to-br from-[#7C3AED]/30 via-[#0A0A0A] to-[#00E5FF]/20 flex flex-col items-center justify-center p-6 text-center gap-3">
+                        <Film size={40} className="text-[#00E5FF]/70" />
+                        {(m.caption || m.text) && (
+                          <p className="text-sm font-bold text-white/80 line-clamp-3 max-w-xs">
+                            {m.caption || m.text}
+                          </p>
+                        )}
                       </div>
                     )
                   ) : mediaUrl ? (
                     <img
                       src={mediaUrl}
                       alt={m.caption || 'Moment'}
+                      loading={isNearViewport ? 'eager' : 'lazy'}
+                      decoding="async"
                       className="w-full h-full object-cover"
                     />
                   ) : (
@@ -873,14 +997,21 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                   >
                     {/* Creator Avatar + Verified Badge + Follow badge */}
                     <div className="relative mb-1">
-                      <ProfileAvatar
-                        profile={m.author}
-                        fallbackName={creatorName}
-                        sizeClass="w-12 h-12 text-sm"
-                        roundedClass="rounded-full"
-                        ringClass="ring-2 ring-[#7C3AED]"
-                        badgeSize={14}
-                      />
+                      <button
+                        type="button"
+                        onClick={() => openUserProfile(m.author || { id: m.user_id }, 'moments')}
+                        className="block rounded-full cursor-pointer"
+                        aria-label={`View ${creatorName || creatorHandle || 'creator'} profile`}
+                      >
+                        <ProfileAvatar
+                          profile={m.author}
+                          fallbackName={creatorName}
+                          sizeClass="w-12 h-12 text-sm"
+                          roundedClass="rounded-full"
+                          ringClass="ring-2 ring-[#7C3AED]"
+                          badgeSize={14}
+                        />
+                      </button>
                       {!isOwn && (
                         <button
                           type="button"
@@ -972,33 +1103,92 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                     )}
                   </div>
 
-                  {/* Bottom Left Overlay: Creator + Caption + Hashtags + Music */}
+                  {/* Bottom Left Overlay: Photo + Name ✓ + @username + Follow button FIRST, Caption below */}
                   <div
                     onClick={(e) => e.stopPropagation()}
                     className="absolute left-4 right-20 bottom-5 z-20 space-y-2"
                   >
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="font-extrabold text-sm text-white drop-shadow">
-                        {creatorName}
-                      </span>
-                      <VerifiedNameBadge isVerified={m.author?.is_verified} size={14} />
-                      {creatorHandle && (
-                        <span className="text-xs font-semibold text-[#00E5FF] drop-shadow">
-                          {creatorHandle}
-                        </span>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => openUserProfile(m.author || { id: m.user_id }, 'moments')}
+                        className="inline-flex items-center gap-2 text-left hover:opacity-90 max-w-full"
+                      >
+                        <ProfileAvatar
+                          profile={m.author}
+                          fallbackName={creatorName || creatorHandle || 'Creator'}
+                          sizeClass="w-9 h-9 text-xs"
+                          roundedClass="rounded-full"
+                          ringClass="ring-2 ring-[#7C3AED]/80"
+                          badgeSize={11}
+                        />
+                        <div className="min-w-0 leading-tight">
+                          <div className="flex items-center gap-1">
+                            <span className="font-extrabold text-sm text-white drop-shadow truncate">
+                              {creatorName || creatorHandle}
+                            </span>
+                            <VerifiedNameBadge
+                              isVerified={m.author?.is_verified}
+                              username={m.author?.username}
+                              size={14}
+                            />
+                          </div>
+                          {creatorHandle && creatorHandle !== creatorName && (
+                            <p className="text-[11px] font-semibold text-[#00E5FF] drop-shadow truncate">
+                              {creatorHandle}
+                            </p>
+                          )}
+                        </div>
+                      </button>
+
+                      {!isOwn && (
+                        <button
+                          type="button"
+                          onClick={() => toggleFollow(m.user_id)}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold flex items-center gap-1 transition shrink-0 ${
+                            isFollowing
+                              ? 'bg-white/15 border border-white/25 text-white hover:bg-white/25'
+                              : 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white shadow'
+                          }`}
+                        >
+                          {isFollowing ? (
+                            <>
+                              <Check size={11} /> Following
+                            </>
+                          ) : (
+                            <>
+                              <UserPlus size={11} /> Follow
+                            </>
+                          )}
+                        </button>
                       )}
+
                       {isVideo && (m.duration || 0) > 0 && (
                         <span className="px-1.5 py-0.5 rounded bg-black/55 border border-white/15 text-[10px] font-bold text-white tabular-nums">
                           {formatDuration(m.duration)}
                         </span>
                       )}
-                      {!isOwn && !isFollowing && (
+
+                      {!isOwn && (
                         <button
                           type="button"
-                          onClick={() => toggleFollow(m.user_id)}
-                          className="px-2.5 py-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-[10px] font-extrabold flex items-center gap-1"
+                          onClick={() => handleTogglePinCreator(m.user_id, creatorName || creatorHandle)}
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold flex items-center gap-1 border transition ${
+                            pinnedAccountIds.includes(m.user_id)
+                              ? 'bg-[#7C3AED]/85 border-[#00E5FF]/60 text-white'
+                              : 'bg-black/45 border-white/20 text-zinc-200 hover:bg-black/70'
+                          }`}
+                          title={pinnedAccountIds.includes(m.user_id) ? 'Unpin creator' : 'Pin creator to top'}
                         >
-                          <UserPlus size={10} /> Follow
+                          {pinnedAccountIds.includes(m.user_id) ? (
+                            <>
+                              <PinOff size={10} /> Pinned
+                            </>
+                          ) : (
+                            <>
+                              <Pin size={10} /> Pin
+                            </>
+                          )}
                         </button>
                       )}
                     </div>
@@ -1097,7 +1287,13 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
             setEditingDraft(null);
           }}
           onPublished={(newMoment) => {
-            setMoments((prev) => [newMoment, ...prev.filter((m) => m.id !== newMoment.id)]);
+            const hydrated: MomentItem = {
+              ...newMoment,
+              author: newMoment.author
+                ? normalizeProfileRecord(newMoment.author as unknown as Record<string, unknown>)
+                : profile || undefined,
+            };
+            setMoments((prev) => [hydrated, ...prev.filter((m) => m.id !== hydrated.id)]);
             setSubTab('forYou');
           }}
           onDraftSaved={() => {
@@ -1141,19 +1337,40 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                   const commentUserName = getDisplayName(c.user);
                   return (
                     <div key={c.id} className="flex items-start gap-2.5">
-                      <ProfileAvatar
-                        profile={c.user}
-                        fallbackName={commentUserName}
-                        sizeClass="w-8 h-8 text-xs"
-                        roundedClass="rounded-full"
-                        badgeSize={11}
-                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCommentMoment(null);
+                          openUserProfile(c.user || { id: c.user_id }, 'moments');
+                        }}
+                        className="shrink-0"
+                        aria-label={`View ${commentUserName} profile`}
+                      >
+                        <ProfileAvatar
+                          profile={c.user}
+                          fallbackName={commentUserName}
+                          sizeClass="w-8 h-8 text-xs"
+                          roundedClass="rounded-full"
+                          badgeSize={11}
+                        />
+                      </button>
                       <div className="flex-1 bg-white/[0.04] border border-white/10 rounded-2xl px-3 py-2">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-[#00E5FF] inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCommentMoment(null);
+                              openUserProfile(c.user || { id: c.user_id }, 'moments');
+                            }}
+                            className="text-xs font-bold text-[#00E5FF] inline-flex items-center gap-1 hover:underline text-left"
+                          >
                             <span>{commentUserName}</span>
-                            <VerifiedNameBadge isVerified={c.user?.is_verified} size={11} />
-                          </span>
+                            <VerifiedNameBadge
+                              isVerified={c.user?.is_verified}
+                              username={c.user?.username}
+                              size={11}
+                            />
+                          </button>
                           <div className="flex items-center gap-2">
                             <span className="text-[10px] text-zinc-500">
                               {new Date(c.created_at).toLocaleTimeString([], {

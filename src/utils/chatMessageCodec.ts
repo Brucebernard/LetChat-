@@ -71,6 +71,8 @@ interface EncodedPayload {
   duration?: number;
   reply_to_id?: string | null;
   forwarded?: boolean;
+  is_edited?: boolean;
+  edited_at?: string | null;
   deleted_for_everyone?: boolean;
   read_at?: string | null;
   reactions?: Record<string, string[]>;
@@ -105,6 +107,7 @@ export function encodeV1MessageText(payload: Partial<Message>): string {
     type !== 'text' ||
     Boolean(payload.deleted_for_everyone) ||
     Boolean(payload.forwarded) ||
+    Boolean(payload.is_edited) ||
     Boolean(payload.reply_to_id) ||
     Boolean(payload.voice_url) ||
     Boolean(payload.image_url) ||
@@ -139,6 +142,8 @@ export function encodeV1MessageText(payload: Partial<Message>): string {
     ...(payload.duration ? { duration: payload.duration } : {}),
     ...(payload.reply_to_id ? { reply_to_id: payload.reply_to_id } : {}),
     ...(payload.forwarded ? { forwarded: true } : {}),
+    ...(payload.is_edited ? { is_edited: true } : {}),
+    ...(payload.edited_at ? { edited_at: payload.edited_at } : {}),
     ...(payload.deleted_for_everyone ? { deleted_for_everyone: true } : {}),
     ...(payload.read_at ? { read_at: payload.read_at } : {}),
     ...(hasReactions ? { reactions } : {}),
@@ -311,6 +316,10 @@ export function normalizeMessageRow(
     reply_to_id:
       decoded?.reply_to_id ?? (rawRow.reply_to_id as string | null | undefined) ?? null,
     forwarded: decoded?.forwarded ?? Boolean(rawRow.forwarded),
+    is_edited: decoded?.is_edited ?? Boolean(rawRow.is_edited),
+    edited_at:
+      decoded?.edited_at ??
+      (typeof rawRow.edited_at === 'string' ? rawRow.edited_at : null),
     deleted_for_everyone:
       decoded?.deleted_for_everyone ?? Boolean(rawRow.deleted_for_everyone),
     is_flagged: Boolean(rawRow.is_flagged),
@@ -805,6 +814,68 @@ export async function deleteCompatibleMessage(
     .eq('id', messageId);
 
   return { error: v1Res.error?.message || null };
+}
+
+export const MESSAGE_EDIT_WINDOW_MS = 15 * 60 * 1000;
+
+export function canEditMessageWithinWindow(createdAt?: string | null): boolean {
+  if (!createdAt) return false;
+  const ts = new Date(createdAt).getTime();
+  if (Number.isNaN(ts)) return false;
+  return Date.now() - ts <= MESSAGE_EDIT_WINDOW_MS;
+}
+
+export async function editCompatibleMessage(
+  supabase: SupabaseClient,
+  message: Message,
+  rawNewText: string
+): Promise<{ editedAt: string | null; error: string | null }> {
+  const newText = rawNewText.trim();
+  if (!newText) {
+    return { editedAt: null, error: 'Message text cannot be empty' };
+  }
+  if (!canEditMessageWithinWindow(message.created_at)) {
+    return { editedAt: null, error: 'Messages can only be edited within 15 minutes of sending.' };
+  }
+
+  const editedAt = new Date().toISOString();
+
+  if (messagesSchemaMode === 'unknown' || messagesSchemaMode === 'v2_media' || messagesSchemaMode === 'v2') {
+    const res = await supabase
+      .from('messages')
+      .update({
+        text: newText,
+        content: newText,
+        is_edited: true,
+        edited_at: editedAt,
+      })
+      .eq('id', message.id);
+
+    if (!res.error) {
+      return { editedAt, error: null };
+    }
+    if (!isMissingColumnError(res.error)) {
+      return { editedAt: null, error: res.error.message };
+    }
+  }
+
+  // Fallback for schemas without is_edited / edited_at / content columns
+  const encodedText = encodeV1MessageText({
+    ...message,
+    text: newText,
+    is_edited: true,
+    edited_at: editedAt,
+  });
+
+  const fallbackRes = await supabase
+    .from('messages')
+    .update({ text: encodedText })
+    .eq('id', message.id);
+
+  if (fallbackRes.error) {
+    return { editedAt: null, error: fallbackRes.error.message };
+  }
+  return { editedAt, error: null };
 }
 
 export async function markMessagesAsReadCompatible(

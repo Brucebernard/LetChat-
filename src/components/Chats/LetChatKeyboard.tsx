@@ -667,76 +667,81 @@ export default function LetChatKeyboard({
   const isUpper = shiftMode !== 'off';
   const hasText = allowEmptySend || text.trim().length > 0;
   const keyHeightClass = isMini
-    ? 'h-[29px] rounded-[7px] text-[13.5px]'
-    : 'h-[34px] rounded-[8px] text-[14.5px]';
-  const containerWidthClass = isMini ? 'max-w-[390px]' : 'max-w-[420px]';
+    ? 'h-[26px] sm:h-[30px] rounded-[5px] text-[12px]'
+    : 'h-[29px] sm:h-[33px] rounded-[5px] text-[13px]';
 
   return (
     <div
-      className={`relative z-30 select-none w-full rounded-t-[18px] shadow-[0_-6px_22px_rgba(0,0,0,0.2)] transition-all duration-200 ${themeStyles.shell}`}
+      className={`relative z-30 select-none w-full ${
+        isMini ? 'h-[164px] sm:h-[184px]' : 'h-[184px] sm:h-[206px]'
+      } flex flex-col justify-between overflow-hidden rounded-none shrink-0 pb-[env(safe-area-inset-bottom)] shadow-[0_-4px_18px_rgba(0,0,0,0.22)] transition-all duration-150 ${themeStyles.shell}`}
       onContextMenu={(e) => e.preventDefault()}
     >
       {/* Kente Woven Accent Strip for Ghana theme */}
       {activeTheme === 'ghana' && (
-        <div className="h-1 w-full rounded-t-[18px] overflow-hidden flex">
+        <div className="h-1 w-full shrink-0 overflow-hidden flex">
           <div className="flex-1 bg-[#CE1126]" />
           <div className="flex-1 bg-[#FCD116]" />
           <div className="flex-1 bg-[#006B3F]" />
         </div>
       )}
 
-      <div className={`w-full ${containerWidthClass} mx-auto`}>
-        {/* Top Personalized Utility Bar with Twi, Voice-to-Text & Built-In Keyboard Settings */}
-        <div className="flex items-center gap-1 px-1.5 pt-1 pb-1 overflow-x-auto no-scrollbar">
-          {topTools.map((tool) => {
-            const Icon = tool.icon;
-            return (
-              <button
-                key={tool.id}
-                type="button"
-                onClick={() => {
-                  triggerFeedback(`tool-${tool.id}`);
-                  tool.onClick();
-                }}
-                className={`flex items-center gap-1 px-1.5 min-h-[26px] rounded-[7px] text-[10px] font-semibold shrink-0 transition active:scale-95 ${
-                  tool.active
-                    ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white'
-                    : themeStyles.topBarBtn
-                }`}
-              >
-                <Icon size={11} />
-                <span className="whitespace-nowrap">{tool.label}</span>
-              </button>
-            );
-          })}
-          <button
-            type="button"
-            onClick={() => {
-              triggerFeedback('kb-settings');
-              setMode((m) => (m === 'settings' ? 'abc' : 'settings'));
-            }}
-            className={`ml-auto min-h-[26px] min-w-[26px] flex items-center justify-center rounded-[7px] shrink-0 transition ${
-              mode === 'settings' ? themeStyles.activeGlow : themeStyles.topBarBtn
-            }`}
-            title="Keyboard Settings"
-            aria-label="Keyboard Settings"
-          >
-            <Settings size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={onDismiss}
-            className={`min-h-[26px] min-w-[26px] flex items-center justify-center rounded-[7px] shrink-0 transition ${themeStyles.topBarBtn}`}
-            title="Hide Keyboard"
-            aria-label="Hide Keyboard"
-          >
-            <ChevronDown size={14} />
-          </button>
+      <div className="w-full h-full flex-1 flex flex-col justify-between min-h-0">
+        {/* Top Utility Toolbar: Single horizontally scrollable row with full labels + pinned Settings/Hide */}
+        <div className="flex items-center gap-1 px-1.5 pt-1 pb-0.5 shrink-0 min-w-0">
+          <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar pr-1">
+            {topTools.map((tool) => {
+              const Icon = tool.icon;
+              return (
+                <button
+                  key={tool.id}
+                  type="button"
+                  onClick={() => {
+                    triggerFeedback(`tool-${tool.id}`);
+                    tool.onClick();
+                  }}
+                  className={`flex items-center gap-1 px-2 min-h-[24px] rounded-[6px] text-[10.5px] font-semibold shrink-0 transition active:scale-95 ${
+                    tool.active
+                      ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white'
+                      : themeStyles.topBarBtn
+                  }`}
+                >
+                  <Icon size={11} className="shrink-0" />
+                  <span className="whitespace-nowrap">{tool.label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-1 shrink-0 pl-1 border-l border-white/10">
+            <button
+              type="button"
+              onClick={() => {
+                triggerFeedback('kb-settings');
+                setMode((m) => (m === 'settings' ? 'abc' : 'settings'));
+              }}
+              className={`min-h-[24px] min-w-[24px] flex items-center justify-center rounded-[6px] shrink-0 transition ${
+                mode === 'settings' ? themeStyles.activeGlow : themeStyles.topBarBtn
+              }`}
+              title="Keyboard Settings"
+              aria-label="Keyboard Settings"
+            >
+              <Settings size={12} />
+            </button>
+            <button
+              type="button"
+              onClick={onDismiss}
+              className={`min-h-[24px] min-w-[24px] flex items-center justify-center rounded-[6px] shrink-0 transition ${themeStyles.topBarBtn}`}
+              title="Hide Keyboard"
+              aria-label="Hide Keyboard"
+            >
+              <ChevronDown size={13} />
+            </button>
+          </div>
         </div>
 
         {/* Built-In Keyboard Settings Panel */}
         {mode === 'settings' && (
-          <div className="px-2 pb-[max(0.45rem,env(safe-area-inset-bottom))] space-y-2 text-[11px]">
+          <div className="flex-1 overflow-y-auto px-2 pb-1.5 space-y-2 text-[11px]">
             <div className="flex items-center justify-between">
               <span className="font-bold tracking-tight">Keyboard Settings</span>
               <button
@@ -832,7 +837,7 @@ export default function LetChatKeyboard({
 
         {/* GIF Search View */}
         {mode === 'gif' && (
-          <div className="px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] space-y-1.5">
+          <div className="flex-1 overflow-y-auto px-2 pb-1.5 space-y-1.5">
             <div className="flex items-center gap-1.5">
               <input
                 value={gifQuery}
@@ -868,7 +873,7 @@ export default function LetChatKeyboard({
                 </button>
               ))}
             </div>
-            <div className="grid grid-cols-3 gap-1.5 max-h-[124px] overflow-y-auto pr-0.5">
+            <div className="grid grid-cols-3 gap-1.5 max-h-[82px] overflow-y-auto pr-0.5">
               {loadingGifs ? (
                 <p className="col-span-3 text-center text-xs opacity-70 py-5">Loading GIFs...</p>
               ) : gifResults.length === 0 ? (
@@ -887,7 +892,7 @@ export default function LetChatKeyboard({
                     <img
                       src={gif.url}
                       alt={gif.title}
-                      className="w-full h-16 object-cover block"
+                      className="w-full h-14 object-cover block"
                       loading="lazy"
                     />
                   </button>
@@ -899,7 +904,7 @@ export default function LetChatKeyboard({
 
         {/* Emoji Keyboard View */}
         {mode === 'emoji' && (
-          <div className="px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] space-y-1.5">
+          <div className="flex-1 flex flex-col justify-between px-2 pb-1 space-y-1 min-h-0">
             <div className="flex items-center justify-between gap-1">
               {EMOJI_CATEGORIES.map((cat) => (
                 <button
@@ -909,7 +914,7 @@ export default function LetChatKeyboard({
                     triggerFeedback(`ecat-${cat.id}`);
                     setEmojiCat(cat.id);
                   }}
-                  className={`flex-1 min-h-[30px] rounded-[8px] text-base flex items-center justify-center transition ${
+                  className={`flex-1 min-h-[26px] rounded-[7px] text-sm flex items-center justify-center transition ${
                     emojiCat === cat.id ? themeStyles.activeGlow : themeStyles.topBarBtn
                   }`}
                   title={cat.label}
@@ -919,7 +924,7 @@ export default function LetChatKeyboard({
               ))}
             </div>
 
-            <div className="grid grid-cols-8 gap-0.5 max-h-[116px] overflow-y-auto py-0.5">
+            <div className="grid grid-cols-8 gap-0.5 max-h-[80px] overflow-y-auto py-0.5">
               {(EMOJI_CATEGORIES.find((c) => c.id === emojiCat)?.items || []).map((em) => (
                 <button
                   key={em}
@@ -928,7 +933,7 @@ export default function LetChatKeyboard({
                     triggerFeedback(`em-${em}`);
                     insertCharAtCursor(em);
                   }}
-                  className="h-8 text-lg rounded-[7px] flex items-center justify-center hover:bg-white/15 active:scale-125 transition"
+                  className="h-7 text-base rounded-[6px] flex items-center justify-center hover:bg-white/15 active:scale-125 transition"
                 >
                   {em}
                 </button>
@@ -942,7 +947,7 @@ export default function LetChatKeyboard({
                   triggerFeedback('abc-from-emoji');
                   setMode('abc');
                 }}
-                className={`px-3 h-9 rounded-[8px] text-[11px] font-bold ${themeStyles.fnKey}`}
+                className={`px-3 h-7 rounded-[7px] text-[11px] font-bold ${themeStyles.fnKey}`}
               >
                 ABC
               </button>
@@ -952,18 +957,18 @@ export default function LetChatKeyboard({
                 onPointerUp={endBackspacePress}
                 onPointerCancel={cancelBackspaceHold}
                 onPointerLeave={cancelBackspaceHold}
-                className={`px-3 h-9 rounded-[8px] flex items-center justify-center ${themeStyles.fnKey}`}
+                className={`px-3 h-7 rounded-[7px] flex items-center justify-center ${themeStyles.fnKey}`}
                 aria-label="Backspace"
               >
-                <Delete size={16} />
+                <Delete size={14} />
               </button>
               <button
                 type="button"
                 onClick={handleSendClick}
                 disabled={!hasText}
-                className={`flex-1 h-9 rounded-[8px] text-xs font-bold flex items-center justify-center gap-1.5 transition active:scale-95 disabled:opacity-45 ${themeStyles.sendBtn}`}
+                className={`flex-1 h-7 rounded-[7px] text-xs font-bold flex items-center justify-center gap-1.5 transition active:scale-95 disabled:opacity-45 ${themeStyles.sendBtn}`}
               >
-                <Send size={13} /> Send
+                <Send size={12} /> Send
               </button>
             </div>
           </div>
@@ -971,7 +976,7 @@ export default function LetChatKeyboard({
 
         {/* Main Letters / Symbols Keyboard */}
         {(mode === 'abc' || mode === '123') && (
-          <div className="px-1.5 pb-[max(0.45rem,env(safe-area-inset-bottom))] space-y-1 relative">
+          <div className="flex-1 flex flex-col justify-end px-1 pb-1 space-y-[3px] relative min-h-0">
             {/* Accent Popup Overlay */}
             {accentPopup && (
               <div className="px-2 pb-0.5 flex justify-center">

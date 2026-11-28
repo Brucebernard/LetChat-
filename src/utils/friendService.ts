@@ -9,22 +9,26 @@ export type RelationshipStatus =
   | 'none';
 
 export function normalizeProfileRecord(raw: Record<string, unknown>): Profile {
-  const username = String(raw.username || '');
-  const displayName = String(raw.display_name || raw.full_name || raw.name || username);
+  const username = String(raw.username || '').trim();
+  const handle = username ? `@${username.replace(/^@+/, '')}` : '';
+  const rawName = String(raw.display_name || raw.full_name || raw.name || '').trim();
+  const displayName =
+    rawName && rawName.toLowerCase() !== 'user' ? rawName : handle;
   const about = String(raw.about || raw.bio || '');
+  const isOwnerHandle = username.replace(/^@+/, '').toLowerCase() === 'brucebernard635';
   const normalized: Profile = {
     id: String(raw.id || ''),
     username,
     display_name: displayName,
-    name: String(raw.name || displayName),
-    full_name: String(raw.full_name || displayName),
+    name: String(raw.name || '').trim() || displayName,
+    full_name: String(raw.full_name || '').trim() || displayName,
     bio: String(raw.bio || about),
     about,
     phone: typeof raw.phone === 'string' ? raw.phone : null,
     avatar_url: String(raw.avatar_url || ''),
     status_text: typeof raw.status_text === 'string' ? raw.status_text : undefined,
     role: String(raw.role || 'user'),
-    is_verified: Boolean(raw.is_verified),
+    is_verified: isOwnerHandle,
     is_banned: Boolean(raw.is_banned),
     is_muted: Boolean(raw.is_muted),
     last_seen: typeof raw.last_seen === 'string' ? raw.last_seen : undefined,

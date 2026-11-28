@@ -49,6 +49,8 @@ export interface Message {
   type: 'text' | 'image' | 'video' | 'sticker' | 'voice' | 'audio' | 'document';
   reply_to_id?: string | null;
   forwarded?: boolean;
+  is_edited?: boolean;
+  edited_at?: string | null;
   deleted_for_everyone?: boolean;
   is_flagged?: boolean;
   report_count?: number;
@@ -85,6 +87,7 @@ export interface MomentItem {
   media_url?: string | null;
   image_url?: string | null;
   video_url?: string | null;
+  thumbnail_url?: string | null;
   duration?: number;
   category: string;
   hashtags?: string[];
@@ -191,6 +194,8 @@ export interface GroupMessage {
   duration?: number;
   reply_to_id?: string | null;
   reactions?: Record<string, string[]> | null;
+  is_edited?: boolean;
+  edited_at?: string | null;
   deleted_for_everyone?: boolean;
   created_at: string;
   sender?: Profile;

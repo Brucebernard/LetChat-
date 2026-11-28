@@ -11,12 +11,17 @@ import {
   X,
   TrendingUp,
   Keyboard,
+  Pin,
+  PinOff,
 } from 'lucide-react';
 import { supabase } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
+import { useUserProfile } from '../../context/UserProfileContext';
+import { useToast } from '../../context/ToastContext';
 import { searchRealProfiles } from '../../utils/friendService';
 import { getDisplayName, getUsernameHandle } from '../../utils/appCache';
+import { getChatPrefs, togglePinAccount } from '../../utils/chatPrefsStorage';
 import { formatDuration } from '../../utils/mediaUtils';
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
 import { MomentItem, Profile } from '../../types';
@@ -38,9 +43,30 @@ export default function SearchMomentsView({
 }: SearchMomentsViewProps) {
   const { profile } = useAuth();
   const { openKeyboard } = useFlowKeyboard();
+  const { openUserProfile } = useUserProfile();
+  const { showToast } = useToast();
   const [query, setQuery] = useState(initialQuery);
   const [searchedPeople, setSearchedPeople] = useState<Profile[]>([]);
   const [searchingPeople, setSearchingPeople] = useState(false);
+  const [pinnedAccountIds, setPinnedAccountIds] = useState<string[]>(() =>
+    getChatPrefs(profile?.id).pinnedAccountIds
+  );
+
+  useEffect(() => {
+    setPinnedAccountIds(getChatPrefs(profile?.id).pinnedAccountIds);
+    const onPrefsChanged = () => {
+      setPinnedAccountIds(getChatPrefs(profile?.id).pinnedAccountIds);
+    };
+    window.addEventListener('flow:chat-prefs-changed', onPrefsChanged);
+    return () => window.removeEventListener('flow:chat-prefs-changed', onPrefsChanged);
+  }, [profile?.id]);
+
+  const handleTogglePinPerson = (personId: string, label: string) => {
+    if (!profile?.id) return;
+    const { prefs, pinned } = togglePinAccount(profile.id, personId);
+    setPinnedAccountIds(prefs.pinnedAccountIds);
+    showToast(pinned ? `Pinned ${label} to top` : `Unpinned ${label}`, 'info');
+  };
 
   useEffect(() => {
     if (initialQuery) {
@@ -115,9 +141,16 @@ export default function SearchMomentsView({
       }
     }
     return Array.from(map.values())
-      .sort((a, b) => b.totalLikes + b.postCount * 3 - (a.totalLikes + a.postCount * 3))
+      .sort((a, b) => {
+        const aPin = pinnedAccountIds.indexOf(a.author.id);
+        const bPin = pinnedAccountIds.indexOf(b.author.id);
+        if (aPin !== -1 && bPin !== -1) return aPin - bPin;
+        if (aPin !== -1) return -1;
+        if (bPin !== -1) return 1;
+        return b.totalLikes + b.postCount * 3 - (a.totalLikes + a.postCount * 3);
+      })
       .slice(0, 10);
-  }, [moments, profile?.id]);
+  }, [moments, profile?.id, pinnedAccountIds]);
 
   // Derive sounds strictly from real moments
   const allSounds = useMemo(() => {
@@ -224,31 +257,68 @@ export default function SearchMomentsView({
                   <p className="text-xs text-zinc-500">No matching people found.</p>
                 ) : (
                   <div className="space-y-2">
-                    {searchedPeople.map((person) => {
+                    {[...searchedPeople]
+                      .sort((a, b) => {
+                        const aPin = pinnedAccountIds.indexOf(a.id);
+                        const bPin = pinnedAccountIds.indexOf(b.id);
+                        if (aPin !== -1 && bPin !== -1) return aPin - bPin;
+                        if (aPin !== -1) return -1;
+                        if (bPin !== -1) return 1;
+                        return 0;
+                      })
+                      .map((person) => {
                       const isFollowing = followingIds.has(person.id);
+                      const isPinned = pinnedAccountIds.includes(person.id);
                       const personName = getDisplayName(person);
                       const personHandle = getUsernameHandle(person);
                       return (
                         <div
                           key={person.id}
-                          className="p-3 rounded-2xl bg-[#121218] border border-white/10 flex items-center gap-3"
+                          className="p-3 rounded-2xl bg-[#121218] border border-white/10 flex items-center gap-2.5"
                         >
-                          <ProfileAvatar
-                            profile={person}
-                            fallbackName={personName}
-                            sizeClass="w-10 h-10 text-sm"
-                            roundedClass="rounded-full"
-                            badgeSize={13}
-                          />
-                          <div className="flex-1 min-w-0">
-                            <p className="text-sm font-bold truncate flex items-center gap-1">
-                              <span className="truncate">{personName}</span>
-                              <VerifiedNameBadge isVerified={person.is_verified} size={13} />
-                            </p>
-                            {personHandle && (
-                              <p className="text-xs text-zinc-400 truncate">{personHandle}</p>
-                            )}
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => openUserProfile(person, 'moments')}
+                            className="flex items-center gap-3 flex-1 min-w-0 text-left hover:opacity-90"
+                          >
+                            <ProfileAvatar
+                              profile={person}
+                              fallbackName={personName}
+                              sizeClass="w-10 h-10 text-sm"
+                              roundedClass="rounded-full"
+                              badgeSize={13}
+                            />
+                            <div className="flex-1 min-w-0">
+                              <p className="text-sm font-bold truncate flex items-center gap-1">
+                                <span className="truncate">{personName}</span>
+                                <VerifiedNameBadge
+                                  isVerified={person.is_verified}
+                                  username={person.username}
+                                  size={13}
+                                />
+                                {isPinned && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#7C3AED]/30 text-[#00E5FF] text-[9px] font-bold shrink-0">
+                                    📌 Pinned
+                                  </span>
+                                )}
+                              </p>
+                              {personHandle && (
+                                <p className="text-xs text-zinc-400 truncate">{personHandle}</p>
+                              )}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePinPerson(person.id, personName)}
+                            className={`w-8 h-8 rounded-xl border flex items-center justify-center shrink-0 transition ${
+                              isPinned
+                                ? 'bg-[#7C3AED]/25 border-[#00E5FF]/50 text-[#00E5FF]'
+                                : 'bg-white/[0.04] border-white/10 text-zinc-400 hover:text-white'
+                            }`}
+                            title={isPinned ? 'Unpin account' : 'Pin account to top'}
+                          >
+                            {isPinned ? <PinOff size={13} /> : <Pin size={13} />}
+                          </button>
                           <button
                             type="button"
                             onClick={() => onToggleFollow(person.id)}
@@ -405,31 +475,59 @@ export default function SearchMomentsView({
                   <div className="space-y-2">
                     {trendingCreators.map(({ author, totalLikes, postCount }) => {
                       const isFollowing = followingIds.has(author.id);
+                      const isPinned = pinnedAccountIds.includes(author.id);
                       const authorName = getDisplayName(author);
                       const authorHandle = getUsernameHandle(author);
                       return (
                         <div
                           key={author.id}
-                          className="p-3 rounded-2xl bg-[#121218] border border-white/10 flex items-center gap-3"
+                          className="p-3 rounded-2xl bg-[#121218] border border-white/10 flex items-center gap-2.5"
                         >
-                          <ProfileAvatar
-                            profile={author}
-                            fallbackName={authorName}
-                            sizeClass="w-11 h-11 text-sm"
-                            roundedClass="rounded-full"
-                            ringClass="ring-2 ring-[#7C3AED]"
-                            badgeSize={13}
-                          />
-                          <div className="flex-1 min-w-0">
-                            <p className="text-sm font-bold truncate flex items-center gap-1">
-                              <span className="truncate">{authorName}</span>
-                              <VerifiedNameBadge isVerified={author.is_verified} size={13} />
-                            </p>
-                            <p className="text-[11px] text-zinc-400 truncate">
-                              {authorHandle ? `${authorHandle} · ` : ''}
-                              {postCount} {postCount === 1 ? 'Moment' : 'Moments'} · {totalLikes} likes
-                            </p>
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => openUserProfile(author, 'moments')}
+                            className="flex items-center gap-3 flex-1 min-w-0 text-left hover:opacity-90"
+                          >
+                            <ProfileAvatar
+                              profile={author}
+                              fallbackName={authorName}
+                              sizeClass="w-11 h-11 text-sm"
+                              roundedClass="rounded-full"
+                              ringClass="ring-2 ring-[#7C3AED]"
+                              badgeSize={13}
+                            />
+                            <div className="flex-1 min-w-0">
+                              <p className="text-sm font-bold truncate flex items-center gap-1">
+                                <span className="truncate">{authorName}</span>
+                                <VerifiedNameBadge
+                                  isVerified={author.is_verified}
+                                  username={author.username}
+                                  size={13}
+                                />
+                                {isPinned && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#7C3AED]/30 text-[#00E5FF] text-[9px] font-bold shrink-0">
+                                    📌
+                                  </span>
+                                )}
+                              </p>
+                              <p className="text-[11px] text-zinc-400 truncate">
+                                {authorHandle ? `${authorHandle} · ` : ''}
+                                {postCount} {postCount === 1 ? 'Moment' : 'Moments'} · {totalLikes} likes
+                              </p>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePinPerson(author.id, authorName)}
+                            className={`w-8 h-8 rounded-xl border flex items-center justify-center shrink-0 transition ${
+                              isPinned
+                                ? 'bg-[#7C3AED]/25 border-[#00E5FF]/50 text-[#00E5FF]'
+                                : 'bg-white/[0.04] border-white/10 text-zinc-400 hover:text-white'
+                            }`}
+                            title={isPinned ? 'Unpin account' : 'Pin account to top'}
+                          >
+                            {isPinned ? <PinOff size={13} /> : <Pin size={13} />}
+                          </button>
                           <button
                             type="button"
                             onClick={() => onToggleFollow(author.id)}

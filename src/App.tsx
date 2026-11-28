@@ -13,11 +13,22 @@ import CallsTab from './components/Calls/CallsTab';
 import ProfileTab from './components/Profile/ProfileTab';
 import AdminDashboard from './components/Admin/AdminDashboard';
 import VideoCallOverlay from './components/Calls/VideoCallOverlay';
-import { CallRow, CallSession, GroupCallSession, GroupMessage, Message, Profile } from './types';
+import { CallRow, CallSession, ChatItem, GroupCallSession, GroupMessage, Message, MomentItem, Profile } from './types';
 import { notifyBackgroundIncomingMessage, preloadMessageSounds } from './utils/messageSounds';
-import { formatMessagePreview } from './utils/chatMessageCodec';
+import { fetchRecentUserMessages, formatMessagePreview, getDmChatId } from './utils/chatMessageCodec';
 import { normalizeProfileRecord, sendFriendRequest } from './utils/friendService';
+import { isUserOnline } from './utils/mediaUtils';
+import {
+  getDisplayName,
+  getUsernameHandle,
+  setCachedChats,
+  setCachedMoments,
+  setCachedProfiles,
+} from './utils/appCache';
+import { fetchNewsByCategory } from './utils/momentsNewsFetcher';
 import { KeyboardProvider } from './context/KeyboardContext';
+import { UserProfileProvider, useUserProfile } from './context/UserProfileContext';
+import UserProfileModal from './components/Profile/UserProfileModal';
 
 type BottomTab = 'Chats' | 'Moments' | 'Chatroom' | 'Calls' | 'Profile';
 
@@ -39,15 +50,102 @@ export default function App() {
   );
   const [activeCall, setActiveCall] = useState<CallSession | null>(null);
   const [incomingGroupCall, setIncomingGroupCall] = useState<IncomingGroupCallState | null>(null);
+  const [pendingChatPeer, setPendingChatPeer] = useState<Profile | null>(null);
 
   const groupIdsRef = useRef<Set<string>>(new Set());
   const senderNameCacheRef = useRef<Record<string, string>>({});
 
   useEffect(() => {
     preloadMessageSounds();
-    const timer = setTimeout(() => setShowSplash(false), 1100);
+    const timer = setTimeout(() => setShowSplash(false), 250);
     return () => clearTimeout(timer);
   }, []);
+
+  // Preload Chats, Moments, and News in the background so tab switches render instantaneously
+  useEffect(() => {
+    if (!profile?.id) return;
+    let cancelled = false;
+
+    const preloadAppData = async () => {
+      try {
+        await Promise.allSettled([
+          (async () => {
+            const msgs = await fetchRecentUserMessages(supabase, profile.id, []);
+            if (cancelled || msgs.length === 0) return;
+            const lastMap: Record<string, Message> = {};
+            const unreadMap: Record<string, number> = {};
+            const peerIds = new Set<string>();
+            for (const m of msgs) {
+              if (!m.chat_id || m.chat_id.startsWith('grp_')) continue;
+              if (!lastMap[m.chat_id]) lastMap[m.chat_id] = m;
+              const pid = m.sender_id === profile.id ? m.receiver_id : m.sender_id;
+              if (pid && pid !== profile.id) peerIds.add(pid);
+              const read = Boolean(m.is_read) || Boolean(m.read_at) || (m.read_by || []).includes(profile.id);
+              if (m.sender_id !== profile.id && !read) {
+                unreadMap[m.chat_id] = (unreadMap[m.chat_id] || 0) + 1;
+              }
+            }
+            if (peerIds.size === 0) return;
+            const { data: peerRows } = await supabase
+              .from('profiles')
+              .select('*')
+              .in('id', Array.from(peerIds));
+            if (cancelled || !peerRows) return;
+            const normalizedPeers = (peerRows as Record<string, unknown>[]).map(normalizeProfileRecord);
+            setCachedProfiles(normalizedPeers);
+            const items: ChatItem[] = normalizedPeers
+              .filter((p) => Boolean(lastMap[getDmChatId(profile.id, p.id)]))
+              .map((p) => {
+                const cid = getDmChatId(profile.id, p.id);
+                return {
+                  id: cid,
+                  title: getDisplayName(p),
+                  subtitle: getUsernameHandle(p),
+                  isGroup: false,
+                  receiverId: p.id,
+                  peer: p,
+                  avatar: p.avatar_url,
+                  isOnline: isUserOnline(p.last_seen),
+                  lastMsg: lastMap[cid],
+                  unread: unreadMap[cid] || 0,
+                };
+              })
+              .sort((a, b) => {
+                const aT = a.lastMsg?.created_at ? new Date(a.lastMsg.created_at).getTime() : 0;
+                const bT = b.lastMsg?.created_at ? new Date(b.lastMsg.created_at).getTime() : 0;
+                return bT - aT;
+              });
+            setCachedChats(profile.id, items);
+          })(),
+          (async () => {
+            const { data: momentsRows } = await supabase
+              .from('moments')
+              .select('*, author:profiles(*)')
+              .order('created_at', { ascending: false })
+              .limit(30);
+            if (cancelled || !momentsRows) return;
+            const normalized = (momentsRows as Array<MomentItem & { author?: Record<string, unknown> | null }>).map(
+              (row) => ({
+                ...row,
+                author: row.author ? normalizeProfileRecord(row.author) : undefined,
+              })
+            );
+            setCachedProfiles(normalized.map((m) => m.author).filter((a): a is Profile => Boolean(a)));
+            setCachedMoments(normalized);
+          })(),
+          fetchNewsByCategory('All', session?.access_token),
+          fetchNewsByCategory('Football', session?.access_token),
+        ]);
+      } catch {
+        // Silent background warmup
+      }
+    };
+
+    preloadAppData();
+    return () => {
+      cancelled = true;
+    };
+  }, [profile?.id, session?.access_token]);
 
   useEffect(() => {
     const onPop = () => setIsAdminRoute(window.location.pathname === '/admin');
@@ -336,97 +434,141 @@ export default function App() {
 
   return (
     <KeyboardProvider>
-      <div className="flow-theme-shell h-screen w-full flex flex-col bg-[#0A0A0A] text-white overflow-hidden">
-        {/* Top Bar — hidden inside open chats/groups and full-bleed Moments */}
-        {!hideTopHeader && (
-          <header className="h-14 px-4 border-b border-white/10 flex items-center justify-between gap-4 bg-[#0A0A0A]/90 backdrop-blur-xl shrink-0">
-            <div className="flex items-center gap-2.5">
-              <LetChatLogo size={32} />
-              <span className="font-extrabold text-lg tracking-tight text-white whitespace-nowrap">
-                LetChat
-              </span>
-              <span className="text-[10px] font-extrabold uppercase tracking-widest px-2 py-0.5 rounded-full bg-white/[0.06] border border-[#00E5FF]/30 text-[#00E5FF]">
-                FLOW
-              </span>
-            </div>
-          </header>
-        )}
+      <UserProfileProvider>
+        <div className="flow-theme-shell h-[100dvh] w-full flex flex-col bg-[#0A0A0A] text-white overflow-hidden">
+          {/* Top Bar — hidden inside open chats/groups and full-bleed Moments */}
+          {!hideTopHeader && (
+            <header className="h-14 px-4 border-b border-white/10 flex items-center justify-between gap-4 bg-[#0A0A0A]/90 backdrop-blur-xl shrink-0">
+              <div className="flex items-center gap-2.5">
+                <LetChatLogo size={32} />
+                <span className="font-extrabold text-lg tracking-tight text-white whitespace-nowrap">
+                  LetChat
+                </span>
+                <span className="text-[10px] font-extrabold uppercase tracking-widest px-2 py-0.5 rounded-full bg-white/[0.06] border border-[#00E5FF]/30 text-[#00E5FF]">
+                  FLOW
+                </span>
+              </div>
+            </header>
+          )}
 
-        {/* Main Content */}
-        <main className="flex-1 overflow-hidden">
-          {activeTab === 'Chats' && (
-            <ChatsTab
-              onStartCall={startCall}
-              onChatDetailChange={(isOpen) => {
-                setIsDetailOpen(isOpen);
-                setShowBottomTabs(!isOpen);
-              }}
+          {/* Main Content */}
+          <main className="flex-1 overflow-hidden">
+            {activeTab === 'Chats' && (
+              <ChatsTab
+                onStartCall={startCall}
+                pendingPeer={pendingChatPeer}
+                onPendingPeerHandled={() => setPendingChatPeer(null)}
+                onChatDetailChange={(isOpen) => {
+                  setIsDetailOpen(isOpen);
+                  setShowBottomTabs(!isOpen);
+                }}
+              />
+            )}
+            {activeTab === 'Moments' && (
+              <MomentsTab onDetailViewChange={(isDetail) => setShowBottomTabs(!isDetail)} />
+            )}
+            {activeTab === 'Chatroom' && (
+              <ChatroomTab
+                onDetailViewChange={(isDetail) => {
+                  setIsDetailOpen(isDetail);
+                  setShowBottomTabs(!isDetail);
+                }}
+              />
+            )}
+            {activeTab === 'Calls' && <CallsTab onStartCall={startCall} />}
+            {activeTab === 'Profile' && (
+              <ProfileTab
+                onOpenAdmin={openAdmin}
+                onDetailViewChange={(isDetail) => setShowBottomTabs(!isDetail)}
+              />
+            )}
+          </main>
+
+          {/* Bottom Navigation — Exact 5 FLOW tabs */}
+          {showBottomTabs && !activeCall && !incomingGroupCall && (
+            <nav className="h-16 border-t border-white/10 bg-[#0A0A0A]/95 backdrop-blur-xl grid grid-cols-5 shrink-0">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setIsDetailOpen(false);
+                      setShowBottomTabs(true);
+                    }}
+                    className={`flex flex-col items-center justify-center gap-1 text-[10px] sm:text-[11px] font-bold transition relative ${
+                      active ? 'text-[#00E5FF]' : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {active && (
+                      <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF]" />
+                    )}
+                    <Icon size={19} strokeWidth={active ? 2.4 : 1.8} />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          )}
+
+          {activeCall && (
+            <VideoCallOverlay callSession={activeCall} onEnd={() => setActiveCall(null)} />
+          )}
+
+          {!activeCall && incomingGroupCall && (
+            <GroupCallOverlay
+              callSession={incomingGroupCall.session}
+              incomingFromName={incomingGroupCall.callerName}
+              isIncoming
+              memberIds={incomingGroupCall.memberIds}
+              onEnd={() => setIncomingGroupCall(null)}
             />
           )}
-          {activeTab === 'Moments' && (
-            <MomentsTab onDetailViewChange={(isDetail) => setShowBottomTabs(!isDetail)} />
-          )}
-          {activeTab === 'Chatroom' && (
-            <ChatroomTab
-              onDetailViewChange={(isDetail) => {
-                setIsDetailOpen(isDetail);
-                setShowBottomTabs(!isDetail);
-              }}
-            />
-          )}
-          {activeTab === 'Calls' && <CallsTab onStartCall={startCall} />}
-          {activeTab === 'Profile' && (
-            <ProfileTab
-              onOpenAdmin={openAdmin}
-              onDetailViewChange={(isDetail) => setShowBottomTabs(!isDetail)}
-            />
-          )}
-        </main>
 
-        {/* Bottom Navigation — Exact 5 FLOW tabs */}
-        {showBottomTabs && !activeCall && !incomingGroupCall && (
-          <nav className="h-16 border-t border-white/10 bg-[#0A0A0A]/95 backdrop-blur-xl grid grid-cols-5 shrink-0">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveTab(item.id);
-                    setIsDetailOpen(false);
-                    setShowBottomTabs(true);
-                  }}
-                  className={`flex flex-col items-center justify-center gap-1 text-[10px] sm:text-[11px] font-bold transition relative ${
-                    active ? 'text-[#00E5FF]' : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  {active && (
-                    <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF]" />
-                  )}
-                  <Icon size={19} strokeWidth={active ? 2.4 : 1.8} />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
-          </nav>
-        )}
-
-        {activeCall && (
-          <VideoCallOverlay callSession={activeCall} onEnd={() => setActiveCall(null)} />
-        )}
-
-        {!activeCall && incomingGroupCall && (
-          <GroupCallOverlay
-            callSession={incomingGroupCall.session}
-            incomingFromName={incomingGroupCall.callerName}
-            isIncoming
-            memberIds={incomingGroupCall.memberIds}
-            onEnd={() => setIncomingGroupCall(null)}
+          <GlobalUserProfileHost
+            onMessageUser={(targetUser) => {
+              setPendingChatPeer(targetUser);
+              setActiveTab('Chats');
+              setIsDetailOpen(true);
+              setShowBottomTabs(false);
+            }}
+            onStartCall={startCall}
+            onEditOwnProfile={() => {
+              setActiveTab('Profile');
+              setIsDetailOpen(false);
+              setShowBottomTabs(true);
+              setTimeout(() => {
+                window.dispatchEvent(new CustomEvent('flow:open-edit-profile'));
+              }, 40);
+            }}
           />
-        )}
-      </div>
+        </div>
+      </UserProfileProvider>
     </KeyboardProvider>
+  );
+}
+
+function GlobalUserProfileHost({
+  onMessageUser,
+  onStartCall,
+  onEditOwnProfile,
+}: {
+  onMessageUser: (user: Profile) => void;
+  onStartCall: (user: Profile, callType: 'voice' | 'video') => void;
+  onEditOwnProfile: () => void;
+}) {
+  const { viewedUser, viewedMode, closeUserProfile } = useUserProfile();
+  return (
+    <UserProfileModal
+      target={viewedUser}
+      mode={viewedMode}
+      onClose={closeUserProfile}
+      onMessageUser={onMessageUser}
+      onStartCall={onStartCall}
+      onEditOwnProfile={onEditOwnProfile}
+    />
   );
 }

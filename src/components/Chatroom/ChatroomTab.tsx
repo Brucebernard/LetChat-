@@ -12,6 +12,8 @@ import {
   MessageSquarePlus,
   Sparkles,
   Keyboard,
+  Pin,
+  PinOff,
 } from 'lucide-react';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
@@ -20,6 +22,7 @@ import { useToast } from '../../context/ToastContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { compressImage } from '../../utils/mediaUtils';
 import { loadFriendshipsAndRequests } from '../../utils/friendService';
+import { getChatPrefs, togglePinGroup } from '../../utils/chatPrefsStorage';
 import {
   getCachedGroups,
   getDisplayName,
@@ -96,6 +99,46 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
   const [photoPreview, setPhotoPreview] = useState<string>('');
   const [creating, setCreating] = useState(false);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [pinnedGroupIds, setPinnedGroupIds] = useState<string[]>(() =>
+    getChatPrefs(profile?.id).pinnedGroupIds
+  );
+  const [menuGroup, setMenuGroup] = useState<GroupItem | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressTriggeredRef = useRef(false);
+
+  useEffect(() => {
+    setPinnedGroupIds(getChatPrefs(profile?.id).pinnedGroupIds);
+    const onPrefsChanged = () => {
+      setPinnedGroupIds(getChatPrefs(profile?.id).pinnedGroupIds);
+    };
+    window.addEventListener('flow:chat-prefs-changed', onPrefsChanged);
+    return () => window.removeEventListener('flow:chat-prefs-changed', onPrefsChanged);
+  }, [profile?.id]);
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const startGroupLongPress = (g: GroupItem) => {
+    clearLongPress();
+    longPressTriggeredRef.current = false;
+    longPressTimerRef.current = setTimeout(() => {
+      longPressTriggeredRef.current = true;
+      setMenuGroup(g);
+    }, 480);
+  };
+
+  const handleTogglePinGroup = (g: GroupItem) => {
+    if (!profile?.id) return;
+    const { prefs, pinned } = togglePinGroup(profile.id, g.id);
+    setPinnedGroupIds(prefs.pinnedGroupIds);
+    setMenuGroup(null);
+    showToast(pinned ? `Pinned ${g.name} to top` : `Unpinned ${g.name}`, 'info');
+  };
 
   const loadChatrooms = useCallback(async () => {
     if (!profile?.id) return;
@@ -394,6 +437,19 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
     );
   }, [myGroups, search]);
 
+  const pinnedMyGroups = useMemo(
+    () =>
+      filteredMyGroups
+        .filter((g) => pinnedGroupIds.includes(g.id))
+        .sort((a, b) => pinnedGroupIds.indexOf(a.id) - pinnedGroupIds.indexOf(b.id)),
+    [filteredMyGroups, pinnedGroupIds]
+  );
+
+  const regularMyGroups = useMemo(
+    () => filteredMyGroups.filter((g) => !pinnedGroupIds.includes(g.id)),
+    [filteredMyGroups, pinnedGroupIds]
+  );
+
   const filteredPublicGroups = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return publicGroups;
@@ -547,66 +603,170 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                     )}
                   </div>
                 ) : (
-                  <div className="space-y-2">
-                    {filteredMyGroups.map((group) => (
-                      <button
-                        key={group.id}
-                        type="button"
-                        onClick={() => setSelectedGroup(group)}
-                        className="w-full p-3.5 rounded-3xl bg-[#121218] hover:bg-white/[0.07] border border-white/10 transition flex items-center gap-3.5 text-left"
-                      >
-                        <div className="w-13 h-13 rounded-2xl bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] p-[2px] shrink-0">
-                          <div className="w-full h-full rounded-[14px] bg-[#0A0A0A] overflow-hidden flex items-center justify-center font-extrabold text-base">
-                            {group.photo_url ? (
-                              <img
-                                src={group.photo_url}
-                                alt={group.name}
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              (group.name?.[0] || 'G').toUpperCase()
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <span className="font-bold text-sm text-white truncate">
-                                {group.name}
-                              </span>
-                              {group.is_public ? (
-                                <Globe size={12} className="text-[#00E5FF] shrink-0" />
-                              ) : (
-                                <Lock size={12} className="text-zinc-500 shrink-0" />
-                              )}
+                  <div className="space-y-4">
+                    {pinnedMyGroups.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#00E5FF] px-1">
+                          📌 Pinned ({pinnedMyGroups.length})
+                        </p>
+                        {pinnedMyGroups.map((group) => (
+                          <button
+                            key={group.id}
+                            type="button"
+                            onClick={() => {
+                              if (longPressTriggeredRef.current) {
+                                longPressTriggeredRef.current = false;
+                                return;
+                              }
+                              setSelectedGroup(group);
+                            }}
+                            onMouseDown={() => startGroupLongPress(group)}
+                            onMouseUp={clearLongPress}
+                            onMouseLeave={clearLongPress}
+                            onTouchStart={() => startGroupLongPress(group)}
+                            onTouchEnd={clearLongPress}
+                            onTouchMove={clearLongPress}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              clearLongPress();
+                              setMenuGroup(group);
+                            }}
+                            className="w-full p-3.5 rounded-3xl bg-[#121218] hover:bg-white/[0.07] border border-[#7C3AED]/40 transition flex items-center gap-3.5 text-left select-none"
+                          >
+                            <div className="w-13 h-13 rounded-2xl bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] p-[2px] shrink-0">
+                              <div className="w-full h-full rounded-[14px] bg-[#0A0A0A] overflow-hidden flex items-center justify-center font-extrabold text-base">
+                                {group.photo_url ? (
+                                  <img
+                                    src={group.photo_url}
+                                    alt={group.name}
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  (group.name?.[0] || 'G').toUpperCase()
+                                )}
+                              </div>
                             </div>
-                            <span className="text-[11px] text-zinc-500 shrink-0">
-                              {formatTimeShort(
-                                group.last_message?.created_at || group.created_at
-                              )}
-                            </span>
-                          </div>
 
-                          <div className="flex items-center justify-between gap-2 mt-1">
-                            <p className="text-xs text-zinc-400 truncate">
-                              {formatGroupMsgPreview(group.last_message)}
-                            </p>
-                            <div className="flex items-center gap-2 shrink-0">
-                              <span className="text-[11px] text-zinc-500 flex items-center gap-1">
-                                <Users size={11} />
-                                {group.member_count || 1}
-                              </span>
-                              {(group.unread_count || 0) > 0 && (
-                                <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-[10px] font-extrabold flex items-center justify-center">
-                                  {group.unread_count}
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="font-bold text-sm text-white truncate">
+                                    {group.name}
+                                  </span>
+                                  <span className="text-[11px] shrink-0">📌</span>
+                                  {group.is_public ? (
+                                    <Globe size={12} className="text-[#00E5FF] shrink-0" />
+                                  ) : (
+                                    <Lock size={12} className="text-zinc-500 shrink-0" />
+                                  )}
+                                </div>
+                                <span className="text-[11px] text-zinc-500 shrink-0">
+                                  {formatTimeShort(
+                                    group.last_message?.created_at || group.created_at
+                                  )}
                                 </span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 mt-1">
+                                <p className="text-xs text-zinc-400 truncate">
+                                  {formatGroupMsgPreview(group.last_message)}
+                                </p>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span className="text-[11px] text-zinc-500 flex items-center gap-1">
+                                    <Users size={11} />
+                                    {group.member_count || 1}
+                                  </span>
+                                  {(group.unread_count || 0) > 0 && (
+                                    <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-[10px] font-extrabold flex items-center justify-center">
+                                      {group.unread_count}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="space-y-2">
+                      {regularMyGroups.map((group) => (
+                        <button
+                          key={group.id}
+                          type="button"
+                          onClick={() => {
+                            if (longPressTriggeredRef.current) {
+                              longPressTriggeredRef.current = false;
+                              return;
+                            }
+                            setSelectedGroup(group);
+                          }}
+                          onMouseDown={() => startGroupLongPress(group)}
+                          onMouseUp={clearLongPress}
+                          onMouseLeave={clearLongPress}
+                          onTouchStart={() => startGroupLongPress(group)}
+                          onTouchEnd={clearLongPress}
+                          onTouchMove={clearLongPress}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            clearLongPress();
+                            setMenuGroup(group);
+                          }}
+                          className="w-full p-3.5 rounded-3xl bg-[#121218] hover:bg-white/[0.07] border border-white/10 transition flex items-center gap-3.5 text-left select-none"
+                        >
+                          <div className="w-13 h-13 rounded-2xl bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] p-[2px] shrink-0">
+                            <div className="w-full h-full rounded-[14px] bg-[#0A0A0A] overflow-hidden flex items-center justify-center font-extrabold text-base">
+                              {group.photo_url ? (
+                                <img
+                                  src={group.photo_url}
+                                  alt={group.name}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                (group.name?.[0] || 'G').toUpperCase()
                               )}
                             </div>
                           </div>
-                        </div>
-                      </button>
-                    ))}
+
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-bold text-sm text-white truncate">
+                                  {group.name}
+                                </span>
+                                {group.is_public ? (
+                                  <Globe size={12} className="text-[#00E5FF] shrink-0" />
+                                ) : (
+                                  <Lock size={12} className="text-zinc-500 shrink-0" />
+                                )}
+                              </div>
+                              <span className="text-[11px] text-zinc-500 shrink-0">
+                                {formatTimeShort(
+                                  group.last_message?.created_at || group.created_at
+                                )}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 mt-1">
+                              <p className="text-xs text-zinc-400 truncate">
+                                {formatGroupMsgPreview(group.last_message)}
+                              </p>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-[11px] text-zinc-500 flex items-center gap-1">
+                                  <Users size={11} />
+                                  {group.member_count || 1}
+                                </span>
+                                {(group.unread_count || 0) > 0 && (
+                                  <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-[10px] font-extrabold flex items-center justify-center">
+                                    {group.unread_count}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
               </section>
@@ -857,7 +1017,11 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                           <div className="flex-1 min-w-0">
                             <p className="text-xs font-bold truncate flex items-center gap-1">
                               <span className="truncate">{getDisplayName(friend)}</span>
-                              <VerifiedNameBadge isVerified={friend.is_verified} size={12} />
+                              <VerifiedNameBadge
+                                isVerified={friend.is_verified}
+                                username={friend.username}
+                                size={12}
+                              />
                             </p>
                             <p className="text-[11px] text-zinc-400 truncate">
                               {getUsernameHandle(friend)}
@@ -890,6 +1054,46 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {menuGroup && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => setMenuGroup(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl bg-[#12121A] border border-white/15 p-4 space-y-2 shadow-2xl"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-white/10">
+              <p className="font-extrabold text-sm text-white truncate">{menuGroup.name}</p>
+              <button
+                type="button"
+                onClick={() => setMenuGroup(null)}
+                className="w-8 h-8 rounded-xl bg-white/10 flex items-center justify-center text-zinc-300"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleTogglePinGroup(menuGroup)}
+              className="w-full px-3.5 min-h-[44px] rounded-2xl hover:bg-white/[0.06] flex items-center gap-3 text-sm font-bold text-white"
+            >
+              {pinnedGroupIds.includes(menuGroup.id) ? (
+                <>
+                  <PinOff size={16} className="text-[#00E5FF]" />
+                  <span>Unpin Chatroom</span>
+                </>
+              ) : (
+                <>
+                  <Pin size={16} className="text-[#00E5FF]" />
+                  <span>Pin Chatroom to Top</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       )}
 

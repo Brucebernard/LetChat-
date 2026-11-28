@@ -11,63 +11,42 @@ import {
   Copy,
   Check,
   Trash2,
-  Loader2,
   CornerDownLeft,
+  Bot,
+  Info,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { copyToClipboard } from '../../utils/mediaUtils';
+import {
+  FlowAiAction,
+  FlowAiContextMessage,
+  requestFlowAi,
+} from '../../utils/flowAiService';
 
-export type FlowAiAction =
-  | 'chat'
-  | 'write'
-  | 'translate'
-  | 'summarize'
-  | 'suggest_reply'
-  | 'moment_caption';
+export type { FlowAiAction, FlowAiContextMessage };
 
 export interface FlowAiMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  suggestions?: string[];
   action?: FlowAiAction;
   createdAt: string;
-}
-
-export interface FlowAiContextMessage {
-  sender?: string;
-  text?: string;
 }
 
 const STORAGE_KEY_PREFIX = 'letchat_flow_ai_chat_';
 
 export async function callFlowAi(params: {
-  accessToken: string;
+  accessToken?: string;
   action: FlowAiAction;
   prompt?: string;
   targetLanguage?: 'Twi' | 'English' | 'French';
   contextMessages?: FlowAiContextMessage[];
   history?: { role: 'user' | 'assistant'; text: string }[];
 }): Promise<string> {
-  const res = await fetch('/api/ai/flow', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${params.accessToken}`,
-    },
-    body: JSON.stringify({
-      action: params.action,
-      prompt: params.prompt,
-      targetLanguage: params.targetLanguage,
-      contextMessages: params.contextMessages,
-      history: params.history,
-    }),
-  });
-  const data = (await res.json().catch(() => ({}))) as { reply?: string; error?: string };
-  if (!res.ok || !data.reply) {
-    throw new Error(data.error || 'Could not reach @FLOW AI.');
-  }
-  return data.reply;
+  const res = await requestFlowAi(params);
+  return res.reply;
 }
 
 export default function FlowAiChatModal({
@@ -104,8 +83,8 @@ export default function FlowAiChatModal({
         role: 'assistant',
         text:
           mode === 'assist'
-            ? 'Akwaaba! I am @FLOW AI. Pick a quick action below to write a message, translate to Twi / English / French, summarize this chat, or suggest a reply.'
-            : 'Akwaaba! I am @FLOW AI. Ask me anything — translate between Twi, English & French, write messages, summarize ideas, or craft Moment captions.',
+            ? 'Akwaaba! I am @FLOW AI. Pick a quick action below to write a message, translate to Twi / English / French, summarize this chat, or suggest 3 replies.'
+            : 'Akwaaba! I am @FLOW AI. Ask me anything — translate between Twi, English & French, write messages, summarize chats, or craft Moment captions.',
         createdAt: new Date().toISOString(),
       },
     ];
@@ -114,6 +93,7 @@ export default function FlowAiChatModal({
   const [promptInput, setPromptInput] = useState('');
   const [translateLang, setTranslateLang] = useState<'Twi' | 'English' | 'French'>('Twi');
   const [loading, setLoading] = useState(false);
+  const [needsKeyHint, setNeedsKeyHint] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -129,7 +109,7 @@ export default function FlowAiChatModal({
     if (open) {
       setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
     }
-  }, [open, messages.length]);
+  }, [open, messages.length, loading]);
 
   useEffect(() => {
     if (open && draftText && !promptInput) {
@@ -144,7 +124,7 @@ export default function FlowAiChatModal({
     customPrompt?: string,
     overrideLang?: 'Twi' | 'English' | 'French'
   ) => {
-    if (!session?.access_token || loading) return;
+    if (loading) return;
     const textToUse = (customPrompt ?? promptInput).trim();
     if (
       (action === 'chat' || action === 'write' || action === 'moment_caption') &&
@@ -159,11 +139,11 @@ export default function FlowAiChatModal({
       action === 'summarize'
         ? 'Summarize this conversation'
         : action === 'suggest_reply'
-          ? 'Suggest a quick reply'
+          ? 'Suggest 3 quick replies'
           : action === 'translate'
             ? `Translate to ${overrideLang || translateLang}: "${textToUse || 'last messages'}"`
             : action === 'moment_caption'
-              ? `Create Moment caption: ${textToUse}`
+              ? `Create Moment captions: ${textToUse}`
               : action === 'write'
                 ? `Write message: ${textToUse}`
                 : textToUse;
@@ -180,26 +160,28 @@ export default function FlowAiChatModal({
     setLoading(true);
 
     try {
-      const reply = await callFlowAi({
-        accessToken: session.access_token,
+      const result = await requestFlowAi({
+        accessToken: session?.access_token,
         action,
         prompt: textToUse,
         targetLanguage: overrideLang || translateLang,
         contextMessages,
         history: messages.slice(-6).map((m) => ({ role: m.role, text: m.text })),
       });
+      if (result.needsApiKeyNotice) {
+        setNeedsKeyHint(true);
+      }
       setMessages((prev) => [
         ...prev,
         {
           id: `a_${Date.now()}`,
           role: 'assistant',
-          text: reply,
+          text: result.reply,
+          suggestions: result.suggestions,
           action,
           createdAt: new Date().toISOString(),
         },
       ]);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '@FLOW AI failed.', 'error');
     } finally {
       setLoading(false);
     }
@@ -223,17 +205,19 @@ export default function FlowAiChatModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-white/10 bg-gradient-to-r from-[#7C3AED]/20 via-[#12121A] to-[#00E5FF]/10 flex items-center justify-between gap-2 shrink-0">
+        <div className="px-4 py-3 border-b border-white/10 bg-gradient-to-r from-[#7C3AED]/25 via-[#12121A] to-[#00E5FF]/10 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-2xl bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] flex items-center justify-center shadow-lg shadow-[#7C3AED]/30 shrink-0">
-              <Sparkles size={18} className="text-white" />
+            <div className="relative w-10 h-10 rounded-2xl bg-gradient-to-br from-[#7C3AED] to-[#9333EA] flex items-center justify-center shadow-lg shadow-[#7C3AED]/35 shrink-0">
+              <Bot size={20} className="text-white" />
+              <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 border-2 border-[#0A0A0A]" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <h2 className="font-extrabold text-sm truncate">@FLOW AI</h2>
+                <h2 className="font-extrabold text-sm truncate">FLOW AI</h2>
                 <span className="px-1.5 py-0.5 rounded-full bg-[#7C3AED] text-white text-[9px] font-extrabold uppercase tracking-wider">
                   AI
                 </span>
+                <span className="text-[10px] font-bold text-emerald-400">Online</span>
               </div>
               <p className="text-[11px] text-[#00E5FF] truncate">
                 Write · Translate Twi/EN/FR · Summarize · Captions
@@ -271,6 +255,16 @@ export default function FlowAiChatModal({
           </div>
         </div>
 
+        {/* Optional Setup Hint when live AI API key is not configured */}
+        {needsKeyHint && (
+          <div className="px-3.5 py-1.5 bg-[#7C3AED]/15 border-b border-[#7C3AED]/35 flex items-center gap-2 text-[11px] text-zinc-200 shrink-0">
+            <Info size={13} className="text-[#00E5FF] shrink-0" />
+            <span className="truncate">
+              FLOW AI needs API key - Add VITE_GEMINI_API_KEY in Vercel for live responses (smart offline mode active)
+            </span>
+          </div>
+        )}
+
         {/* Quick Action Pills */}
         <div className="px-3 py-2 border-b border-white/10 bg-[#111118] flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
           <button
@@ -305,25 +299,24 @@ export default function FlowAiChatModal({
             </select>
           </div>
 
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => runAction('suggest_reply')}
+            className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-[#7C3AED]/30 border border-white/10 text-[11px] font-semibold flex items-center gap-1 shrink-0"
+          >
+            <MessageSquarePlus size={12} className="text-[#00E5FF]" /> Suggest Reply
+          </button>
+
           {contextMessages.length > 0 && (
-            <>
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => runAction('summarize')}
-                className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-[#7C3AED]/30 border border-white/10 text-[11px] font-semibold flex items-center gap-1 shrink-0"
-              >
-                <FileText size={12} className="text-[#7C3AED]" /> Summarize
-              </button>
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => runAction('suggest_reply')}
-                className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-[#7C3AED]/30 border border-white/10 text-[11px] font-semibold flex items-center gap-1 shrink-0"
-              >
-                <MessageSquarePlus size={12} className="text-[#00E5FF]" /> Suggest Reply
-              </button>
-            </>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => runAction('summarize')}
+              className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-[#7C3AED]/30 border border-white/10 text-[11px] font-semibold flex items-center gap-1 shrink-0"
+            >
+              <FileText size={12} className="text-[#7C3AED]" /> Summarize
+            </button>
           )}
 
           <button
@@ -359,7 +352,32 @@ export default function FlowAiChatModal({
                       <span className="text-[11px] font-bold text-[#00E5FF]">@FLOW AI</span>
                     </div>
                   )}
-                  <p className="whitespace-pre-wrap break-words leading-relaxed">{m.text}</p>
+
+                  {m.suggestions && m.suggestions.length > 0 ? (
+                    <div className="space-y-1.5">
+                      <p className="text-xs text-zinc-300 font-semibold">Tap a suggested reply:</p>
+                      {m.suggestions.map((opt, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => {
+                            if (onInsertText) {
+                              onInsertText(opt);
+                              onClose();
+                            } else {
+                              handleCopy(`${m.id}_${idx}`, opt);
+                            }
+                          }}
+                          className="w-full text-left px-3 py-2 rounded-xl bg-white/[0.07] hover:bg-[#7C3AED]/30 border border-white/10 text-xs text-white transition"
+                        >
+                          {opt}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="whitespace-pre-wrap break-words leading-relaxed">{m.text}</p>
+                  )}
+
                   {isAi && m.id !== 'welcome' && (
                     <div className="flex items-center gap-2 mt-2 pt-1.5 border-t border-white/10">
                       <button
@@ -370,7 +388,7 @@ export default function FlowAiChatModal({
                         {copiedId === m.id ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
                         {copiedId === m.id ? 'Copied' : 'Copy'}
                       </button>
-                      {onInsertText && (
+                      {onInsertText && !m.suggestions?.length && (
                         <button
                           type="button"
                           onClick={() => {
@@ -391,9 +409,15 @@ export default function FlowAiChatModal({
 
           {loading && (
             <div className="flex justify-start">
-              <div className="rounded-2xl px-3.5 py-2.5 bg-[#141422] border border-[#7C3AED]/40 text-xs text-[#00E5FF] flex items-center gap-2">
-                <Loader2 size={14} className="animate-spin text-[#7C3AED]" />
-                @FLOW AI is thinking...
+              <div className="rounded-2xl px-4 py-3 bg-[#141422] border border-[#7C3AED]/40 flex items-center gap-2">
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#7C3AED] text-[9px] font-extrabold text-white">
+                  AI
+                </span>
+                <span className="flex items-center gap-1" aria-label="FLOW AI is typing">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#00E5FF] animate-bounce [animation-delay:0ms]" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#00E5FF] animate-bounce [animation-delay:150ms]" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#00E5FF] animate-bounce [animation-delay:300ms]" />
+                </span>
               </div>
             </div>
           )}

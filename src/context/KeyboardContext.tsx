@@ -88,27 +88,27 @@ function GlobalFlowKeyboardDock({
   if (!activeField) return null;
 
   return (
-    <div className="fixed inset-x-0 bottom-0 z-[70] flex flex-col bg-black/55 backdrop-blur-md">
-      {/* Live Field Preview Bar above keyboard so target input is always readable */}
-      <div className="px-3 py-2 bg-[#12121A]/95 border-t border-white/15 flex items-center gap-2 text-white">
+    <div className="fixed inset-x-0 bottom-0 z-[70] w-full flex flex-col bg-[#12121A]">
+      {/* Live Field Preview Bar docked flush directly on top of keyboard (0px gap) */}
+      <div className="w-full px-2.5 py-1.5 bg-[#12121A] border-t border-white/15 flex items-center gap-2 text-white shrink-0">
         <div className="flex-1 min-w-0">
           {activeField.label && (
-            <p className="text-[10px] font-bold uppercase tracking-wider text-[#00E5FF] mb-0.5 truncate">
+            <p className="text-[9.5px] font-bold uppercase tracking-wider text-[#00E5FF] mb-0.5 truncate">
               {activeField.label}
             </p>
           )}
-          <div className="px-3 py-1.5 rounded-xl bg-white/[0.08] border border-[#7C3AED]/50 text-sm text-white min-h-[34px] max-h-20 overflow-y-auto whitespace-pre-wrap break-words">
+          <div className="px-2.5 py-1 rounded-lg bg-white/[0.08] border border-[#7C3AED]/50 text-xs text-white min-h-[30px] max-h-12 overflow-y-auto whitespace-pre-wrap break-words flex items-center">
             {activeField.text.length === 0 ? (
               <span className="text-zinc-400">
-                <span className="inline-block w-[2px] h-4 bg-[#00E5FF] align-middle animate-pulse mr-1" />
+                <span className="inline-block w-[2px] h-3.5 bg-[#00E5FF] align-middle animate-pulse mr-1" />
                 {activeField.placeholder || 'Type with FLOW Keyboard...'}
               </span>
             ) : (
-              <>
+              <span>
                 <span>{activeField.text.slice(0, cursorPos)}</span>
-                <span className="inline-block w-[2px] h-4 bg-[#00E5FF] align-middle animate-pulse mx-[0.5px]" />
+                <span className="inline-block w-[2px] h-3.5 bg-[#00E5FF] align-middle animate-pulse mx-[0.5px]" />
                 <span>{activeField.text.slice(cursorPos)}</span>
-              </>
+              </span>
             )}
           </div>
         </div>
@@ -118,7 +118,7 @@ function GlobalFlowKeyboardDock({
             activeField.onSubmit?.(activeField.text);
             onClose();
           }}
-          className="px-3 min-h-[34px] rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-xs font-bold shrink-0"
+          className="px-3 min-h-[30px] rounded-lg bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-xs font-bold shrink-0"
         >
           {activeField.sendLabel || 'Done'}
         </button>

@@ -18,6 +18,7 @@ import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
+import { useUserProfile } from '../../context/UserProfileContext';
 import { copyToClipboard, formatDuration } from '../../utils/mediaUtils';
 import { getDisplayName } from '../../utils/appCache';
 import { loadFriendshipsAndRequests, normalizeProfileRecord } from '../../utils/friendService';
@@ -26,22 +27,18 @@ import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
 import { WeChatHoldToRecordButton, VoiceNotePlayer } from '../Voice/WeChatVoiceBar';
 import AutoPlayYouTubeIframe from './AutoPlayYouTubeIframe';
 import {
+  buildNewsArtDataUri,
+  fetchNewsByCategory,
+  getCachedNewsSync,
+  NEWS_CATEGORIES,
+} from '../../utils/momentsNewsFetcher';
+import {
   GroupItem,
   NewsArticleItem,
   NewsCategory,
   NewsComment,
   Profile,
 } from '../../types';
-
-const NEWS_CATEGORIES: NewsCategory[] = [
-  'All',
-  'Football',
-  'Global',
-  'Ghana',
-  'Entertainment',
-  'Tech',
-  'Politics',
-];
 
 function timeAgo(iso: string): string {
   const ms = new Date(iso).getTime();
@@ -60,11 +57,17 @@ export default function NewsMomentsView() {
   const { session, profile } = useAuth();
   const { showToast } = useToast();
   const { openKeyboard } = useFlowKeyboard();
+  const { openUserProfile } = useUserProfile();
 
   const [activeCategory, setActiveCategory] = useState<NewsCategory>('All');
-  const [articles, setArticles] = useState<NewsArticleItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [articles, setArticles] = useState<NewsArticleItem[]>(
+    () => getCachedNewsSync('All').articles
+  );
+  const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [showingOfflineHeadlines, setShowingOfflineHeadlines] = useState(
+    () => getCachedNewsSync('All').usedFallback
+  );
 
   // Likes & Comments
   const [likeCounts, setLikeCounts] = useState<Record<string, number>>({});
@@ -91,31 +94,32 @@ export default function NewsMomentsView() {
   const [sendingShareTo, setSendingShareTo] = useState<string | null>(null);
 
   const fetchNewsFeed = useCallback(
-    async (isRefresh = false) => {
-      if (!session?.access_token) return;
-      if (isRefresh) setRefreshing(true);
-      else setLoading(true);
-      try {
-        const res = await fetch('/api/news/feed', {
-          headers: { Authorization: `Bearer ${session.access_token}` },
-          cache: 'no-store',
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+    async (category: NewsCategory, isRefresh = false) => {
+      const syncSnap = getCachedNewsSync(category);
+      if (!isRefresh && syncSnap.articles.length > 0) {
+        setArticles(syncSnap.articles);
+        setShowingOfflineHeadlines(syncSnap.usedFallback);
+        setLoading(false);
+        if (!syncSnap.fromCache) {
+          setRefreshing(true);
         }
-        const data = (await res.json()) as {
-          items?: NewsArticleItem[];
-          articles?: NewsArticleItem[];
-        };
-        const rawList = Array.isArray(data.items)
-          ? data.items
-          : Array.isArray(data.articles)
-            ? data.articles
-            : [];
-        setArticles(rawList);
+      } else if (isRefresh) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
 
-        if (rawList.length > 0 && profile?.id) {
-          const ids = rawList.slice(0, 60).map((a) => a.id);
+      try {
+        const { articles: loaded, usedFallback } = await fetchNewsByCategory(
+          category,
+          session?.access_token,
+          isRefresh
+        );
+        setArticles(loaded);
+        setShowingOfflineHeadlines(usedFallback);
+
+        if (loaded.length > 0 && profile?.id) {
+          const ids = loaded.slice(0, 60).map((a) => a.id);
           const [{ data: likeRows }, { data: commentRows }] = await Promise.all([
             supabase.from('news_likes').select('news_id, user_id').in('news_id', ids),
             supabase.from('news_comments').select('news_id').in('news_id', ids),
@@ -136,26 +140,22 @@ export default function NewsMomentsView() {
           }
           setCommentCounts(cCounts);
         }
-      } catch (err) {
-        showToast(
-          err instanceof Error ? `News error: ${err.message}` : 'Unable to load news feed',
-          'error'
-        );
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [session?.access_token, profile?.id, showToast]
+    [session?.access_token, profile?.id]
   );
 
   useEffect(() => {
-    fetchNewsFeed();
-  }, [fetchNewsFeed]);
+    fetchNewsFeed(activeCategory, false);
+  }, [activeCategory, fetchNewsFeed]);
 
   const filteredArticles = useMemo(() => {
     if (activeCategory === 'All') return articles;
-    return articles.filter((a) => a.category === activeCategory);
+    const catMatched = articles.filter((a) => a.category === activeCategory);
+    return catMatched.length > 0 ? catMatched : articles;
   }, [articles, activeCategory]);
 
   const toggleLike = async (article: NewsArticleItem, e?: React.MouseEvent) => {
@@ -409,7 +409,7 @@ export default function NewsMomentsView() {
           })}
           <button
             type="button"
-            onClick={() => fetchNewsFeed(true)}
+            onClick={() => fetchNewsFeed(activeCategory, true)}
             disabled={refreshing}
             className="ml-auto px-3 py-1.5 rounded-full bg-white/[0.06] border border-white/10 text-zinc-300 hover:text-white text-xs font-bold flex items-center gap-1 shrink-0"
             title="Refresh News"
@@ -423,6 +423,18 @@ export default function NewsMomentsView() {
       {/* News Cards Feed */}
       <div className="flex-1 overflow-y-auto px-4 py-4">
         <div className="max-w-2xl mx-auto space-y-4 pb-6">
+          {showingOfflineHeadlines && !loading && (
+            <div className="px-3.5 py-2 rounded-2xl bg-[#7C3AED]/15 border border-[#7C3AED]/35 text-[11px] font-semibold text-zinc-200 flex items-center justify-between gap-2">
+              <span>Curated {activeCategory} highlights loaded (live feed unreachable)</span>
+              <button
+                type="button"
+                onClick={() => fetchNewsFeed(activeCategory, true)}
+                className="text-[#00E5FF] font-bold hover:underline shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
           {loading ? (
             <div className="space-y-4">
               {[1, 2, 3].map((n) => (
@@ -437,7 +449,7 @@ export default function NewsMomentsView() {
               <Newspaper size={28} className="mx-auto text-[#00E5FF]" />
               <p className="font-bold text-sm">No stories available in {activeCategory}</p>
               <p className="text-xs text-zinc-400">
-                Try switching categories or tap Refresh to load live headlines.
+                Try switching categories or tap Refresh to load headlines.
               </p>
             </div>
           ) : (
@@ -445,6 +457,7 @@ export default function NewsMomentsView() {
               const isLiked = likedIds.has(article.id);
               const likes = likeCounts[article.id] || 0;
               const cCount = commentCounts[article.id] || 0;
+              const fallbackArt = buildNewsArtDataUri(article.category, article.title);
 
               return (
                 <article
@@ -453,19 +466,26 @@ export default function NewsMomentsView() {
                   className="rounded-3xl overflow-hidden bg-[#121218] border border-white/10 hover:border-[#00E5FF]/40 transition cursor-pointer shadow-xl"
                 >
                   {/* Thumbnail / Video Preview */}
-                  <div className="relative aspect-[16/9] bg-[#0A0A0A] overflow-hidden">
-                    {article.imageUrl ? (
-                      <img
-                        src={article.imageUrl}
-                        alt={article.title}
-                        loading="lazy"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full bg-gradient-to-br from-[#7C3AED]/30 via-[#121218] to-[#00E5FF]/20 flex items-center justify-center">
-                        <Newspaper size={36} className="text-zinc-500" />
-                      </div>
-                    )}
+                  <div
+                    className="relative aspect-[16/9] bg-[#12121A] overflow-hidden"
+                    style={{
+                      backgroundImage: `url("${fallbackArt}")`,
+                      backgroundSize: 'cover',
+                      backgroundPosition: 'center',
+                    }}
+                  >
+                    <img
+                      src={article.imageUrl || fallbackArt}
+                      alt={article.title}
+                      loading="eager"
+                      decoding="async"
+                      onError={(e) => {
+                        if (e.currentTarget.src !== fallbackArt) {
+                          e.currentTarget.src = fallbackArt;
+                        }
+                      }}
+                      className="w-full h-full object-cover"
+                    />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
 
                     {/* Top badges */}
@@ -714,19 +734,40 @@ export default function NewsMomentsView() {
                   const commentUserName = getDisplayName(c.user);
                   return (
                     <div key={c.id} className="flex items-start gap-2.5">
-                      <ProfileAvatar
-                        profile={c.user}
-                        fallbackName={commentUserName}
-                        sizeClass="w-8 h-8 text-xs"
-                        roundedClass="rounded-full"
-                        badgeSize={11}
-                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCommentTarget(null);
+                          openUserProfile(c.user || { id: c.user_id }, 'moments');
+                        }}
+                        className="shrink-0"
+                        aria-label={`View ${commentUserName} profile`}
+                      >
+                        <ProfileAvatar
+                          profile={c.user}
+                          fallbackName={commentUserName}
+                          sizeClass="w-8 h-8 text-xs"
+                          roundedClass="rounded-full"
+                          badgeSize={11}
+                        />
+                      </button>
                       <div className="flex-1 bg-white/[0.04] border border-white/10 rounded-2xl px-3 py-2">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-[#00E5FF] inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCommentTarget(null);
+                              openUserProfile(c.user || { id: c.user_id }, 'moments');
+                            }}
+                            className="text-xs font-bold text-[#00E5FF] inline-flex items-center gap-1 hover:underline text-left"
+                          >
                             <span>{commentUserName}</span>
-                            <VerifiedNameBadge isVerified={c.user?.is_verified} size={11} />
-                          </span>
+                            <VerifiedNameBadge
+                              isVerified={c.user?.is_verified}
+                              username={c.user?.username}
+                              size={11}
+                            />
+                          </button>
                           <span className="text-[10px] text-zinc-500">
                             {timeAgo(c.created_at)}
                           </span>

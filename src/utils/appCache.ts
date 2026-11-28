@@ -1,9 +1,37 @@
-import { ChatItem, GroupItem, GroupMessage, Message, Profile } from '../types';
+import { ChatItem, GroupItem, GroupMessage, Message, MomentItem, Profile } from '../types';
 
 const CACHE_PREFIX = 'letchat_flow_cache_v1_';
 const MAX_CACHED_MESSAGES = 80;
 
 const memProfiles = new Map<string, Profile>();
+let memMoments: MomentItem[] | null = null;
+const preloadedImageUrls = new Set<string>();
+
+export const OWNER_VERIFIED_USERNAME = 'brucebernard635';
+
+export function isVerifiedHandle(username?: string | null): boolean {
+  if (!username) return false;
+  const cleanUser = username.trim().replace(/^@+/, '').toLowerCase();
+  return cleanUser === OWNER_VERIFIED_USERNAME;
+}
+
+export function isVerifiedAccount(profile?: Partial<Profile> | null): boolean {
+  if (!profile) return false;
+  return isVerifiedHandle(profile.username);
+}
+
+export function preloadImages(urls: Array<string | null | undefined>): void {
+  if (typeof Image === 'undefined') return;
+  for (const raw of urls) {
+    const url = raw?.trim();
+    if (!url || !/^https?:\/\//i.test(url) || preloadedImageUrls.has(url)) continue;
+    if (preloadedImageUrls.size > 120) break;
+    preloadedImageUrls.add(url);
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = url;
+  }
+}
 
 function safeReadJson<T>(key: string): T | null {
   try {
@@ -24,27 +52,32 @@ function safeWriteJson(key: string, value: unknown): void {
 }
 
 export function getDisplayName(profile?: Partial<Profile> | null): string {
-  if (!profile) return 'LetChat Member';
+  if (!profile) return '';
   const raw =
     profile.display_name?.trim() ||
     profile.full_name?.trim() ||
-    profile.name?.trim() ||
-    profile.username?.trim();
-  return raw && raw.length > 0 ? raw : 'LetChat Member';
+    profile.name?.trim();
+  if (raw && raw.length > 0 && raw.toLowerCase() !== 'user') {
+    return raw;
+  }
+  const handle = getUsernameHandle(profile);
+  return handle || '';
 }
 
 export function getUsernameHandle(profile?: Partial<Profile> | null): string {
   const clean = profile?.username?.trim().replace(/^@+/, '');
-  return clean && clean.length > 0 ? `@${clean}` : '';
+  return clean && clean.length > 0 && clean.toLowerCase() !== 'user' ? `@${clean}` : '';
 }
 
 export function getAvatarInitial(profile?: Partial<Profile> | null, fallbackName?: string): string {
+  const safeFallback =
+    fallbackName && fallbackName.trim().toLowerCase() !== 'user' ? fallbackName.trim() : '';
   const candidate =
     profile?.display_name?.trim() ||
     profile?.full_name?.trim() ||
     profile?.name?.trim() ||
     profile?.username?.trim() ||
-    fallbackName?.trim() ||
+    safeFallback ||
     'L';
   const match = candidate.match(/[A-Za-z0-9]/);
   return (match ? match[0] : candidate[0] || 'L').toUpperCase();
@@ -79,12 +112,15 @@ export function setCachedProfile(profile?: Profile | null): void {
 }
 
 export function setCachedProfiles(profiles: Profile[]): void {
+  const avatarUrls: string[] = [];
   for (const p of profiles) {
     if (p?.id) {
       memProfiles.set(p.id, p);
       safeWriteJson(`profile_${p.id}`, p);
+      if (p.avatar_url) avatarUrls.push(p.avatar_url);
     }
   }
+  preloadImages(avatarUrls);
 }
 
 export function getCachedChats(userId: string): ChatItem[] | null {
@@ -102,6 +138,24 @@ export function getCachedMessages(chatId: string): Message[] | null {
 export function setCachedMessages(chatId: string, messages: Message[]): void {
   const clean = messages.filter((m) => !m.isSending).slice(-MAX_CACHED_MESSAGES);
   safeWriteJson(`msgs_${chatId}`, clean);
+}
+
+export function getCachedMoments(): MomentItem[] | null {
+  if (memMoments && memMoments.length > 0) return memMoments;
+  const disk = safeReadJson<MomentItem[]>('moments_feed_v1');
+  if (disk && disk.length > 0) {
+    memMoments = disk;
+  }
+  return disk;
+}
+
+export function setCachedMoments(moments: MomentItem[]): void {
+  const clean = moments.slice(0, 40);
+  memMoments = clean;
+  safeWriteJson('moments_feed_v1', clean);
+  preloadImages(
+    clean.flatMap((m) => [m.image_url, m.thumbnail_url, m.author?.avatar_url])
+  );
 }
 
 export function getCachedGroups(userId: string): {

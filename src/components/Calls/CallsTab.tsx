@@ -3,6 +3,7 @@ import { Phone, Video, PhoneIncoming, PhoneOutgoing, Wifi, Music, PhoneCall } fr
 import { supabase } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
+import { useUserProfile } from '../../context/UserProfileContext';
 import TonePickerModal from '../Modals/TonePickerModal';
 import { CallRow, Profile } from '../../types';
 import { getDisplayName, setCachedProfiles } from '../../utils/appCache';
@@ -27,6 +28,7 @@ function formatDurationLabel(startedAt?: string | null, endedAt?: string | null)
 export default function CallsTab({ onStartCall }: CallsTabProps) {
   const { profile } = useAuth();
   const { lowDataMode, isSlowNetwork, networkSpeedMbps } = useSettings();
+  const { openUserProfile } = useUserProfile();
   const [calls, setCalls] = useState<CallRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [showTones, setShowTones] = useState(false);
@@ -164,12 +166,20 @@ export default function CallsTab({ onStartCall }: CallsTabProps) {
                 key={c.id}
                 className="flex items-center justify-between p-3 rounded-2xl border border-white/10 bg-[#12121A]/90 backdrop-blur-xl gap-3"
               >
-                <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => openUserProfile(peer, 'details')}
+                  className="flex items-center gap-3 min-w-0 text-left flex-1 hover:opacity-90"
+                >
                   <ProfileAvatar profile={peer} sizeClass="w-11 h-11 text-sm" />
                   <div className="min-w-0">
                     <p className="font-bold text-sm truncate text-white flex items-center gap-1">
                       <span className="truncate">{peerName}</span>
-                      <VerifiedNameBadge isVerified={peer.is_verified} size={14} />
+                      <VerifiedNameBadge
+                        isVerified={peer.is_verified}
+                        username={peer.username}
+                        size={14}
+                      />
                     </p>
                     <div className="flex items-center gap-1.5 text-xs text-zinc-400 flex-wrap">
                       {outgoing ? (
@@ -192,7 +202,7 @@ export default function CallsTab({ onStartCall }: CallsTabProps) {
                       )}
                     </div>
                   </div>
-                </div>
+                </button>
 
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button

@@ -60,7 +60,7 @@ export default function ReportModal({ target, onClose }: ReportModalProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-[80] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="bg-[#12121A] text-white border border-white/10 rounded-3xl w-full max-w-sm overflow-hidden shadow-2xl">
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
           <div className="flex items-center gap-2 text-red-400 font-bold">

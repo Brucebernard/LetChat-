@@ -237,55 +237,66 @@ export function WeChatHoldToRecordButton({
         <Mic size={compact ? 18 : 21} />
       </button>
 
-      {/* Floating WeChat-style Live Waveform + Gesture HUD */}
+      {/* Centered WeChat-style Floating Voice Recorder Bubble */}
       {recording && (
-        <div className="flow-immersive-dark fixed inset-x-0 bottom-24 z-50 flex justify-center pointer-events-none px-4">
+        <div className="flow-immersive-dark fixed inset-0 z-[80] flex items-center justify-center pointer-events-none px-6 bg-black/25 backdrop-blur-[2px]">
           <div
-            className={`w-full max-w-xs rounded-3xl px-4 py-3.5 shadow-2xl border backdrop-blur-xl flex flex-col items-center gap-2.5 text-center transition ${
-              gestureState === 'delete'
-                ? 'bg-red-700/95 border-red-400 text-white'
-                : gestureState === 'cancel'
-                  ? 'bg-amber-600/95 border-amber-300 text-white'
-                  : 'bg-[#12121A]/95 border-[#7C3AED]/60 text-white'
+            className={`w-60 rounded-3xl px-5 py-5 shadow-2xl border backdrop-blur-xl flex flex-col items-center gap-3 text-center transition-colors duration-150 ${
+              gestureState === 'delete' || gestureState === 'cancel'
+                ? 'bg-red-600/95 border-red-300 text-white'
+                : 'bg-[#12121A]/95 border-emerald-400/50 text-white'
             }`}
           >
-            <div className="w-full flex items-center justify-between text-[11px] font-bold">
-              <span className="flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
-                <span className="tabular-nums">
-                  {formatDuration(seconds)} / {formatDuration(MAX_VOICE_SECONDS)}
-                </span>
-              </span>
-              <span className="text-white/80">
-                {gestureState === 'delete'
-                  ? 'Release to delete'
-                  : gestureState === 'cancel'
-                    ? 'Release to cancel'
-                    : 'Release to send'}
+            {/* Center Icon: Green Mic when recording, Trash when cancelling */}
+            <div
+              className={`w-14 h-14 rounded-full flex items-center justify-center shadow-inner ${
+                gestureState === 'delete' || gestureState === 'cancel'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-emerald-500/20 text-emerald-400 border border-emerald-400/40'
+              }`}
+            >
+              {gestureState === 'delete' || gestureState === 'cancel' ? (
+                <Trash2 size={26} />
+              ) : (
+                <Mic size={26} />
+              )}
+            </div>
+
+            {/* Red dot + Timer */}
+            <div className="flex items-center gap-2 text-xs font-extrabold">
+              <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-ping" />
+              <span className="tabular-nums tracking-wider">
+                {formatDuration(seconds)} / {formatDuration(MAX_VOICE_SECONDS)}
               </span>
             </div>
 
-            {/* Live Waveform */}
-            <div className="h-9 w-full flex items-center justify-center gap-1 px-2">
+            {/* Live Loudness Waveform */}
+            <div className="h-10 w-full flex items-center justify-center gap-1 px-1">
               {levels.map((lv, idx) => (
                 <span
                   key={idx}
                   className={`w-1 rounded-full transition-all duration-75 ${
-                    gestureState === 'normal'
-                      ? 'bg-gradient-to-t from-[#7C3AED] to-[#00E5FF]'
-                      : 'bg-white/90'
+                    gestureState === 'normal' ? 'bg-emerald-400' : 'bg-white/90'
                   }`}
-                  style={{ height: `${Math.max(18, Math.round(lv * 100))}%` }}
+                  style={{ height: `${Math.max(20, Math.round(lv * 100))}%` }}
                 />
               ))}
             </div>
 
-            <div className="w-full flex items-center justify-between text-[10px] font-semibold text-white/80">
+            <p className="text-xs font-bold">
+              {gestureState === 'delete'
+                ? 'Release to delete'
+                : gestureState === 'cancel'
+                  ? 'Release to cancel'
+                  : 'Release to send'}
+            </p>
+
+            <div className="w-full flex items-center justify-between text-[10px] font-semibold text-white/80 pt-1 border-t border-white/15">
               <span className="flex items-center gap-1">
-                <Trash2 size={11} /> Slide left: Delete
+                <X size={11} /> Slide up to cancel
               </span>
               <span className="flex items-center gap-1">
-                <X size={11} /> Slide up: Cancel
+                <Trash2 size={11} /> Left: Delete
               </span>
             </div>
           </div>
@@ -295,7 +306,7 @@ export function WeChatHoldToRecordButton({
   );
 }
 
-const WAVE_PATTERN = [0.35, 0.7, 0.5, 0.9, 0.6, 0.4, 0.85, 0.65, 0.45, 0.95, 0.55, 0.75, 0.4, 0.8, 0.6, 0.5];
+const WAVE_PATTERN = [0.35, 0.72, 0.48, 0.92, 0.62, 0.4, 0.85, 0.65, 0.45, 0.95, 0.55, 0.78, 0.42, 0.7];
 
 export function VoiceNotePlayer({
   url,
@@ -308,7 +319,11 @@ export function VoiceNotePlayer({
   isMine?: boolean;
   compact?: boolean;
 }) {
+  const { showToast } = useToast();
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressedRef = useRef(false);
+
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<1 | 1.5 | 2>(1);
   const [progress, setProgress] = useState(0);
@@ -326,6 +341,12 @@ export function VoiceNotePlayer({
     }
   }, [speed]);
 
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+    };
+  }, []);
+
   const togglePlay = () => {
     const audio = audioRef.current;
     if (!audio) return;
@@ -341,15 +362,65 @@ export function VoiceNotePlayer({
     }
   };
 
-  const cycleSpeed = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    setSpeed((prev) => (prev === 1 ? 1.5 : prev === 1.5 ? 2 : 1));
+  const cycleSpeed = () => {
+    setSpeed((prev) => {
+      const next = prev === 1 ? 1.5 : prev === 1.5 ? 2 : 1;
+      showToast(`Voice speed ${next}x`, 'info');
+      return next;
+    });
+  };
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
   };
 
   return (
     <div
-      className={`flex items-center gap-2 ${
-        compact ? 'py-1 px-2 rounded-xl bg-white/[0.06] border border-white/10' : 'min-w-[200px]'
+      role="button"
+      tabIndex={0}
+      onPointerDown={() => {
+        longPressedRef.current = false;
+        clearLongPress();
+        longPressTimerRef.current = setTimeout(() => {
+          longPressedRef.current = true;
+          cycleSpeed();
+        }, 450);
+      }}
+      onPointerUp={() => clearLongPress()}
+      onPointerCancel={() => clearLongPress()}
+      onPointerLeave={() => clearLongPress()}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        cycleSpeed();
+      }}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (longPressedRef.current) {
+          longPressedRef.current = false;
+          return;
+        }
+        togglePlay();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          togglePlay();
+        }
+      }}
+      title="Tap to play · Hold to change speed (1x / 1.5x / 2x)"
+      aria-label={`${playing ? 'Pause' : 'Play'} voice message (${formatDuration(totalSec)})`}
+      className={`inline-flex items-center gap-2 select-none cursor-pointer transition active:scale-[0.98] shadow-sm ${
+        compact
+          ? 'px-2.5 py-1.5 rounded-xl min-w-[148px]'
+          : 'px-3 py-2 rounded-2xl min-w-[164px] max-w-[240px]'
+      } ${
+        isMine
+          ? 'bg-[#95EC69] text-[#111827] rounded-tr-sm'
+          : 'bg-white text-[#111827] border border-black/10 rounded-tl-sm'
       }`}
     >
       <audio
@@ -376,62 +447,50 @@ export function VoiceNotePlayer({
         }}
       />
 
-      <button
-        type="button"
-        onClick={togglePlay}
-        className={`shrink-0 flex items-center justify-center rounded-full transition ${
-          compact ? 'w-7 h-7' : 'w-9 h-9'
-        } ${
-          isMine
-            ? 'bg-white/20 text-white hover:bg-white/30'
-            : 'bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] text-white'
-        }`}
-        aria-label={playing ? 'Pause voice note' : 'Play voice note'}
-      >
-        {playing ? <Pause size={compact ? 12 : 15} /> : <Play size={compact ? 12 : 15} className="ml-0.5" />}
-      </button>
+      {/* Left: Play triangle / Pause */}
+      <span className="shrink-0 w-6 h-6 rounded-full bg-black/10 flex items-center justify-center text-[#111827]">
+        {playing ? (
+          <Pause size={13} fill="currentColor" />
+        ) : (
+          <Play size={13} fill="currentColor" className="ml-0.5" />
+        )}
+      </span>
 
-      {/* Waveform bars */}
-      <div
-        onClick={togglePlay}
-        className="flex-1 flex items-center gap-[2px] h-6 cursor-pointer min-w-[84px]"
-      >
+      {/* Middle: Waveform bars */}
+      <div className="flex-1 flex items-center gap-[2px] h-5 min-w-[68px]">
         {WAVE_PATTERN.map((h, i) => {
-          const filled = i / WAVE_PATTERN.length <= progress;
+          const filled = progress > 0 && i / WAVE_PATTERN.length <= progress;
           return (
             <span
               key={i}
-              className={`flex-1 rounded-full transition-colors ${
-                filled
-                  ? isMine
-                    ? 'bg-white'
-                    : 'bg-[#00E5FF]'
-                  : isMine
-                    ? 'bg-white/35'
-                    : 'bg-white/20'
-              }`}
-              style={{ height: `${Math.round(h * 100)}%` }}
+              className={`flex-1 rounded-full transition-all duration-150 ${
+                playing ? 'animate-pulse' : ''
+              } ${filled || playing ? 'bg-[#111827]' : 'bg-[#111827]/35'}`}
+              style={{
+                height: `${Math.round(h * 100)}%`,
+                animationDelay: playing ? `${(i % 5) * 90}ms` : undefined,
+              }}
             />
           );
         })}
       </div>
 
-      <span className="text-[10px] font-semibold tabular-nums opacity-85 shrink-0">
-        {formatDuration(playing ? currentSec : totalSec)}
+      {/* Right: Duration ("0:12") + optional active speed */}
+      <span className="text-[11px] font-bold tabular-nums text-[#111827]/90 shrink-0 flex items-center gap-1">
+        <span>{formatDuration(playing ? currentSec : totalSec)}</span>
+        {speed !== 1 && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              cycleSpeed();
+            }}
+            className="px-1 py-0.5 rounded bg-black/15 text-[9px] font-extrabold leading-none"
+          >
+            {speed}x
+          </button>
+        )}
       </span>
-
-      <button
-        type="button"
-        onClick={cycleSpeed}
-        className={`px-1.5 py-0.5 rounded-md text-[10px] font-extrabold tabular-nums shrink-0 transition ${
-          isMine
-            ? 'bg-white/20 text-white hover:bg-white/30'
-            : 'bg-[#7C3AED]/25 text-[#00E5FF] border border-[#7C3AED]/40 hover:bg-[#7C3AED]/40'
-        }`}
-        title="Playback speed"
-      >
-        {speed}x
-      </button>
     </div>
   );
 }

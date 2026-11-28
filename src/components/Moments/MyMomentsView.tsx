@@ -23,7 +23,6 @@ import {
   Lock,
   Save,
   Send,
-  Sparkles,
   Keyboard,
   Scissors,
 } from 'lucide-react';
@@ -42,7 +41,6 @@ import {
 } from '../../utils/mediaUtils';
 import { getUsernameHandle } from '../../utils/appCache';
 import { VerifiedNameBadge } from '../Common/VerifiedBadge';
-import FlowAiChatModal from '../AI/FlowAiChatModal';
 import { MomentDraft, MomentItem, MomentVisibility } from '../../types';
 
 const MAX_VIDEO_SECONDS = 900; // 15 minutes
@@ -157,7 +155,6 @@ export function CreateMomentModal({
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [uploadEtaText, setUploadEtaText] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
-  const [showAiCaption, setShowAiCaption] = useState(false);
 
   // Built-in Trimmer state for videos > 15 minutes
   const [trimTarget, setTrimTarget] = useState<{
@@ -743,13 +740,6 @@ export function CreateMomentModal({
                 >
                   <Keyboard size={12} className="text-[#00E5FF]" /> Keyboard
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setShowAiCaption(true)}
-                  className="px-2.5 py-1 rounded-lg bg-[#7C3AED]/25 border border-[#7C3AED]/50 text-[#00E5FF] text-[11px] font-bold flex items-center gap-1 hover:bg-[#7C3AED]/40"
-                >
-                  <Sparkles size={11} /> @FLOW AI Caption
-                </button>
               </div>
             </div>
             <textarea
@@ -999,15 +989,6 @@ export function CreateMomentModal({
           </div>
         </div>
       )}
-
-      <FlowAiChatModal
-        open={showAiCaption}
-        mode="assist"
-        defaultAction="moment_caption"
-        draftText={caption}
-        onClose={() => setShowAiCaption(false)}
-        onInsertText={(aiText) => setCaption(aiText.slice(0, 300))}
-      />
     </div>
   );
 }
@@ -1106,7 +1087,7 @@ export default function MyMomentsView({
             <h2 className="font-extrabold text-base leading-tight">My Moments</h2>
             <p className="text-[11px] text-zinc-400 flex items-center gap-1">
               <span>{getUsernameHandle(profile)}</span>
-              <VerifiedNameBadge isVerified={profile?.is_verified} size={12} />
+              <VerifiedNameBadge isVerified={profile?.is_verified} username={profile?.username} size={12} />
             </p>
           </div>
         </div>

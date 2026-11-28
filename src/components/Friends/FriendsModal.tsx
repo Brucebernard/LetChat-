@@ -17,6 +17,7 @@ import {
 import { supabase } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
+import { useUserProfile } from '../../context/UserProfileContext';
 import { MyQRCode, ScanQR } from './QrFriendModal';
 import {
   acceptFriendRequest,
@@ -25,6 +26,8 @@ import {
   searchRealProfiles,
   sendFriendRequest,
 } from '../../utils/friendService';
+import { getDisplayName, getUsernameHandle } from '../../utils/appCache';
+import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
 import { FriendRecord, Profile } from '../../types';
 
 export type FriendsModalView = 'friends' | 'requests' | 'find' | 'my-qr' | 'scan';
@@ -48,6 +51,7 @@ export default function FriendsModal({
 }: FriendsModalProps) {
   const { profile } = useAuth();
   const { showToast } = useToast();
+  const { openUserProfile } = useUserProfile();
   const [activeView, setActiveView] = useState<FriendsModalView>(initialMode);
 
   const [acceptedFriends, setAcceptedFriends] = useState<Profile[]>([]);
@@ -269,28 +273,38 @@ export default function FriendsModal({
                 </div>
               ) : (
                 <div className="space-y-2">
-                  {acceptedFriends.map((friend) => (
+                  {acceptedFriends.map((friend) => {
+                    const friendName = getDisplayName(friend);
+                    const friendHandle = getUsernameHandle(friend);
+                    return (
                     <div
                       key={friend.id}
                       className="p-3 rounded-2xl bg-white/[0.04] border border-white/10 flex items-center gap-3"
                     >
-                      {friend.avatar_url ? (
-                        <img
-                          src={friend.avatar_url}
-                          alt={friend.full_name || friend.name}
-                          className="w-11 h-11 rounded-2xl object-cover border border-white/15 shrink-0"
+                      <button
+                        type="button"
+                        onClick={() => openUserProfile(friend, 'details')}
+                        className="flex items-center gap-3 min-w-0 flex-1 text-left hover:opacity-90"
+                      >
+                        <ProfileAvatar
+                          profile={friend}
+                          fallbackName={friendName}
+                          sizeClass="w-11 h-11 text-sm"
+                          roundedClass="rounded-2xl"
+                          badgeSize={13}
                         />
-                      ) : (
-                        <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] text-white flex items-center justify-center font-bold shrink-0">
-                          {(friend.full_name || friend.name)?.[0]?.toUpperCase() || 'U'}
+                        <div className="min-w-0 flex-1">
+                          <p className="font-bold text-sm text-white truncate flex items-center gap-1">
+                            <span className="truncate">{friendName}</span>
+                            <VerifiedNameBadge
+                              isVerified={friend.is_verified}
+                              username={friend.username}
+                              size={13}
+                            />
+                          </p>
+                          <p className="text-xs text-[#00E5FF] truncate">{friendHandle}</p>
                         </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <p className="font-bold text-sm text-white truncate">
-                          {friend.full_name || friend.name}
-                        </p>
-                        <p className="text-xs text-[#00E5FF] truncate">@{friend.username}</p>
-                      </div>
+                      </button>
                       <div className="flex items-center gap-1.5 shrink-0">
                         {onStartCall && (
                           <>
@@ -333,7 +347,8 @@ export default function FriendsModal({
                         )}
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </>
@@ -350,30 +365,37 @@ export default function FriendsModal({
                 ) : (
                   incomingRequests.map((req) => {
                     const u = req.user;
+                    const uName = getDisplayName(u);
+                    const uHandle = getUsernameHandle(u) || `@${req.user_id.slice(0, 8)}`;
                     return (
                       <div
                         key={req.id}
                         className="p-3 rounded-2xl bg-white/[0.04] border border-white/10 flex items-center gap-3"
                       >
-                        {u?.avatar_url ? (
-                          <img
-                            src={u.avatar_url}
-                            alt={u.full_name || u.name}
-                            className="w-10 h-10 rounded-xl object-cover shrink-0"
+                        <button
+                          type="button"
+                          onClick={() => openUserProfile(u || { id: req.user_id }, 'details')}
+                          className="flex items-center gap-3 min-w-0 flex-1 text-left hover:opacity-90"
+                        >
+                          <ProfileAvatar
+                            profile={u}
+                            fallbackName={uName}
+                            sizeClass="w-10 h-10 text-sm"
+                            roundedClass="rounded-xl"
+                            badgeSize={12}
                           />
-                        ) : (
-                          <div className="w-10 h-10 rounded-xl bg-[#7C3AED] text-white flex items-center justify-center font-bold shrink-0">
-                            {(u?.full_name || u?.name || 'U')[0].toUpperCase()}
+                          <div className="min-w-0 flex-1">
+                            <p className="font-bold text-sm text-white truncate flex items-center gap-1">
+                              <span className="truncate">{uName}</span>
+                              <VerifiedNameBadge
+                                isVerified={u?.is_verified}
+                                username={u?.username}
+                                size={12}
+                              />
+                            </p>
+                            <p className="text-xs text-[#00E5FF] truncate">{uHandle}</p>
                           </div>
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <p className="font-bold text-sm text-white truncate">
-                            {u?.full_name || u?.name || 'User'}
-                          </p>
-                          <p className="text-xs text-[#00E5FF] truncate">
-                            @{u?.username || req.user_id.slice(0, 8)}
-                          </p>
-                        </div>
+                        </button>
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
@@ -410,7 +432,9 @@ export default function FriendsModal({
                     >
                       <div className="min-w-0">
                         <p className="font-semibold text-xs text-white truncate">
-                          {req.friend?.full_name || req.friend?.name || 'User'}
+                          {req.friend?.full_name ||
+                            req.friend?.name ||
+                            (req.friend?.username ? `@${req.friend.username}` : '')}
                         </p>
                         <p className="text-[11px] text-zinc-400 truncate">
                           @{req.friend?.username || req.friend_id.slice(0, 8)}
@@ -461,31 +485,41 @@ export default function FriendsModal({
                     const isPendingOut = outgoingIds.has(user.id);
                     const isPendingIn = incomingIds.has(user.id);
 
+                    const userName = getDisplayName(user);
+                    const userHandle = getUsernameHandle(user);
+
                     return (
                       <div
                         key={user.id}
                         className="p-3 rounded-2xl bg-white/[0.04] border border-white/10 flex items-center gap-3"
                       >
-                        {user.avatar_url ? (
-                          <img
-                            src={user.avatar_url}
-                            alt={user.full_name || user.name}
-                            className="w-10 h-10 rounded-xl object-cover shrink-0"
+                        <button
+                          type="button"
+                          onClick={() => openUserProfile(user, 'details')}
+                          className="flex items-center gap-3 min-w-0 flex-1 text-left hover:opacity-90"
+                        >
+                          <ProfileAvatar
+                            profile={user}
+                            fallbackName={userName}
+                            sizeClass="w-10 h-10 text-sm"
+                            roundedClass="rounded-xl"
+                            badgeSize={12}
                           />
-                        ) : (
-                          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] text-white flex items-center justify-center font-bold shrink-0">
-                            {(user.full_name || user.name)?.[0]?.toUpperCase() || 'U'}
+                          <div className="min-w-0 flex-1">
+                            <p className="font-bold text-sm text-white truncate flex items-center gap-1">
+                              <span className="truncate">{userName}</span>
+                              <VerifiedNameBadge
+                                isVerified={user.is_verified}
+                                username={user.username}
+                                size={12}
+                              />
+                            </p>
+                            <p className="text-xs text-[#00E5FF] truncate">
+                              {userHandle}
+                              {user.phone ? ` · ${user.phone}` : ''}
+                            </p>
                           </div>
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <p className="font-bold text-sm text-white truncate">
-                            {user.full_name || user.name}
-                          </p>
-                          <p className="text-xs text-[#00E5FF] truncate">
-                            @{user.username}
-                            {user.phone ? ` · ${user.phone}` : ''}
-                          </p>
-                        </div>
+                        </button>
 
                         {isFriend ? (
                           <button

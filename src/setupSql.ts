@@ -137,6 +137,8 @@ CREATE TABLE IF NOT EXISTS messages (
   duration INTEGER DEFAULT 0,
   reply_to_id UUID,
   forwarded BOOLEAN DEFAULT false,
+  is_edited BOOLEAN DEFAULT false,
+  edited_at TIMESTAMP WITH TIME ZONE,
   deleted_for_everyone BOOLEAN DEFAULT false,
   is_flagged BOOLEAN DEFAULT false,
   report_count INTEGER DEFAULT 0,
@@ -164,6 +166,8 @@ ALTER TABLE messages ADD COLUMN IF NOT EXISTS file_size BIGINT DEFAULT 0;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS duration INTEGER DEFAULT 0;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_id UUID;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS forwarded BOOLEAN DEFAULT false;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_edited BOOLEAN DEFAULT false;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP WITH TIME ZONE;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS deleted_for_everyone BOOLEAN DEFAULT false;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_flagged BOOLEAN DEFAULT false;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS report_count INTEGER DEFAULT 0;
@@ -365,9 +369,13 @@ CREATE TABLE IF NOT EXISTS group_messages (
   duration INTEGER DEFAULT 0,
   reply_to_id UUID,
   reactions JSONB DEFAULT '{}'::jsonb,
+  is_edited BOOLEAN DEFAULT false,
+  edited_at TIMESTAMP WITH TIME ZONE,
   deleted_for_everyone BOOLEAN DEFAULT false,
   created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
+ALTER TABLE group_messages ADD COLUMN IF NOT EXISTS is_edited BOOLEAN DEFAULT false;
+ALTER TABLE group_messages ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP WITH TIME ZONE;
 ALTER TABLE group_messages ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "group_messages_all" ON group_messages;
 CREATE POLICY "group_messages_all" ON group_messages FOR ALL TO authenticated USING (true) WITH CHECK (true);

@@ -16,8 +16,14 @@ import { supabase } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
 import { useToast } from '../../context/ToastContext';
-import { GroupCallSession, Profile } from '../../types';
+import { GroupCallSession } from '../../types';
 import { playCallRingtoneCycle } from '../../utils/messageSounds';
+import {
+  applyOutputSinkPreference,
+  CallAudioBoostController,
+  createCallAudioBoost,
+  HIGH_QUALITY_CALL_AUDIO,
+} from '../../utils/callAudioBoost';
 
 const FALLBACK_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.metered.ca:80' },
@@ -47,21 +53,47 @@ function formatCallDuration(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function RemotePeerCard({ tile, speakerOn }: { tile: RemotePeerTile; speakerOn: boolean }) {
+function RemotePeerCard({
+  tile,
+  speakerOn,
+  callVolume,
+}: {
+  tile: RemotePeerTile;
+  speakerOn: boolean;
+  callVolume: number;
+}) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const boostRef = useRef<CallAudioBoostController | null>(null);
+  const [webAudioActive, setWebAudioActive] = useState(false);
   const [playingVideo, setPlayingVideo] = useState(false);
 
+  if (!boostRef.current) {
+    boostRef.current = createCallAudioBoost(setWebAudioActive);
+  }
+
   useEffect(() => {
+    return () => {
+      boostRef.current?.destroy();
+      boostRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    boostRef.current?.setSpeakerAndVolume(speakerOn, callVolume);
     const el = videoRef.current;
     if (!el) return;
     if (tile.stream) {
       if (el.srcObject !== tile.stream) {
         el.srcObject = tile.stream;
       }
-      el.volume = speakerOn ? 1.0 : 0.45;
+      boostRef.current?.attachStream(tile.stream);
+      boostRef.current?.resume().catch(() => {});
+      el.muted = webAudioActive;
+      el.volume = speakerOn ? Math.min(1.0, callVolume / 100) : Math.min(0.6, (callVolume / 100) * 0.6);
+      applyOutputSinkPreference(el, speakerOn).catch(() => {});
       el.play().catch(() => {});
     }
-  }, [tile.stream, speakerOn]);
+  }, [tile.stream, speakerOn, callVolume, webAudioActive]);
 
   const showVideo = tile.hasVideo || playingVideo;
 
@@ -119,7 +151,8 @@ export default function GroupCallOverlay({
   const isVoiceCall = lowDataMode || callSession.callType === 'voice';
   const [joined, setJoined] = useState(!isIncoming);
   const [muted, setMuted] = useState(false);
-  const [speakerOn, setSpeakerOn] = useState(!isVoiceCall);
+  const [speakerOn, setSpeakerOn] = useState(true);
+  const [callVolume, setCallVolume] = useState(100);
   const [cameraOff, setCameraOff] = useState(isVoiceCall);
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [callSeconds, setCallSeconds] = useState(0);
@@ -346,14 +379,17 @@ export default function GroupCallOverlay({
         fetchMeteredIce(),
         navigator.mediaDevices
           .getUserMedia({
-            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            audio: HIGH_QUALITY_CALL_AUDIO,
             video: !isVoiceCall
               ? { facingMode, width: { ideal: 640 }, height: { ideal: 480 } }
               : false,
           })
           .catch(async () => {
             try {
-              const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+              const audioOnly = await navigator.mediaDevices.getUserMedia({
+                audio: HIGH_QUALITY_CALL_AUDIO,
+                video: false,
+              });
               setCameraOff(true);
               return audioOnly;
             } catch {
@@ -709,14 +745,38 @@ export default function GroupCallOverlay({
 
             {/* Remote Member Tiles */}
             {remoteTiles.map((tile) => (
-              <RemotePeerCard key={tile.peerId} tile={tile} speakerOn={speakerOn} />
+              <RemotePeerCard
+                key={tile.peerId}
+                tile={tile}
+                speakerOn={speakerOn}
+                callVolume={callVolume}
+              />
             ))}
           </div>
         </div>
       )}
 
-      {/* Controls */}
-      <div className="relative z-20 pb-10 pt-5 px-4 flex items-center justify-center gap-4 bg-gradient-to-t from-black/95 via-black/60 to-transparent">
+      {/* Controls + Volume Slider */}
+      <div className="relative z-20 pb-8 pt-4 px-4 flex flex-col items-center gap-3 bg-gradient-to-t from-black/95 via-black/65 to-transparent">
+        {joined && (
+          <div className="w-full max-w-xs px-3.5 py-2 rounded-2xl bg-black/55 backdrop-blur-xl border border-white/15 flex items-center gap-2.5">
+            <Volume2 size={16} className={speakerOn ? 'text-[#00E5FF]' : 'text-zinc-400'} />
+            <input
+              type="range"
+              min={0}
+              max={150}
+              step={5}
+              value={callVolume}
+              onChange={(e) => setCallVolume(Number(e.target.value))}
+              aria-label="Group call volume"
+              className="flex-1 accent-[#00E5FF] cursor-pointer h-1.5"
+            />
+            <span className="text-[11px] font-bold tabular-nums text-[#00E5FF] min-w-[36px] text-right">
+              {callVolume}%
+            </span>
+          </div>
+        )}
+        <div className="flex items-center justify-center gap-4">
         {!joined ? (
           <>
             <button
@@ -792,6 +852,7 @@ export default function GroupCallOverlay({
             </button>
           </>
         )}
+        </div>
       </div>
     </div>
   );

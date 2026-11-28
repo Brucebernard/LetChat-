@@ -1,40 +1,48 @@
 import React from 'react';
 import { BadgeCheck } from 'lucide-react';
 import { Profile } from '../../types';
-import { getAvatarInitial, getDisplayName } from '../../utils/appCache';
+import {
+  getAvatarInitial,
+  getDisplayName,
+  getUsernameHandle,
+  isVerifiedAccount,
+  isVerifiedHandle,
+} from '../../utils/appCache';
 
 export function VerifiedNameBadge({
-  isVerified,
+  username,
   size = 14,
   className = '',
 }: {
   isVerified?: boolean | null;
+  username?: string | null;
   size?: number;
   className?: string;
 }) {
-  if (!isVerified) return null;
+  if (!isVerifiedHandle(username)) return null;
   return (
     <span
       className={`inline-flex items-center justify-center shrink-0 ${className}`}
-      title="Verified LetChat FLOW Account"
+      title="Verified Account"
       aria-label="Verified Account"
     >
       <BadgeCheck
         size={size}
-        className="text-[#1D9BF0] fill-[#1D9BF0]/20 drop-shadow-[0_0_6px_rgba(29,155,240,0.45)]"
+        className="text-[#1D9BF0] fill-[#1D9BF0]/25 drop-shadow-[0_0_6px_rgba(29,155,240,0.45)]"
       />
     </span>
   );
 }
 
 export function VerifiedAvatarBadge({
-  isVerified,
+  username,
   size = 15,
 }: {
   isVerified?: boolean | null;
+  username?: string | null;
   size?: number;
 }) {
-  if (!isVerified) return null;
+  if (!isVerifiedHandle(username)) return null;
   return (
     <span
       className="absolute -bottom-0.5 -right-0.5 rounded-full bg-[#0A0A0A] p-[1px] flex items-center justify-center shadow-md"
@@ -61,9 +69,11 @@ export function ProfileAvatar({
   badgeSize?: number;
   ringClass?: string;
 }) {
-  const label = profile ? getDisplayName(profile) : fallbackName || 'LetChat Member';
+  const label =
+    (profile ? getDisplayName(profile) || getUsernameHandle(profile) : '') || fallbackName || 'Profile';
   const initial = getAvatarInitial(profile, fallbackName);
   const avatarUrl = profile?.avatar_url;
+  const verified = isVerifiedAccount(profile);
 
   return (
     <div className={`relative shrink-0 ${sizeClass}`}>
@@ -71,12 +81,18 @@ export function ProfileAvatar({
         className={`w-full h-full ${roundedClass} bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] flex items-center justify-center font-bold text-white overflow-hidden ${ringClass}`}
       >
         {avatarUrl ? (
-          <img src={avatarUrl} alt={label} className="w-full h-full object-cover" />
+          <img
+            src={avatarUrl}
+            alt={label}
+            loading="eager"
+            decoding="async"
+            className="w-full h-full object-cover"
+          />
         ) : (
           <span>{initial}</span>
         )}
       </div>
-      <VerifiedAvatarBadge isVerified={profile?.is_verified} size={badgeSize} />
+      <VerifiedAvatarBadge isVerified={verified} username={profile?.username} size={badgeSize} />
     </div>
   );
 }
