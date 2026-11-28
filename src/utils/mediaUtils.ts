@@ -115,34 +115,6 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-export async function downloadAppSourceZip(): Promise<void> {
-  const res = await fetch('/api/download-source', { cache: 'no-store' });
-  if (!res.ok) {
-    throw new Error(`Download failed (HTTP ${res.status})`);
-  }
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  if (
-    contentType &&
-    !contentType.includes('zip') &&
-    !contentType.includes('octet-stream')
-  ) {
-    throw new Error('Server did not return a valid zip archive.');
-  }
-  const blob = await res.blob();
-  if (blob.size === 0) {
-    throw new Error('Downloaded zip archive is empty.');
-  }
-  const blobUrl = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = blobUrl;
-  link.download = 'letchat-v2.zip';
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
-}
-
 export async function compressImage(file: File, lowDataMode = false): Promise<File> {
   const maxDim = lowDataMode ? 640 : 1280;
   const maxBytes = lowDataMode ? 220 * 1024 : 1.2 * 1024 * 1024;

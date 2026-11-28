@@ -49,7 +49,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
 
   const isCaller = callSession.callerId === profile?.id;
   const peerId = isCaller ? callSession.receiverId : callSession.callerId;
-  const isVoiceCall = lowDataMode || callSession.callType === 'voice';
+  const isVoiceCall = callSession.callType === 'voice';
 
   const [status, setStatus] = useState<string>(callSession.status || 'ringing');
   const [peerConnected, setPeerConnected] = useState(false);
@@ -58,6 +58,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
   const [speakerOn, setSpeakerOn] = useState(true);
   const [callVolume, setCallVolume] = useState<number>(100);
   const [webAudioActive, setWebAudioActive] = useState(false);
+  const [autoplayMutedFallback, setAutoplayMutedFallback] = useState(false);
   const [cameraOff, setCameraOff] = useState(isVoiceCall);
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [callSeconds, setCallSeconds] = useState(0);
@@ -69,12 +70,15 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
   const audioBoostRef = useRef<CallAudioBoostController | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const signalChannelRef = useRef<RealtimeChannel | null>(null);
+  const signalSubscribedRef = useRef(false);
   const rowChannelRef = useRef<RealtimeChannel | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const iceServersRef = useRef<RTCIceServer[]>(FALLBACK_ICE_SERVERS);
   const activeCallIdRef = useRef<string | undefined>(callSession.id);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const localIceCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const lastOfferSentRef = useRef<RTCSessionDescriptionInit | null>(null);
   const remoteOfferRef = useRef<RTCSessionDescriptionInit | null>(callSession.offer || null);
   const answerAppliedRef = useRef(false);
   const relayRetriedRef = useRef(false);
@@ -157,25 +161,42 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
     return () => clearInterval(timer);
   }, [peerConnected]);
 
-  // Keep local camera PIP attached
+  // Keep local camera PIP attached and playing
   useEffect(() => {
     if (localVideoRef.current && localStreamRef.current && !cameraOff) {
-      localVideoRef.current.srcObject = localStreamRef.current;
+      if (localVideoRef.current.srcObject !== localStreamRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+      }
       localVideoRef.current.play().catch(() => {});
     }
   }, [cameraOff, status]);
+
+  // Periodically check videoWidth in case a mobile browser renders frames without firing onLoadedData
+  useEffect(() => {
+    if (status !== 'accepted' || remoteHasVideo) return;
+    const checker = setInterval(() => {
+      const el = remoteMediaRef.current;
+      if (el && el.videoWidth > 0 && el.videoHeight > 0) {
+        setRemoteHasVideo(true);
+      }
+    }, 350);
+    return () => clearInterval(checker);
+  }, [status, remoteHasVideo]);
 
   // Sync speaker gain, sink preference, and element fallback volume
   useEffect(() => {
     audioBoostRef.current?.setSpeakerAndVolume(speakerOn, callVolume);
     const el = remoteMediaRef.current;
     if (!el) return;
-    el.muted = webAudioActive;
-    el.volume = speakerOn ? Math.min(1.0, callVolume / 100) : Math.min(0.6, (callVolume / 100) * 0.6);
+    el.muted = webAudioActive || autoplayMutedFallback;
+    el.volume = speakerOn
+      ? Math.min(1.0, callVolume / 100)
+      : Math.min(0.6, (callVolume / 100) * 0.6);
     applyOutputSinkPreference(el, speakerOn).catch(() => {});
-  }, [speakerOn, callVolume, webAudioActive]);
+  }, [speakerOn, callVolume, webAudioActive, autoplayMutedFallback]);
 
   const cleanupCallResources = useCallback(() => {
+    signalSubscribedRef.current = false;
     if (audioBoostRef.current) {
       audioBoostRef.current.destroy();
       audioBoostRef.current = null;
@@ -230,12 +251,15 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
   const acquireLocalMedia = useCallback(
     async (wantVideo: boolean): Promise<MediaStream | null> => {
       if (localStreamRef.current) return localStreamRef.current;
+      const videoConstraint: MediaTrackConstraints | false = wantVideo
+        ? lowDataMode
+          ? { facingMode, width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { max: 15 } }
+          : { facingMode, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { max: 30 } }
+        : false;
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: HIGH_QUALITY_CALL_AUDIO,
-          video: wantVideo
-            ? { facingMode, width: { ideal: 640 }, height: { ideal: 480 } }
-            : false,
+          video: videoConstraint,
         });
         localStreamRef.current = stream;
         if (localVideoRef.current && wantVideo) {
@@ -263,7 +287,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
         return null;
       }
     },
-    [facingMode, showToast]
+    [facingMode, lowDataMode, showToast]
   );
 
   const flushPendingIce = useCallback(async (pc: RTCPeerConnection) => {
@@ -277,6 +301,28 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
         // ignore stale ICE candidate
       }
     }
+  }, []);
+
+  const replayLocalIceCandidates = useCallback(() => {
+    const ch = signalChannelRef.current;
+    if (!ch || !signalSubscribedRef.current || localIceCandidatesRef.current.length === 0) return;
+    for (const candidate of localIceCandidatesRef.current) {
+      ch.send({
+        type: 'broadcast',
+        event: 'ice-candidate',
+        payload: { senderId: profile?.id, candidate },
+      }).catch(() => {});
+    }
+  }, [profile?.id]);
+
+  const tryPlayRemoteMedia = useCallback((el: HTMLVideoElement | null) => {
+    if (!el) return;
+    el.play().catch(() => {
+      // Autoplay with audio blocked prior to user interaction — mute element so video frames ALWAYS render
+      el.muted = true;
+      setAutoplayMutedFallback(true);
+      el.play().catch(() => {});
+    });
   }, []);
 
   const setupPeerConnection = useCallback(
@@ -298,6 +344,8 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
         }
       }
 
+      localIceCandidatesRef.current = [];
+
       const pc = new RTCPeerConnection({
         iceServers,
         iceTransportPolicy: policy,
@@ -311,47 +359,69 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
         });
       }
 
-      const fallbackStream = new MediaStream();
-      remoteStreamRef.current = fallbackStream;
+      // Ensure video m-line exists on video calls even if camera access was unavailable on this device
+      if (!isVoiceCall && (!localStream || localStream.getVideoTracks().length === 0)) {
+        try {
+          pc.addTransceiver('video', { direction: 'recvonly' });
+        } catch {
+          // ignore
+        }
+      }
+
+      const remoteStream = new MediaStream();
+      remoteStreamRef.current = remoteStream;
+      if (remoteMediaRef.current) {
+        remoteMediaRef.current.srcObject = remoteStream;
+      }
+
+      const syncRemoteVideoFlag = () => {
+        const vidTracks = remoteStream.getVideoTracks();
+        const hasLiveVideo = vidTracks.some((t) => t.readyState === 'live' && t.enabled);
+        const hasDimensions = Boolean(
+          remoteMediaRef.current &&
+            remoteMediaRef.current.videoWidth > 0 &&
+            remoteMediaRef.current.videoHeight > 0
+        );
+        if (hasLiveVideo || hasDimensions) {
+          setRemoteHasVideo(true);
+        } else if (vidTracks.length === 0 || vidTracks.every((t) => t.readyState === 'ended')) {
+          setRemoteHasVideo(false);
+        }
+      };
 
       pc.ontrack = (event) => {
-        const incomingStream = event.streams && event.streams.length > 0 ? event.streams[0] : null;
-        if (incomingStream) {
-          remoteStreamRef.current = incomingStream;
-          if (remoteMediaRef.current && remoteMediaRef.current.srcObject !== incomingStream) {
-            remoteMediaRef.current.srcObject = incomingStream;
+        if (event.track) {
+          if (!remoteStream.getTracks().some((t) => t.id === event.track.id)) {
+            remoteStream.addTrack(event.track);
           }
-        } else if (event.track) {
-          if (!fallbackStream.getTracks().some((t) => t.id === event.track.id)) {
-            fallbackStream.addTrack(event.track);
-          }
-          if (remoteMediaRef.current && remoteMediaRef.current.srcObject !== fallbackStream) {
-            remoteMediaRef.current.srcObject = fallbackStream;
-          }
+          event.track.addEventListener('unmute', syncRemoteVideoFlag);
+          event.track.addEventListener('ended', syncRemoteVideoFlag);
+        }
+        const incStream = event.streams?.[0];
+        if (incStream) {
+          incStream.getTracks().forEach((t) => {
+            if (!remoteStream.getTracks().some((existing) => existing.id === t.id)) {
+              remoteStream.addTrack(t);
+            }
+          });
         }
 
         if (remoteMediaRef.current) {
+          if (remoteMediaRef.current.srcObject !== remoteStream) {
+            remoteMediaRef.current.srcObject = remoteStream;
+          }
           remoteMediaRef.current.volume = speakerOn ? Math.min(1.0, callVolume / 100) : 0.55;
-          remoteMediaRef.current.play().catch(() => {});
+          tryPlayRemoteMedia(remoteMediaRef.current);
         }
 
-        const activeStream = incomingStream || fallbackStream;
-        audioBoostRef.current?.attachStream(activeStream);
+        audioBoostRef.current?.attachStream(remoteStream);
         audioBoostRef.current?.resume().catch(() => {});
-        const hasAnyVideo =
-          event.track?.kind === 'video' ||
-          activeStream.getVideoTracks().some((t) => t.readyState !== 'ended' && t.enabled);
 
-        if (hasAnyVideo) {
+        if (event.track?.kind === 'video') {
           setRemoteHasVideo(true);
+        } else {
+          syncRemoteVideoFlag();
         }
-
-        event.track?.addEventListener('ended', () => {
-          const stillHasVideo = activeStream
-            .getVideoTracks()
-            .some((t) => t.readyState === 'live' && t.enabled);
-          setRemoteHasVideo(stillHasVideo);
-        });
 
         setPeerConnected(true);
         setStatus('accepted');
@@ -359,12 +429,17 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
       };
 
       pc.onicecandidate = (event) => {
-        if (event.candidate && signalChannelRef.current) {
-          signalChannelRef.current.send({
-            type: 'broadcast',
-            event: 'ice-candidate',
-            payload: { senderId: profile?.id, candidate: event.candidate.toJSON() },
-          });
+        if (!event.candidate) return;
+        const candJson = event.candidate.toJSON();
+        localIceCandidatesRef.current.push(candJson);
+        if (signalChannelRef.current && signalSubscribedRef.current) {
+          signalChannelRef.current
+            .send({
+              type: 'broadcast',
+              event: 'ice-candidate',
+              payload: { senderId: profile?.id, candidate: candJson },
+            })
+            .catch(() => {});
         }
       };
 
@@ -375,6 +450,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
           setPeerConnected(true);
           setStatus('accepted');
           setConnectionHint('HD Encrypted');
+          syncRemoteVideoFlag();
         } else if (cState === 'connecting' || iState === 'checking') {
           setConnectionHint('Connecting...');
         } else if (cState === 'failed' || iState === 'failed') {
@@ -393,7 +469,69 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
       return pc;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [profile?.id]
+    [isVoiceCall, profile?.id, tryPlayRemoteMedia]
+  );
+
+  const answerOfferOnCallee = useCallback(
+    async (
+      callId: string,
+      offer: RTCSessionDescriptionInit,
+      isRelayRetry = false
+    ) => {
+      if (roleRef.current !== 'callee' || endedRef.current) return;
+      remoteOfferRef.current = offer;
+
+      let activePc = pcRef.current;
+      if (isRelayRetry) {
+        relayRetriedRef.current = true;
+        pendingIceRef.current = [];
+        setConnectionHint('Retrying via Metered TURN...');
+        activePc = setupPeerConnection(
+          callId,
+          iceServersRef.current,
+          localStreamRef.current,
+          'relay'
+        );
+      }
+
+      if (!activePc) return;
+      const canApply =
+        isRelayRetry ||
+        (!activePc.remoteDescription && activePc.signalingState === 'stable');
+      if (!canApply) return;
+
+      try {
+        await activePc.setRemoteDescription(new RTCSessionDescription(offer));
+        await flushPendingIce(activePc);
+        const ans = await activePc.createAnswer();
+        await activePc.setLocalDescription(ans);
+        const answerPayload = { type: ans.type, sdp: ans.sdp };
+        const startedIso = startedAtRef.current || new Date().toISOString();
+        startedAtRef.current = startedIso;
+
+        if (signalChannelRef.current && signalSubscribedRef.current) {
+          await signalChannelRef.current.send({
+            type: 'broadcast',
+            event: 'answer',
+            payload: { senderId: profile?.id, answer: answerPayload },
+          });
+        }
+
+        await supabase
+          .from('calls')
+          .update({
+            status: 'accepted',
+            answer: answerPayload,
+            started_at: startedIso,
+          })
+          .eq('id', callId);
+
+        replayLocalIceCandidates();
+      } catch {
+        // ignore transient signaling race
+      }
+    },
+    [flushPendingIce, profile?.id, replayLocalIceCandidates, setupPeerConnection]
   );
 
   const triggerTurnRelayRetry = useCallback(
@@ -409,18 +547,17 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
       }
 
       relayRetriedRef.current = true;
-      answerAppliedRef.current = false;
-      pendingIceRef.current = [];
       setConnectionHint('Retrying via Metered TURN...');
 
-      const pc = setupPeerConnection(
-        callId,
-        iceServersRef.current,
-        localStreamRef.current,
-        'relay'
-      );
-
       if (roleRef.current === 'caller') {
+        answerAppliedRef.current = false;
+        pendingIceRef.current = [];
+        const pc = setupPeerConnection(
+          callId,
+          iceServersRef.current,
+          localStreamRef.current,
+          'relay'
+        );
         try {
           const offerDesc = await pc.createOffer({
             offerToReceiveAudio: true,
@@ -429,6 +566,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
           });
           await pc.setLocalDescription(offerDesc);
           const offerPayload = { type: offerDesc.type, sdp: offerDesc.sdp };
+          lastOfferSentRef.current = offerPayload;
           await signalChannelRef.current?.send({
             type: 'broadcast',
             event: 'offer',
@@ -438,14 +576,129 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
           // ignore
         }
       } else {
-        await signalChannelRef.current?.send({
-          type: 'broadcast',
-          event: 'request-relay-offer',
-          payload: { senderId: profile?.id },
-        });
+        // Ask caller to initiate relay renegotiation so both peers stay synchronized without race
+        await signalChannelRef.current
+          ?.send({
+            type: 'broadcast',
+            event: 'request-relay-offer',
+            payload: { senderId: profile?.id },
+          })
+          .catch(() => {});
       }
     },
     [profile?.id, setupPeerConnection]
+  );
+
+  const subscribeSignalChannel = useCallback(
+    (callId: string): Promise<RealtimeChannel> => {
+      if (signalChannelRef.current) {
+        return Promise.resolve(signalChannelRef.current);
+      }
+
+      const signalChannel = supabase.channel(`call-signal-${callId}`, {
+        config: { broadcast: { self: false } },
+      });
+      signalChannelRef.current = signalChannel;
+
+      signalChannel
+        .on('broadcast', { event: 'ice-candidate' }, async ({ payload }) => {
+          const data = payload as { senderId?: string; candidate?: RTCIceCandidateInit };
+          const activePc = pcRef.current;
+          if (!data?.candidate || data.senderId === profile?.id || !activePc) return;
+          if (activePc.remoteDescription) {
+            try {
+              await activePc.addIceCandidate(new RTCIceCandidate(data.candidate));
+            } catch {
+              // ignore invalid candidate
+            }
+          } else {
+            pendingIceRef.current.push(data.candidate);
+          }
+        })
+        .on('broadcast', { event: 'callee-ready' }, async ({ payload }) => {
+          const data = payload as { senderId?: string };
+          if (!data?.senderId || data.senderId === profile?.id) return;
+          if (roleRef.current === 'caller') {
+            if (!answerAppliedRef.current && lastOfferSentRef.current) {
+              signalChannel
+                .send({
+                  type: 'broadcast',
+                  event: 'offer',
+                  payload: { senderId: profile?.id, offer: lastOfferSentRef.current },
+                })
+                .catch(() => {});
+            }
+            replayLocalIceCandidates();
+          }
+        })
+        .on('broadcast', { event: 'offer' }, async ({ payload }) => {
+          const data = payload as {
+            senderId?: string;
+            offer?: RTCSessionDescriptionInit;
+            relayRetry?: boolean;
+          };
+          if (!data?.offer || data.senderId === profile?.id) return;
+          await answerOfferOnCallee(callId, data.offer, Boolean(data.relayRetry));
+        })
+        .on('broadcast', { event: 'request-relay-offer' }, async ({ payload }) => {
+          const data = payload as { senderId?: string };
+          if (!data?.senderId || data.senderId === profile?.id) return;
+          if (roleRef.current === 'caller' && !relayRetriedRef.current) {
+            await triggerTurnRelayRetry(callId);
+          }
+        })
+        .on('broadcast', { event: 'answer' }, async ({ payload }) => {
+          const data = payload as { senderId?: string; answer?: RTCSessionDescriptionInit };
+          const activePc = pcRef.current;
+          if (!data?.answer || data.senderId === profile?.id || !activePc || answerAppliedRef.current) {
+            return;
+          }
+          answerAppliedRef.current = true;
+          try {
+            await activePc.setRemoteDescription(new RTCSessionDescription(data.answer));
+            await flushPendingIce(activePc);
+            replayLocalIceCandidates();
+            setStatus('accepted');
+          } catch {
+            answerAppliedRef.current = false;
+          }
+        })
+        .on('broadcast', { event: 'hangup' }, () => {
+          if (!endedRef.current) {
+            endedRef.current = true;
+            showToast('Call ended', 'info');
+            cleanupCallResources();
+            onEnd();
+          }
+        });
+
+      return new Promise((resolve) => {
+        let resolved = false;
+        const done = () => {
+          if (resolved) return;
+          resolved = true;
+          signalSubscribedRef.current = true;
+          resolve(signalChannel);
+        };
+        const safety = setTimeout(done, 3500);
+        signalChannel.subscribe((st) => {
+          if (st === 'SUBSCRIBED') {
+            clearTimeout(safety);
+            done();
+          }
+        });
+      });
+    },
+    [
+      answerOfferOnCallee,
+      cleanupCallResources,
+      flushPendingIce,
+      onEnd,
+      profile?.id,
+      replayLocalIceCandidates,
+      showToast,
+      triggerTurnRelayRetry,
+    ]
   );
 
   const attachSignalAndPeer = useCallback(
@@ -458,99 +711,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
       ]);
 
       const pc = setupPeerConnection(callId, iceServers, localStream, 'all');
-
-      // Subscribe to Supabase Realtime broadcast channel for instant ICE + SDP exchange
-      if (!signalChannelRef.current) {
-        const signalChannel = supabase.channel(`call-signal-${callId}`, {
-          config: { broadcast: { self: false } },
-        });
-        signalChannelRef.current = signalChannel;
-
-        signalChannel
-          .on('broadcast', { event: 'ice-candidate' }, async ({ payload }) => {
-            const data = payload as { senderId?: string; candidate?: RTCIceCandidateInit };
-            const activePc = pcRef.current;
-            if (!data?.candidate || data.senderId === profile?.id || !activePc) return;
-            if (activePc.remoteDescription) {
-              try {
-                await activePc.addIceCandidate(new RTCIceCandidate(data.candidate));
-              } catch {
-                // ignore invalid candidate
-              }
-            } else {
-              pendingIceRef.current.push(data.candidate);
-            }
-          })
-          .on('broadcast', { event: 'offer' }, async ({ payload }) => {
-            const data = payload as {
-              senderId?: string;
-              offer?: RTCSessionDescriptionInit;
-              relayRetry?: boolean;
-            };
-            if (!data?.offer || data.senderId === profile?.id) return;
-            remoteOfferRef.current = data.offer;
-            const activePc = pcRef.current;
-            if (
-              roleRef.current === 'callee' &&
-              activePc &&
-              (data.relayRetry || (activePc.signalingState === 'stable' && !activePc.remoteDescription))
-            ) {
-              try {
-                await activePc.setRemoteDescription(new RTCSessionDescription(data.offer));
-                await flushPendingIce(activePc);
-                const ans = await activePc.createAnswer();
-                await activePc.setLocalDescription(ans);
-                const answerPayload = { type: ans.type, sdp: ans.sdp };
-                await signalChannel.send({
-                  type: 'broadcast',
-                  event: 'answer',
-                  payload: { senderId: profile?.id, answer: answerPayload },
-                });
-                await supabase
-                  .from('calls')
-                  .update({
-                    status: 'accepted',
-                    answer: answerPayload,
-                    started_at: startedAtRef.current || new Date().toISOString(),
-                  })
-                  .eq('id', callId);
-              } catch {
-                // ignore
-              }
-            }
-          })
-          .on('broadcast', { event: 'request-relay-offer' }, async ({ payload }) => {
-            const data = payload as { senderId?: string };
-            if (!data?.senderId || data.senderId === profile?.id) return;
-            if (roleRef.current === 'caller' && !relayRetriedRef.current) {
-              await triggerTurnRelayRetry(callId);
-            }
-          })
-          .on('broadcast', { event: 'answer' }, async ({ payload }) => {
-            const data = payload as { senderId?: string; answer?: RTCSessionDescriptionInit };
-            const activePc = pcRef.current;
-            if (!data?.answer || data.senderId === profile?.id || !activePc || answerAppliedRef.current) {
-              return;
-            }
-            answerAppliedRef.current = true;
-            try {
-              await activePc.setRemoteDescription(new RTCSessionDescription(data.answer));
-              await flushPendingIce(activePc);
-              setStatus('accepted');
-            } catch {
-              answerAppliedRef.current = false;
-            }
-          })
-          .on('broadcast', { event: 'hangup' }, () => {
-            if (!endedRef.current) {
-              endedRef.current = true;
-              showToast('Call ended', 'info');
-              cleanupCallResources();
-              onEnd();
-            }
-          })
-          .subscribe();
-      }
+      const signalChannel = await subscribeSignalChannel(callId);
 
       if (role === 'caller') {
         const offerDesc = await pc.createOffer({
@@ -559,15 +720,26 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
         });
         await pc.setLocalDescription(offerDesc);
         const offerPayload = { type: offerDesc.type, sdp: offerDesc.sdp };
+        lastOfferSentRef.current = offerPayload;
 
         await supabase.from('calls').update({ offer: offerPayload }).eq('id', callId);
 
-        await signalChannelRef.current?.send({
+        await signalChannel.send({
           type: 'broadcast',
           event: 'offer',
           payload: { senderId: profile?.id, offer: offerPayload },
         });
+        replayLocalIceCandidates();
       } else if (role === 'callee') {
+        // Notify caller that callee is subscribed and ready to receive replayed ICE candidates
+        await signalChannel
+          .send({
+            type: 'broadcast',
+            event: 'callee-ready',
+            payload: { senderId: profile?.id },
+          })
+          .catch(() => {});
+
         let offer = remoteOfferRef.current;
         if (!offer) {
           const { data: latestRow } = await supabase
@@ -578,41 +750,18 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
           offer = (latestRow as { offer?: RTCSessionDescriptionInit | null } | null)?.offer || null;
         }
         if (offer) {
-          await pc.setRemoteDescription(new RTCSessionDescription(offer));
-          await flushPendingIce(pc);
-          const ans = await pc.createAnswer();
-          await pc.setLocalDescription(ans);
-          const answerPayload = { type: ans.type, sdp: ans.sdp };
-          const startedIso = startedAtRef.current || new Date().toISOString();
-          startedAtRef.current = startedIso;
-
-          await supabase
-            .from('calls')
-            .update({
-              status: 'accepted',
-              answer: answerPayload,
-              started_at: startedIso,
-            })
-            .eq('id', callId);
-
-          await signalChannelRef.current?.send({
-            type: 'broadcast',
-            event: 'answer',
-            payload: { senderId: profile?.id, answer: answerPayload },
-          });
+          await answerOfferOnCallee(callId, offer, false);
         }
       }
     },
     [
       acquireLocalMedia,
-      cleanupCallResources,
+      answerOfferOnCallee,
       fetchMeteredIceServers,
-      flushPendingIce,
-      onEnd,
       profile?.id,
+      replayLocalIceCandidates,
       setupPeerConnection,
-      showToast,
-      triggerTurnRelayRetry,
+      subscribeSignalChannel,
     ]
   );
 
@@ -630,12 +779,16 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
             const row = rawRow as CallRow;
             if (row.offer && !remoteOfferRef.current) {
               remoteOfferRef.current = row.offer;
+              if (roleRef.current === 'callee' && pcRef.current && !pcRef.current.remoteDescription) {
+                await answerOfferOnCallee(callId, row.offer, false);
+              }
             }
             if (row.answer && isCaller && pcRef.current && !answerAppliedRef.current) {
               answerAppliedRef.current = true;
               try {
                 await pcRef.current.setRemoteDescription(new RTCSessionDescription(row.answer));
                 await flushPendingIce(pcRef.current);
+                replayLocalIceCandidates();
               } catch {
                 answerAppliedRef.current = false;
               }
@@ -673,7 +826,6 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
       if (!profile) return;
 
       if (isCaller) {
-        // Fetch ICE servers before creating call & peer connection
         await fetchMeteredIceServers();
         const { data: created, error } = await supabase
           .from('calls')
@@ -740,7 +892,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
     return () => clearTimeout(noAnswerTimer);
   }, [status, isCaller, callSession.id, profile?.id, showToast, cleanupCallResources, onEnd]);
 
-  // Max 10 seconds in "Connecting..." before forcing Metered TURN Relay retry
+  // Max 7 seconds in "Connecting..." before forcing Metered TURN Relay retry
   useEffect(() => {
     if (status !== 'accepted' || peerConnected) return;
     setConnectionHint('Connecting...');
@@ -749,7 +901,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
       if (cid && !peerConnectedRef.current && !endedRef.current) {
         triggerTurnRelayRetry(cid);
       }
-    }, 10_000);
+    }, 7_000);
 
     return () => clearTimeout(relayTimer);
   }, [status, peerConnected, callSession.id, triggerTurnRelayRetry]);
@@ -758,6 +910,7 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
     const cid = activeCallIdRef.current || callSession.id;
     if (!cid) return;
     audioBoostRef.current?.resume().catch(() => {});
+    setAutoplayMutedFallback(false);
     setStatus('accepted');
     setConnectionHint('Connecting...');
     const startedIso = new Date().toISOString();
@@ -821,7 +974,15 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
         const track = camStream.getVideoTracks()[0];
         if (!track) return;
         stream.addTrack(track);
-        pcRef.current?.addTrack(track, stream);
+        const pc = pcRef.current;
+        if (pc) {
+          const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+          if (videoSender) {
+            await videoSender.replaceTrack(track);
+          } else {
+            pc.addTrack(track, stream);
+          }
+        }
         if (localVideoRef.current) {
           localVideoRef.current.srcObject = stream;
           localVideoRef.current.play().catch(() => {});
@@ -871,30 +1032,42 @@ export default function VideoCallOverlay({ callSession, onEnd }: VideoCallOverla
   const peerDisplayName = peerProfile ? getDisplayName(peerProfile) : 'Connecting...';
 
   return (
-    <div className="flow-immersive-dark fixed inset-0 z-50 bg-[#0A0A0A] text-white flex flex-col justify-between">
-      {/* FULL SCREEN Remote video element (other person's face) */}
+    <div
+      className="flow-immersive-dark fixed inset-0 z-50 bg-[#0A0A0A] text-white flex flex-col justify-between"
+      onClick={() => {
+        audioBoostRef.current?.resume().catch(() => {});
+        if (autoplayMutedFallback) setAutoplayMutedFallback(false);
+      }}
+    >
+      {/* FULL SCREEN Remote video element (other person's face) — never opacity-0 so mobile browsers decode frames immediately */}
       <video
         ref={remoteMediaRef}
         autoPlay
         playsInline
+        muted={webAudioActive || autoplayMutedFallback}
+        onLoadedMetadata={(e) => {
+          tryPlayRemoteMedia(e.currentTarget);
+          if (e.currentTarget.videoWidth > 0) setRemoteHasVideo(true);
+        }}
         onLoadedData={(e) => {
           if (e.currentTarget.videoWidth > 0) setRemoteHasVideo(true);
         }}
         onPlaying={(e) => {
           if (e.currentTarget.videoWidth > 0) setRemoteHasVideo(true);
         }}
-        className={`absolute inset-0 w-full h-full object-cover ${
-          remoteHasVideo ? 'opacity-100' : 'opacity-0 pointer-events-none'
-        }`}
+        onResize={(e) => {
+          if (e.currentTarget.videoWidth > 0) setRemoteHasVideo(true);
+        }}
+        className="absolute inset-0 z-0 w-full h-full object-cover"
       />
 
-      {/* Ambient gradient glow behind avatar when voice/ringing */}
+      {/* Ambient gradient glow & backdrop behind avatar while waiting for video */}
       {showPeerAvatarOverlay && (
         <div
           aria-hidden="true"
-          className="absolute inset-0 pointer-events-none"
+          className="absolute inset-0 z-[5] pointer-events-none bg-[#0A0A0A]/90"
           style={{
-            background:
+            backgroundImage:
               'radial-gradient(circle at 50% 35%, rgba(124, 58, 237, 0.25), transparent 55%), radial-gradient(circle at 20% 80%, rgba(0, 229, 255, 0.14), transparent 50%)',
           }}
         />

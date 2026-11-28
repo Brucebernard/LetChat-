@@ -11,14 +11,18 @@ const SUPABASE_URL =
 const SUPABASE_ANON_KEY =
   process.env.VITE_SUPABASE_ANON_KEY || 'sb_publishable_Ms6qDzTYBDJ7qY9C-Dc89Q_HJKsjXi7';
 
-const flowAiClient = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
+function getFlowAiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
     },
-  },
-});
+  });
+}
 
 export type NewsCategory =
   | 'Football'
@@ -757,9 +761,11 @@ async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
 
   // @FLOW AI Assistant route (fast server-side Gemini 4 Hydrogen)
   app.post('/api/ai/flow', requireSupabaseUser, async (req: Request, res: Response) => {
-    if (!process.env.GEMINI_API_KEY) {
+    const flowAiClient = getFlowAiClient();
+    if (!flowAiClient) {
       res.status(503).json({
-        error: 'Gemini API key is not configured in server secrets.',
+        code: 'MISSING_API_KEY',
+        error: 'Gemini API key is not configured in server secrets (Settings > Secrets).',
       });
       return;
     }
@@ -809,15 +815,21 @@ async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
     }
 
     try {
-      const response = await flowAiClient.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: taskPrompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction:
-            'You are @FLOW AI inside LetChat FLOW. Be ultra-concise, fast, warm, and helpful (under 90 words unless summarizing). Support English, Asante Twi, and French fluently. Return clean plain text without markdown wrappers when drafting messages or translations.',
-        },
-      });
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('AI_TIMEOUT')), 7500)
+      );
+      const response = await Promise.race([
+        flowAiClient.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: taskPrompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            systemInstruction:
+              'You are @FLOW AI inside LetChat FLOW. Be ultra-concise, fast, warm, and helpful (under 90 words unless summarizing). Support English, Asante Twi, and French fluently. Return clean plain text without markdown wrappers when drafting messages or translations.',
+          },
+        }),
+        timeoutPromise,
+      ]);
       const reply = (response.text || '').trim();
       if (!reply) {
         res.status(502).json({ error: 'Empty response from AI.' });
@@ -825,8 +837,24 @@ async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
       }
       res.json({ reply });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'AI request failed.';
-      res.status(502).json({ error: msg });
+      const rawMsg = err instanceof Error ? err.message : 'AI request failed.';
+      if (rawMsg === 'AI_TIMEOUT') {
+        res.status(504).json({ error: 'FLOW AI timed out. Please try again.' });
+        return;
+      }
+      const lower = rawMsg.toLowerCase();
+      if (lower.includes('api key') || lower.includes('permission') || lower.includes('401') || lower.includes('403') || lower.includes('unauthenticated')) {
+        res.status(401).json({
+          code: 'INVALID_API_KEY',
+          error: 'Gemini API key was rejected. Check GEMINI_API_KEY in Settings > Secrets.',
+        });
+        return;
+      }
+      if (lower.includes('429') || lower.includes('quota') || lower.includes('rate limit')) {
+        res.status(429).json({ error: 'FLOW AI rate limit reached. Please wait a moment and try again.' });
+        return;
+      }
+      res.status(502).json({ error: rawMsg });
     }
   });
 
@@ -913,7 +941,9 @@ async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
       }
     }
 
-    cachedIce = { iceServers: collected, fetchedAt: Date.now(), cacheKey };
+    if (collected.length > baseStun.length) {
+      cachedIce = { iceServers: collected, fetchedAt: Date.now(), cacheKey };
+    }
     res.json({ iceServers: collected });
   });
 
@@ -934,7 +964,12 @@ async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
       'Content-Type': 'application/json',
     };
 
-    const userId = authUser.id;
+    const rawUserId = String(authUser.id || '').trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawUserId)) {
+      res.status(400).json({ error: 'Invalid user identifier.' });
+      return;
+    }
+    const userId = encodeURIComponent(rawUserId);
     const deletions = [
       `calls?or=(caller_id.eq.${userId},receiver_id.eq.${userId})`,
       `messages?or=(sender_id.eq.${userId},receiver_id.eq.${userId})`,

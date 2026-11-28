@@ -215,11 +215,11 @@ export default function CallsTab({ onStartCall }: CallsTabProps) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => onStartCall(peer, voiceOnlyDefault ? 'voice' : 'video')}
+                    onClick={() => onStartCall(peer, 'video')}
                     className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white hover:opacity-90 transition"
-                    title={voiceOnlyDefault ? 'Voice Call (Low Data)' : 'Video Call'}
+                    title="Video Call"
                   >
-                    {voiceOnlyDefault ? <Phone size={17} /> : <Video size={17} />}
+                    <Video size={17} />
                   </button>
                 </div>
               </div>

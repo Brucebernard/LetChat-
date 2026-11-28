@@ -26,6 +26,7 @@ export interface FlowAiResponse {
   suggestions?: string[];
   usedFallback: boolean;
   needsApiKeyNotice: boolean;
+  errorMessage?: string;
   cached: boolean;
 }
 
@@ -195,16 +196,16 @@ export function buildSmartFallbackReply(params: FlowAiRequestParams): {
     }
     if (lang === 'Twi') {
       return {
-        reply: `Akwaaba! ("${source}") — [Offline Twi assist: add VITE_GEMINI_API_KEY in Vercel for full live sentence translation]`,
+        reply: `Akwaaba! ("${source}") — [Offline Twi assist: configure GEMINI_API_KEY in Settings > Secrets for full live translation]`,
       };
     }
     if (lang === 'French') {
       return {
-        reply: `Voici le message : "${source}" — [Offline FR assist: add VITE_GEMINI_API_KEY in Vercel for full translation]`,
+        reply: `Voici le message : "${source}" — [Offline FR assist: configure GEMINI_API_KEY in Settings > Secrets for full live translation]`,
       };
     }
     return {
-      reply: `"${source}" — [Offline EN assist: add VITE_GEMINI_API_KEY in Vercel for full translation]`,
+      reply: `"${source}" — [Offline EN assist: configure GEMINI_API_KEY in Settings > Secrets for full live translation]`,
     };
   }
 
@@ -251,89 +252,27 @@ export function buildSmartFallbackReply(params: FlowAiRequestParams): {
   };
 }
 
-function buildDirectGeminiPrompt(params: FlowAiRequestParams): string {
-  const prompt = (params.prompt || '').trim().slice(0, 2500);
-  const lang = params.targetLanguage || 'Twi';
-  const recentChat = (params.contextMessages || [])
-    .slice(-14)
-    .map((m) => `${m.sender || 'User'}: ${(m.text || '').slice(0, 240)}`)
-    .join('\n');
-
-  switch (params.action) {
-    case 'write':
-      return `Draft ONE natural, ready-to-send chat message with no quotes:\n${prompt}`;
-    case 'translate':
-      return `Translate cleanly and naturally into ${lang} (natural Asante Twi when Twi is chosen). Output ONLY the translation:\n${prompt || recentChat}`;
-    case 'summarize':
-      return `Summarize this chat in 3 crisp bullet points:\n${recentChat || prompt}`;
-    case 'suggest_reply':
-      return `Suggest 3 short, natural replies (one per line, no numbering) to continue this chat:\n${recentChat}\n${prompt}`;
-    case 'moment_caption':
-      return `Write 3 catchy Moment video captions with 3 hashtags each (one per line) for:\n${prompt || 'a cool video'}`;
-    default:
-      return prompt || 'Hello!';
-  }
-}
-
-async function tryClientGeminiFallback(params: FlowAiRequestParams): Promise<string | null> {
-  const apiKey = (import.meta.env.VITE_GEMINI_API_KEY as string | undefined)?.trim();
-  if (!apiKey) return null;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [
-              {
-                text: 'You are @FLOW AI inside LetChat FLOW. Be ultra-concise, warm, and fluent in English, Asante Twi, and French.',
-              },
-            ],
-          },
-          contents: [{ role: 'user', parts: [{ text: buildDirectGeminiPrompt(params) }] }],
-        }),
-      }
-    );
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const text = json.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text || '')
-      .join('')
-      .trim();
-    return text || null;
-  } catch {
-    clearTimeout(timer);
-    return null;
-  }
-}
-
 export async function requestFlowAi(params: FlowAiRequestParams): Promise<FlowAiResponse> {
   const cacheKey = buildCacheKey(params);
   if (!params.bypassCache && params.action !== 'chat') {
     const cached = readCachedResponse(cacheKey);
-    if (cached) {
+    if (cached && !cached.usedFallback) {
       return {
         reply: cached.reply,
         suggestions: cached.suggestions,
-        usedFallback: cached.usedFallback,
-        needsApiKeyNotice: cached.needsApiKeyNotice,
+        usedFallback: false,
+        needsApiKeyNotice: false,
         cached: true,
       };
     }
   }
 
-  // 1. Try server /api/ai/flow with strict 8-second timeout
+  // Call backend /api/ai/flow proxy with strict 8-second timeout
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
+  let serverErrorMessage: string | undefined;
+  let needsApiKeyNotice = false;
+
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (params.accessToken) {
@@ -352,8 +291,14 @@ export async function requestFlowAi(params: FlowAiRequestParams): Promise<FlowAi
       }),
     });
     clearTimeout(timer);
+
+    const data = (await res.json().catch(() => ({}))) as {
+      reply?: string;
+      error?: string;
+      code?: string;
+    };
+
     if (res.ok) {
-      const data = (await res.json().catch(() => ({}))) as { reply?: string };
       const reply = (data.reply || '').trim();
       if (reply) {
         const suggestions =
@@ -368,36 +313,26 @@ export async function requestFlowAi(params: FlowAiRequestParams): Promise<FlowAi
         writeCachedResponse(cacheKey, result);
         return { ...result, cached: false };
       }
+    } else {
+      serverErrorMessage = data.error || `AI request failed (HTTP ${res.status})`;
+      needsApiKeyNotice =
+        res.status === 503 ||
+        data.code === 'MISSING_API_KEY' ||
+        data.code === 'INVALID_API_KEY';
     }
   } catch {
     clearTimeout(timer);
+    serverErrorMessage = 'Request timed out contacting @FLOW AI.';
   }
 
-  // 2. Try direct Gemini endpoint if client VITE_GEMINI_API_KEY env is configured (e.g., static Vercel deploy)
-  const clientReply = await tryClientGeminiFallback(params);
-  if (clientReply) {
-    const suggestions =
-      params.action === 'suggest_reply' ? extractSuggestedReplies(clientReply) : undefined;
-    const result: CachedAiEntry = {
-      reply: clientReply,
-      suggestions,
-      usedFallback: false,
-      needsApiKeyNotice: false,
-      cachedAt: Date.now(),
-    };
-    writeCachedResponse(cacheKey, result);
-    return { ...result, cached: false };
-  }
-
-  // 3. Guaranteed smart static fallback (never hangs, never shows error dead-end)
+  // Return local smart fallback without caching it so live AI takes over immediately once ready
   const fallback = buildSmartFallbackReply(params);
-  const entry: CachedAiEntry = {
+  return {
     reply: fallback.reply,
     suggestions: fallback.suggestions,
     usedFallback: true,
-    needsApiKeyNotice: true,
-    cachedAt: Date.now(),
+    needsApiKeyNotice,
+    errorMessage: serverErrorMessage,
+    cached: false,
   };
-  writeCachedResponse(cacheKey, entry);
-  return { ...entry, cached: false };
 }

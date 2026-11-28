@@ -717,7 +717,7 @@ export default function GroupChatRoom({
             type="button"
             onClick={() =>
               profile &&
-              setGroupCall({ group, callType: lowDataMode ? 'voice' : 'video', initiatorId: profile.id })
+              setGroupCall({ group, callType: 'video', initiatorId: profile.id })
             }
             className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white hover:opacity-90 transition"
             title="Group Video Call"

@@ -373,59 +373,6 @@ async function fetchRssViaProxy(
   }
 }
 
-async function fetchTmdbEntertainment(): Promise<NewsArticleItem[]> {
-  const apiKey = (import.meta.env.VITE_TMDB_API_KEY as string | undefined)?.trim();
-  const token = (import.meta.env.VITE_TMDB_ACCESS_TOKEN as string | undefined)?.trim();
-  if (!apiKey && !token) return [];
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
-    const url = token
-      ? 'https://api.themoviedb.org/3/trending/movie/week?language=en-US'
-      : `https://api.themoviedb.org/3/trending/movie/week?api_key=${encodeURIComponent(apiKey!)}&language=en-US`;
-    const res = await fetch(url, {
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      results?: Array<{
-        id?: number;
-        title?: string;
-        overview?: string;
-        backdrop_path?: string | null;
-        poster_path?: string | null;
-        release_date?: string;
-        vote_average?: number;
-      }>;
-    };
-    return (data.results || []).slice(0, 5).map((m) => {
-      const title = `Trending Film: ${m.title || 'Featured Release'}`;
-      const imgPath = m.backdrop_path || m.poster_path;
-      const imageUrl = imgPath
-        ? `https://image.tmdb.org/t/p/w780${imgPath}`
-        : buildNewsArtDataUri('Entertainment', title);
-      return {
-        id: `tmdb-${m.id || stableId('tmdb', title)}`,
-        title,
-        summary: (m.overview || 'Trending worldwide on cinema charts this week.').slice(0, 260),
-        sourceName: m.vote_average ? `TMDB · ★ ${m.vote_average.toFixed(1)}` : 'TMDB Trending',
-        category: 'Entertainment',
-        imageUrl,
-        videoUrl: null,
-        articleUrl: `https://www.themoviedb.org/movie/${m.id || ''}`,
-        publishedAt:
-          m.release_date && !Number.isNaN(Date.parse(m.release_date))
-            ? new Date(m.release_date).toISOString()
-            : new Date().toISOString(),
-        isBreaking: false,
-      };
-    });
-  } catch {
-    return [];
-  }
-}
 
 export async function fetchNewsByCategory(
   category: NewsCategory,
@@ -500,11 +447,7 @@ export async function fetchNewsByCategory(
       ]);
       fetched = results.flat();
     } else if (category === 'Entertainment') {
-      const [rssItems, tmdbItems] = await Promise.all([
-        fetchRssViaProxy(RSS_BY_CATEGORY.Entertainment[0], 'Entertainment'),
-        fetchTmdbEntertainment(),
-      ]);
-      fetched = [...tmdbItems, ...rssItems];
+      fetched = await fetchRssViaProxy(RSS_BY_CATEGORY.Entertainment[0], 'Entertainment');
     } else if (category === 'Ghana') {
       const primary = await fetchRssViaProxy(RSS_BY_CATEGORY.Ghana[0], 'Ghana');
       fetched =

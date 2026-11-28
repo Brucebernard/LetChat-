@@ -168,8 +168,9 @@ export default function FlowAiChatModal({
         contextMessages,
         history: messages.slice(-6).map((m) => ({ role: m.role, text: m.text })),
       });
-      if (result.needsApiKeyNotice) {
-        setNeedsKeyHint(true);
+      setNeedsKeyHint(Boolean(result.needsApiKeyNotice));
+      if (result.errorMessage && !result.needsApiKeyNotice && result.usedFallback) {
+        showToast(result.errorMessage, 'info');
       }
       setMessages((prev) => [
         ...prev,
@@ -260,7 +261,7 @@ export default function FlowAiChatModal({
           <div className="px-3.5 py-1.5 bg-[#7C3AED]/15 border-b border-[#7C3AED]/35 flex items-center gap-2 text-[11px] text-zinc-200 shrink-0">
             <Info size={13} className="text-[#00E5FF] shrink-0" />
             <span className="truncate">
-              FLOW AI needs API key - Add VITE_GEMINI_API_KEY in Vercel for live responses (smart offline mode active)
+              Add GEMINI_API_KEY in Settings &gt; Secrets for live @FLOW AI replies (smart local mode active)
             </span>
           </div>
         )}

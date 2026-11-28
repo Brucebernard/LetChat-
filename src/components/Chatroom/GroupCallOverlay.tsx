@@ -65,6 +65,7 @@ function RemotePeerCard({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const boostRef = useRef<CallAudioBoostController | null>(null);
   const [webAudioActive, setWebAudioActive] = useState(false);
+  const [autoplayMuted, setAutoplayMuted] = useState(false);
   const [playingVideo, setPlayingVideo] = useState(false);
 
   if (!boostRef.current) {
@@ -88,33 +89,48 @@ function RemotePeerCard({
       }
       boostRef.current?.attachStream(tile.stream);
       boostRef.current?.resume().catch(() => {});
-      el.muted = webAudioActive;
+      el.muted = webAudioActive || autoplayMuted;
       el.volume = speakerOn ? Math.min(1.0, callVolume / 100) : Math.min(0.6, (callVolume / 100) * 0.6);
       applyOutputSinkPreference(el, speakerOn).catch(() => {});
-      el.play().catch(() => {});
+      el.play().catch(() => {
+        el.muted = true;
+        setAutoplayMuted(true);
+        el.play().catch(() => {});
+      });
     }
-  }, [tile.stream, speakerOn, callVolume, webAudioActive]);
+  }, [tile.stream, speakerOn, callVolume, webAudioActive, autoplayMuted]);
 
   const showVideo = tile.hasVideo || playingVideo;
 
   return (
-    <div className="relative rounded-3xl overflow-hidden border border-white/10 bg-[#12121A] flex flex-col items-center justify-center min-h-[180px] aspect-[4/3]">
+    <div
+      onClick={() => {
+        boostRef.current?.resume().catch(() => {});
+        if (autoplayMuted) setAutoplayMuted(false);
+      }}
+      className="relative rounded-3xl overflow-hidden border border-white/10 bg-[#12121A] flex flex-col items-center justify-center min-h-[180px] aspect-[4/3]"
+    >
       <video
         ref={videoRef}
         autoPlay
         playsInline
+        muted={webAudioActive || autoplayMuted}
+        onLoadedMetadata={(e) => {
+          if (e.currentTarget.videoWidth > 0) setPlayingVideo(true);
+        }}
         onLoadedData={(e) => {
           if (e.currentTarget.videoWidth > 0) setPlayingVideo(true);
         }}
         onPlaying={(e) => {
           if (e.currentTarget.videoWidth > 0) setPlayingVideo(true);
         }}
-        className={`absolute inset-0 w-full h-full object-cover ${
-          showVideo ? 'opacity-100' : 'opacity-0 pointer-events-none'
-        }`}
+        onResize={(e) => {
+          if (e.currentTarget.videoWidth > 0) setPlayingVideo(true);
+        }}
+        className="absolute inset-0 z-0 w-full h-full object-cover"
       />
       {!showVideo && (
-        <div className="relative z-10 flex flex-col items-center gap-2 p-4">
+        <div className="relative z-10 flex flex-col items-center gap-2 p-4 bg-[#12121A]/95 w-full h-full justify-center">
           <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] p-[2px]">
             <div className="w-full h-full rounded-full bg-[#0A0A0A] flex items-center justify-center text-xl font-extrabold overflow-hidden">
               {tile.avatarUrl ? (
@@ -127,7 +143,7 @@ function RemotePeerCard({
           <span className="text-xs font-bold text-white truncate max-w-[140px]">{tile.name}</span>
         </div>
       )}
-      <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-full bg-black/65 backdrop-blur-md text-[11px] font-semibold text-white flex items-center gap-1.5 border border-white/10">
+      <div className="absolute z-20 bottom-2.5 left-2.5 px-2.5 py-1 rounded-full bg-black/65 backdrop-blur-md text-[11px] font-semibold text-white flex items-center gap-1.5 border border-white/10">
         <span
           className={`w-2 h-2 rounded-full ${tile.connected ? 'bg-[#00E5FF]' : 'bg-amber-400 animate-pulse'}`}
         />
@@ -148,7 +164,7 @@ export default function GroupCallOverlay({
   const { lowDataMode, voiceCallTone, videoCallTone } = useSettings();
   const { showToast } = useToast();
 
-  const isVoiceCall = lowDataMode || callSession.callType === 'voice';
+  const isVoiceCall = callSession.callType === 'voice';
   const [joined, setJoined] = useState(!isIncoming);
   const [muted, setMuted] = useState(false);
   const [speakerOn, setSpeakerOn] = useState(true);
@@ -248,7 +264,10 @@ export default function GroupCallOverlay({
   // Sync local PIP
   useEffect(() => {
     if (localVideoRef.current && localStreamRef.current && !cameraOff) {
-      localVideoRef.current.srcObject = localStreamRef.current;
+      if (localVideoRef.current.srcObject !== localStreamRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+      }
+      localVideoRef.current.play().catch(() => {});
     }
   }, [cameraOff, joined]);
 
@@ -381,7 +400,9 @@ export default function GroupCallOverlay({
           .getUserMedia({
             audio: HIGH_QUALITY_CALL_AUDIO,
             video: !isVoiceCall
-              ? { facingMode, width: { ideal: 640 }, height: { ideal: 480 } }
+              ? lowDataMode
+                ? { facingMode, width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { max: 15 } }
+                : { facingMode, width: { ideal: 640 }, height: { ideal: 480 } }
               : false,
           })
           .catch(async () => {
@@ -409,6 +430,7 @@ export default function GroupCallOverlay({
         localStreamRef.current = stream;
         if (localVideoRef.current && !isVoiceCall) {
           localVideoRef.current.srcObject = stream;
+          localVideoRef.current.play().catch(() => {});
         }
       }
 
@@ -440,10 +462,13 @@ export default function GroupCallOverlay({
                 type: 'broadcast',
                 event: 'incoming_group_call',
                 payload: {
-                  group: callSession.group,
+                  groupId: callSession.group.id,
+                  groupName: callSession.group.name,
+                  groupPhoto: callSession.group.photo_url,
                   callType: isVoiceCall ? 'voice' : 'video',
-                  initiatorId: profile.id,
-                  initiatorName: profile.full_name || profile.name || profile.username,
+                  callerId: profile.id,
+                  callerName: profile.full_name || profile.name || profile.username,
+                  memberIds,
                 },
               });
               setTimeout(() => supabase.removeChannel(ringCh), 2500);
@@ -718,7 +743,7 @@ export default function GroupCallOverlay({
                   autoPlay
                   muted
                   playsInline
-                  className="w-full h-full object-cover"
+                  className={`w-full h-full object-cover ${facingMode === 'user' ? 'scale-x-[-1]' : ''}`}
                 />
               ) : (
                 <div className="flex flex-col items-center gap-2 p-4">

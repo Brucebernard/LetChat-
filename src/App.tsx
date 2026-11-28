@@ -315,14 +315,18 @@ export default function App() {
         ({ new: row }) => {
           const callRow = row as CallRow;
           if (callRow.status === 'ringing') {
-            setActiveCall({
-              id: callRow.id,
-              callerId: callRow.caller_id,
-              receiverId: callRow.receiver_id,
-              status: 'ringing',
-              callType: callRow.type === 'voice' ? 'voice' : 'video',
-              offer: callRow.offer || null,
-            });
+            setActiveCall((prev) =>
+              prev
+                ? prev
+                : {
+                    id: callRow.id,
+                    callerId: callRow.caller_id,
+                    receiverId: callRow.receiver_id,
+                    status: 'ringing',
+                    callType: callRow.type === 'voice' ? 'voice' : 'video',
+                    offer: callRow.offer || null,
+                  }
+            );
           }
         }
       )
