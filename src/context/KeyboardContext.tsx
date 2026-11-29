@@ -87,26 +87,48 @@ function GlobalFlowKeyboardDock({
 
   if (!activeField) return null;
 
+  const isLightDock = keyboardTheme === 'light';
+
   return (
-    <div className="fixed inset-x-0 bottom-0 z-[70] w-full flex flex-col bg-[#12121A]">
+    <div
+      className={`fixed inset-x-0 bottom-0 z-[70] w-full flex flex-col ${
+        isLightDock ? 'bg-[#D6DAE0] text-slate-900' : 'bg-[#141A1E] text-white'
+      }`}
+    >
       {/* Live Field Preview Bar docked flush directly on top of keyboard (0px gap) */}
-      <div className="w-full max-w-[560px] mx-auto px-2 py-1 bg-[#12121A] border-t border-white/15 flex items-center gap-2 text-white shrink-0">
+      <div
+        className={`w-full max-w-[560px] mx-auto px-2.5 py-1.5 border-t flex items-center gap-2 shrink-0 ${
+          isLightDock
+            ? 'bg-[#ECEEF2] border-slate-300 text-slate-900'
+            : 'bg-[#1B2329] border-white/10 text-white'
+        }`}
+      >
         <div className="flex-1 min-w-0">
           {activeField.label && (
-            <p className="text-[9px] font-bold uppercase tracking-wider text-[#00E5FF] mb-0.5 truncate">
+            <p
+              className={`text-[9px] font-bold uppercase tracking-wider mb-0.5 truncate ${
+                isLightDock ? 'text-[#008069]' : 'text-[#00A884]'
+              }`}
+            >
               {activeField.label}
             </p>
           )}
-          <div className="px-2.5 py-0.5 rounded-lg bg-white/[0.08] border border-[#7C3AED]/50 text-xs text-white min-h-[26px] max-h-10 overflow-y-auto whitespace-pre-wrap break-words flex items-center">
+          <div
+            className={`px-3 py-1 rounded-full text-xs min-h-[30px] max-h-11 overflow-y-auto whitespace-pre-wrap break-words flex items-center border ${
+              isLightDock
+                ? 'bg-white border-slate-300 text-slate-900'
+                : 'bg-[#2A3942] border-white/10 text-white'
+            }`}
+          >
             {activeField.text.length === 0 ? (
-              <span className="text-zinc-400">
-                <span className="inline-block w-[2px] h-3.5 bg-[#00E5FF] align-middle animate-pulse mr-1" />
-                {activeField.placeholder || 'Type with FLOW Keyboard...'}
+              <span className={isLightDock ? 'text-slate-400' : 'text-zinc-400'}>
+                <span className="inline-block w-[2px] h-3.5 bg-[#00A884] align-middle animate-pulse mr-1" />
+                {activeField.placeholder || 'Type a message'}
               </span>
             ) : (
               <span>
                 <span>{activeField.text.slice(0, cursorPos)}</span>
-                <span className="inline-block w-[2px] h-3.5 bg-[#00E5FF] align-middle animate-pulse mx-[0.5px]" />
+                <span className="inline-block w-[2px] h-3.5 bg-[#00A884] align-middle animate-pulse mx-[0.5px]" />
                 <span>{activeField.text.slice(cursorPos)}</span>
               </span>
             )}
@@ -118,7 +140,7 @@ function GlobalFlowKeyboardDock({
             activeField.onSubmit?.(activeField.text);
             onClose();
           }}
-          className="px-3 min-h-[28px] rounded-lg bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-xs font-bold shrink-0"
+          className="px-3.5 min-h-[32px] rounded-full bg-[#00A884] hover:bg-[#029070] text-white text-xs font-bold shrink-0 shadow-sm"
         >
           {activeField.sendLabel || 'Done'}
         </button>

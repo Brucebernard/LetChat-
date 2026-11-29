@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Mic, Pause, Play, Trash2, X } from 'lucide-react';
+import { Loader2, Mic, Pause, Play, Trash2, X } from 'lucide-react';
 import { formatDuration } from '../../utils/mediaUtils';
 import { useToast } from '../../context/ToastContext';
 
@@ -93,7 +93,15 @@ export function WeChatHoldToRecordButton({
     setGestureState('normal');
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          sampleRate: 16000,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       if (!isPressedRef.current) {
         stream.getTracks().forEach((t) => t.stop());
         return;
@@ -135,7 +143,15 @@ export function WeChatHoldToRecordButton({
         : MediaRecorder.isTypeSupported('audio/webm')
           ? 'audio/webm'
           : '';
-      const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      // 24 kbps mono Opus => ~30 KB per 10 seconds (well under 100 KB)
+      let rec: MediaRecorder;
+      try {
+        rec = mimeType
+          ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 24_000 })
+          : new MediaRecorder(stream, { audioBitsPerSecond: 24_000 });
+      } catch {
+        rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      }
       mediaRecRef.current = rec;
       chunksRef.current = [];
 
@@ -157,7 +173,7 @@ export function WeChatHoldToRecordButton({
           showToast('Voice recording deleted', 'info');
           return;
         }
-        if (blob.size < 400 || secondsRef.current < 1) {
+        if (blob.size < 300 || secondsRef.current < 1) {
           showToast('Hold mic longer to record voice note', 'info');
           return;
         }
@@ -168,7 +184,7 @@ export function WeChatHoldToRecordButton({
         await onSendVoice(file, dur);
       };
 
-      rec.start(150);
+      rec.start(100);
       setRecording(true);
       onRecordingChange?.(true);
 
@@ -325,6 +341,8 @@ export function VoiceNotePlayer({
   const longPressedRef = useRef(false);
 
   const [playing, setPlaying] = useState(false);
+  const [buffering, setBuffering] = useState(false);
+  const [streamPreload, setStreamPreload] = useState<'none' | 'auto'>('none');
   const [speed, setSpeed] = useState<1 | 1.5 | 2>(1);
   const [progress, setProgress] = useState(0);
   const [currentSec, setCurrentSec] = useState(0);
@@ -353,12 +371,25 @@ export function VoiceNotePlayer({
     if (playing) {
       audio.pause();
       setPlaying(false);
+      setBuffering(false);
     } else {
+      // Progressive streaming playback: switch to preload="auto" and start immediately without waiting for full download
+      if (streamPreload !== 'auto') {
+        setStreamPreload('auto');
+        audio.preload = 'auto';
+      }
       audio.playbackRate = speed;
+      setBuffering(audio.readyState < 3);
+      setPlaying(true);
       audio
         .play()
-        .then(() => setPlaying(true))
-        .catch(() => setPlaying(false));
+        .then(() => {
+          setPlaying(true);
+        })
+        .catch(() => {
+          setPlaying(false);
+          setBuffering(false);
+        });
     }
   };
 
@@ -426,7 +457,18 @@ export function VoiceNotePlayer({
       <audio
         ref={audioRef}
         src={url}
-        preload="metadata"
+        preload={streamPreload}
+        onWaiting={() => {
+          if (playing) setBuffering(true);
+        }}
+        onPlaying={() => {
+          setBuffering(false);
+          setPlaying(true);
+        }}
+        onCanPlay={() => setBuffering(false)}
+        onPause={() => {
+          setBuffering(false);
+        }}
         onLoadedMetadata={(e) => {
           const d = e.currentTarget.duration;
           if (Number.isFinite(d) && d > 0 && (!duration || duration <= 0)) {
@@ -442,14 +484,21 @@ export function VoiceNotePlayer({
         }}
         onEnded={() => {
           setPlaying(false);
+          setBuffering(false);
           setProgress(0);
           setCurrentSec(0);
         }}
+        onError={() => {
+          setPlaying(false);
+          setBuffering(false);
+        }}
       />
 
-      {/* Left: Play triangle / Pause */}
+      {/* Left: Play triangle / Pause / Streaming spinner */}
       <span className="shrink-0 w-6 h-6 rounded-full bg-black/10 flex items-center justify-center text-[#111827]">
-        {playing ? (
+        {buffering && playing ? (
+          <Loader2 size={13} className="animate-spin" />
+        ) : playing ? (
           <Pause size={13} fill="currentColor" />
         ) : (
           <Play size={13} fill="currentColor" className="ml-0.5" />

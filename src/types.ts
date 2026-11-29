@@ -92,6 +92,8 @@ export interface MomentItem {
   category: string;
   hashtags?: string[];
   music_name?: string;
+  sound_id?: string | null;
+  audio_url?: string | null;
   visibility?: MomentVisibility;
   is_pinned?: boolean;
   views_count?: number;
@@ -105,6 +107,8 @@ export interface MomentDraft {
   caption: string;
   hashtagsText: string;
   musicName: string;
+  soundId?: string | null;
+  audioUrl?: string | null;
   visibility: MomentVisibility;
   category: string;
   mediaType: 'image' | 'video' | null;

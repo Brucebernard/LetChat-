@@ -71,7 +71,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   );
   const [keyboardTheme, setKeyboardTheme] = useState<KeyboardTheme>(() => {
     const saved = localStorage.getItem('letchat_keyboard_theme');
-    return saved === 'dark' || saved === 'light' || saved === 'ghana' ? saved : 'aurora';
+    return saved === 'aurora' || saved === 'light' || saved === 'ghana' ? saved : 'dark';
   });
   const [keyboardSize, setKeyboardSize] = useState<KeyboardSize>(() =>
     localStorage.getItem('letchat_keyboard_size') === 'mini' ? 'mini' : 'compact'

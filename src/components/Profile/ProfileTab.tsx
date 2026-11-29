@@ -2,12 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Shield,
-  Wifi,
-  Bell,
-  Globe,
   BookOpen,
   LogOut,
-  RefreshCw,
   Check,
   Database,
   QrCode,
@@ -15,36 +11,23 @@ import {
   Users,
   Share2,
   Copy,
-  Volume2,
-  VolumeX,
   Keyboard,
-  Palette,
-  Music,
   Trash2,
   Phone,
   AlertTriangle,
-  Moon,
-  Sun,
-  Monitor,
   Edit3,
   Film,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { KeyboardTheme, useSettings } from '../../context/SettingsContext';
-import { useTheme } from '../../context/ThemeContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useToast } from '../../context/ToastContext';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { compressImage, copyToClipboard } from '../../utils/mediaUtils';
-import { getChatThemeById, getChatWallpaperById } from '../../utils/chatThemes';
-import { CALL_TONE_OPTIONS, CHAT_TONE_OPTIONS } from '../../utils/messageSounds';
 import { getDisplayName, getUsernameHandle, isVerifiedAccount } from '../../utils/appCache';
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
 import RulesModal from '../Modals/RulesModal';
 import SetupSqlModal from '../Modals/SetupSqlModal';
 import ShareAppModal from '../Modals/ShareAppModal';
-import ChatAppearanceModal from '../Modals/ChatAppearanceModal';
-import TonePickerModal, { ToneTab } from '../Modals/TonePickerModal';
 import FriendsModal, { FriendsModalView } from '../Friends/FriendsModal';
 
 interface ProfileTabProps {
@@ -59,47 +42,17 @@ export default function ProfileTab({
   onDetailViewChange,
 }: ProfileTabProps) {
   const { profile, refreshProfile, signOut, deleteAccount } = useAuth();
-  const { themeMode, setThemeMode } = useTheme();
   const { openKeyboard, syncFieldText } = useFlowKeyboard();
   const { showToast } = useToast();
-  const {
-    lowDataMode,
-    setLowDataMode,
-    notificationsEnabled,
-    setNotificationsEnabled,
-    messageSoundsEnabled,
-    setMessageSoundsEnabled,
-    keyboardTheme,
-    setKeyboardTheme,
-    keyboardSoundEnabled,
-    setKeyboardSoundEnabled,
-    keyboardVibrateEnabled,
-    setKeyboardVibrateEnabled,
-    chatTheme,
-    chatWallpaper,
-    chatTone,
-    voiceCallTone,
-    videoCallTone,
-    privacyOnlineVisible,
-    setPrivacyOnlineVisible,
-    language,
-    setLanguage,
-    networkSpeedMbps,
-    measureSpeed,
-  } = useSettings();
 
   const [fullName, setFullName] = useState(profile?.full_name || profile?.name || '');
   const [phone, setPhone] = useState(profile?.phone || '');
   const [about, setAbout] = useState(profile?.about || profile?.bio || 'On LetChat FLOW');
   const [saving, setSaving] = useState(false);
-  const [testingSpeed, setTestingSpeed] = useState(false);
 
   const [showRules, setShowRules] = useState(false);
   const [showSql, setShowSql] = useState(false);
   const [showShareApp, setShowShareApp] = useState(false);
-  const [showAppearanceModal, setShowAppearanceModal] = useState(false);
-  const [showToneModal, setShowToneModal] = useState(false);
-  const [toneModalTab, setToneModalTab] = useState<ToneTab>('chat');
   const [copiedAppLink, setCopiedAppLink] = useState(false);
   const referralInputRef = useRef<HTMLInputElement | null>(null);
   const [showFriendsModal, setShowFriendsModal] = useState(false);
@@ -128,8 +81,6 @@ export default function ProfileTab({
           showSql ||
           showShareApp ||
           showFriendsModal ||
-          showAppearanceModal ||
-          showToneModal ||
           showDeleteConfirm
       )
     );
@@ -138,8 +89,6 @@ export default function ProfileTab({
     showSql,
     showShareApp,
     showFriendsModal,
-    showAppearanceModal,
-    showToneModal,
     showDeleteConfirm,
     onDetailViewChange,
   ]);
@@ -227,12 +176,6 @@ export default function ProfileTab({
       showToast(err instanceof Error ? err.message : 'Unable to delete account', 'error');
       setDeleting(false);
     }
-  };
-
-  const retestSpeed = async () => {
-    setTestingSpeed(true);
-    await measureSpeed();
-    setTestingSpeed(false);
   };
 
   const referralUrl = (() => {
@@ -461,52 +404,6 @@ export default function ProfileTab({
             <span className="text-xs font-bold text-[#00E5FF] shrink-0">Open Moments →</span>
           </button>
         )}
-        {/* App Appearance: Dark Mode / Light Mode / System */}
-        <div className="p-4 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-3">
-              {themeMode === 'light' ? (
-                <Sun size={18} className="text-amber-400" />
-              ) : themeMode === 'system' ? (
-                <Monitor size={18} className="text-[#00E5FF]" />
-              ) : (
-                <Moon size={18} className="text-[#7C3AED]" />
-              )}
-              <div>
-                <p className="font-bold">Appearance</p>
-                <p className="text-[11px] text-zinc-400">
-                  Switch between Dark Mode, Light Mode, or System
-                </p>
-              </div>
-            </div>
-          </div>
-          <div className="grid grid-cols-3 gap-2 pl-7">
-            {(
-              [
-                { id: 'dark', label: 'Dark Mode', Icon: Moon },
-                { id: 'light', label: 'Light Mode', Icon: Sun },
-                { id: 'system', label: 'System', Icon: Monitor },
-              ] as const
-            ).map(({ id, label, Icon }) => {
-              const active = themeMode === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setThemeMode(id)}
-                  className={`min-h-[38px] px-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition ${
-                    active
-                      ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] border-transparent text-white shadow-md shadow-[#7C3AED]/25'
-                      : 'border-white/10 bg-white/[0.03] text-zinc-300 hover:bg-white/[0.08]'
-                  }`}
-                >
-                  <Icon size={13} />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
         {/* Friends Directory */}
         <button
           type="button"
@@ -524,324 +421,6 @@ export default function ProfileTab({
           </div>
           <span className="text-xs font-bold text-[#00E5FF] shrink-0">Open →</span>
         </button>
-
-        {/* Chat Themes & Wallpapers */}
-        <button
-          type="button"
-          onClick={() => setShowAppearanceModal(true)}
-          className="w-full p-4 flex items-center justify-between hover:bg-white/[0.04] text-left transition"
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <Palette size={18} className="text-[#7C3AED] shrink-0" />
-            <div className="min-w-0">
-              <p className="font-bold">Chat Themes & Wallpapers</p>
-              <p className="text-[11px] text-zinc-400 truncate">
-                {getChatThemeById(chatTheme).name} ·{' '}
-                {chatWallpaper === 'custom'
-                  ? 'Custom Photo'
-                  : getChatWallpaperById(chatWallpaper).name}
-              </p>
-            </div>
-          </div>
-          <span className="text-xs font-bold text-[#00E5FF] shrink-0">Customize →</span>
-        </button>
-
-        {/* Chat, Voice Call & Video Call Tones */}
-        <div className="p-4 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-3">
-              <Music size={18} className="text-[#00E5FF]" />
-              <div>
-                <p className="font-bold">Chat & Call Tones</p>
-                <p className="text-[11px] text-zinc-400">
-                  Pick message, voice call & video call tones
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setToneModalTab('chat');
-                setShowToneModal(true);
-              }}
-              className="text-xs font-bold text-[#00E5FF] shrink-0"
-            >
-              Choose →
-            </button>
-          </div>
-          <div className="grid grid-cols-3 gap-1.5 pl-7">
-            <button
-              type="button"
-              onClick={() => {
-                setToneModalTab('chat');
-                setShowToneModal(true);
-              }}
-              className="p-2.5 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-left"
-            >
-              <p className="text-[10px] text-zinc-400 font-bold uppercase">Chat</p>
-              <p className="text-[11px] font-bold truncate text-white">
-                {CHAT_TONE_OPTIONS.find((t) => t.id === chatTone)?.name || 'LetChat Ding'}
-              </p>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setToneModalTab('voice');
-                setShowToneModal(true);
-              }}
-              className="p-2.5 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-left"
-            >
-              <p className="text-[10px] text-zinc-400 font-bold uppercase">Voice Call</p>
-              <p className="text-[11px] font-bold truncate text-white">
-                {CALL_TONE_OPTIONS.find((t) => t.id === voiceCallTone)?.name || 'Kalimba Breeze'}
-              </p>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setToneModalTab('video');
-                setShowToneModal(true);
-              }}
-              className="p-2.5 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-left"
-            >
-              <p className="text-[10px] text-zinc-400 font-bold uppercase">Video Call</p>
-              <p className="text-[11px] font-bold truncate text-white">
-                {CALL_TONE_OPTIONS.find((t) => t.id === videoCallTone)?.name || 'Horizon Uplift'}
-              </p>
-            </button>
-          </div>
-        </div>
-
-        {/* Low Data Mode + Internet Speed */}
-        <div className="p-4 space-y-2">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <Wifi size={18} className="text-[#00E5FF]" />
-              <div>
-                <p className="font-bold">Low Data Mode</p>
-                <p className="text-[11px] text-zinc-400">
-                  Compress media & prefer voice-only calls on mobile data
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setLowDataMode(!lowDataMode)}
-              className={`w-12 h-7 rounded-full transition p-1 shrink-0 ${
-                lowDataMode ? 'bg-[#7C3AED]' : 'bg-zinc-700'
-              }`}
-              aria-label="Toggle Low Data Mode"
-            >
-              <div
-                className={`w-5 h-5 rounded-full bg-white transition-transform ${
-                  lowDataMode ? 'translate-x-5' : 'translate-x-0'
-                }`}
-              />
-            </button>
-          </div>
-          <div className="flex items-center justify-between text-xs pl-7 text-zinc-400">
-            <span className="tabular-nums">
-              Network Speed:{' '}
-              <strong className="text-white">
-                {networkSpeedMbps !== null ? `${networkSpeedMbps} Mbps` : 'Measuring...'}
-              </strong>
-            </span>
-            <button
-              type="button"
-              onClick={retestSpeed}
-              className="flex items-center gap-1 text-[#00E5FF] font-bold"
-            >
-              <RefreshCw size={12} className={testingSpeed ? 'animate-spin' : ''} /> Test Speed
-            </button>
-          </div>
-        </div>
-
-        {/* Privacy */}
-        <div className="p-4 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <Shield size={18} className="text-[#00E5FF]" />
-            <div>
-              <p className="font-bold">Privacy</p>
-              <p className="text-[11px] text-zinc-400">Show Online Status</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setPrivacyOnlineVisible(!privacyOnlineVisible)}
-            className={`w-12 h-7 rounded-full transition p-1 shrink-0 ${
-              privacyOnlineVisible ? 'bg-[#7C3AED]' : 'bg-zinc-700'
-            }`}
-            aria-label="Toggle Online Status Privacy"
-          >
-            <div
-              className={`w-5 h-5 rounded-full bg-white transition-transform ${
-                privacyOnlineVisible ? 'translate-x-5' : 'translate-x-0'
-              }`}
-            />
-          </button>
-        </div>
-
-        {/* Notifications */}
-        <div className="p-4 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <Bell size={18} className="text-zinc-300" />
-            <div>
-              <p className="font-bold">Notifications</p>
-              <p className="text-[11px] text-zinc-400">Incoming calls & new messages</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              const next = !notificationsEnabled;
-              setNotificationsEnabled(next);
-              if (
-                next &&
-                typeof window !== 'undefined' &&
-                'Notification' in window &&
-                Notification.permission === 'default'
-              ) {
-                Notification.requestPermission().catch(() => {});
-              }
-            }}
-            className={`w-12 h-7 rounded-full transition p-1 shrink-0 ${
-              notificationsEnabled ? 'bg-[#7C3AED]' : 'bg-zinc-700'
-            }`}
-            aria-label="Toggle Notifications"
-          >
-            <div
-              className={`w-5 h-5 rounded-full bg-white transition-transform ${
-                notificationsEnabled ? 'translate-x-5' : 'translate-x-0'
-              }`}
-            />
-          </button>
-        </div>
-
-        {/* Message Sounds ON/OFF */}
-        <div className="p-4 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            {messageSoundsEnabled ? (
-              <Volume2 size={18} className="text-[#00E5FF]" />
-            ) : (
-              <VolumeX size={18} className="text-zinc-500" />
-            )}
-            <div>
-              <p className="font-bold">Message Sounds</p>
-              <p className="text-[11px] text-zinc-400">
-                {messageSoundsEnabled ? 'ON · Tone & vibration alerts' : 'OFF · Muted'}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setMessageSoundsEnabled(!messageSoundsEnabled)}
-            className={`w-12 h-7 rounded-full transition p-1 shrink-0 ${
-              messageSoundsEnabled ? 'bg-[#7C3AED]' : 'bg-zinc-700'
-            }`}
-            aria-label="Toggle Message Sounds"
-          >
-            <div
-              className={`w-5 h-5 rounded-full bg-white transition-transform ${
-                messageSoundsEnabled ? 'translate-x-5' : 'translate-x-0'
-              }`}
-            />
-          </button>
-        </div>
-
-        {/* LetChat Keyboard */}
-        <div className="p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-3">
-              <Keyboard size={18} className="text-[#7C3AED]" />
-              <div>
-                <p className="font-bold">In-App Keyboard</p>
-                <p className="text-[11px] text-zinc-400">Theme & keypress feedback</p>
-              </div>
-            </div>
-            <span className="text-xs font-bold text-[#00E5FF] capitalize">{keyboardTheme}</span>
-          </div>
-
-          <div className="grid grid-cols-4 gap-1.5 pl-7">
-            {(
-              [
-                { id: 'aurora', label: 'Aurora', swatch: 'from-[#1A0033] via-[#7C3AED] to-[#00E5FF] text-white' },
-                { id: 'dark', label: 'Dark', swatch: 'from-zinc-900 to-zinc-700 text-white' },
-                { id: 'light', label: 'Light', swatch: 'from-slate-100 to-white text-slate-900' },
-                { id: 'ghana', label: 'Ghana', swatch: 'from-[#CE1126] via-[#FCD116] to-[#006B3F] text-black' },
-              ] as { id: KeyboardTheme; label: string; swatch: string }[]
-            ).map((opt) => {
-              const active = keyboardTheme === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setKeyboardTheme(opt.id)}
-                  className={`min-h-[36px] px-2 rounded-xl text-[11px] font-bold bg-gradient-to-br ${opt.swatch} transition ${
-                    active
-                      ? 'ring-2 ring-[#00E5FF] ring-offset-1 ring-offset-[#12121A] scale-[1.02]'
-                      : 'opacity-75 hover:opacity-100'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center justify-between pl-7 pt-1">
-            <span className="text-xs font-semibold text-zinc-300">Sound on keypress</span>
-            <button
-              type="button"
-              onClick={() => setKeyboardSoundEnabled(!keyboardSoundEnabled)}
-              className={`w-11 h-6 rounded-full transition p-0.5 shrink-0 ${
-                keyboardSoundEnabled ? 'bg-[#7C3AED]' : 'bg-zinc-700'
-              }`}
-              aria-label="Toggle Sound on Keypress"
-            >
-              <div
-                className={`w-5 h-5 rounded-full bg-white transition-transform ${
-                  keyboardSoundEnabled ? 'translate-x-5' : 'translate-x-0'
-                }`}
-              />
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between pl-7">
-            <span className="text-xs font-semibold text-zinc-300">Vibration on keypress</span>
-            <button
-              type="button"
-              onClick={() => setKeyboardVibrateEnabled(!keyboardVibrateEnabled)}
-              className={`w-11 h-6 rounded-full transition p-0.5 shrink-0 ${
-                keyboardVibrateEnabled ? 'bg-[#7C3AED]' : 'bg-zinc-700'
-              }`}
-              aria-label="Toggle Keyboard Vibration"
-            >
-              <div
-                className={`w-5 h-5 rounded-full bg-white transition-transform ${
-                  keyboardVibrateEnabled ? 'translate-x-5' : 'translate-x-0'
-                }`}
-              />
-            </button>
-          </div>
-        </div>
-
-        {/* Language */}
-        <div className="p-4 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <Globe size={18} className="text-zinc-300" />
-            <p className="font-bold">Language</p>
-          </div>
-          <select
-            value={language}
-            onChange={(e) => setLanguage(e.target.value)}
-            className="px-3 min-h-[36px] rounded-xl border border-white/10 bg-[#0A0A0A] text-white text-xs font-bold outline-none"
-          >
-            <option value="English">English</option>
-            <option value="Twi">Twi</option>
-            <option value="French">French</option>
-            <option value="Pidgin">Pidgin</option>
-          </select>
-        </div>
 
         {/* Share App Invite Link */}
         <div className="p-4 space-y-2.5">
@@ -985,15 +564,6 @@ export default function ProfileTab({
       <RulesModal open={showRules} onClose={() => setShowRules(false)} />
       <SetupSqlModal open={showSql} onClose={() => setShowSql(false)} />
       <ShareAppModal open={showShareApp} onClose={() => setShowShareApp(false)} />
-      <ChatAppearanceModal
-        open={showAppearanceModal}
-        onClose={() => setShowAppearanceModal(false)}
-      />
-      <TonePickerModal
-        open={showToneModal}
-        initialTab={toneModalTab}
-        onClose={() => setShowToneModal(false)}
-      />
       <FriendsModal
         open={showFriendsModal}
         initialMode={friendsModalMode}

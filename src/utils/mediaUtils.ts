@@ -115,26 +115,60 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-export async function compressImage(file: File, lowDataMode = false): Promise<File> {
-  const maxDim = lowDataMode ? 640 : 1280;
-  const maxBytes = lowDataMode ? 220 * 1024 : 1.2 * 1024 * 1024;
+export async function compressImage(
+  file: File,
+  lowDataOrOpts: boolean | { lowDataMode?: boolean; isSlowNetwork?: boolean } = false
+): Promise<File> {
+  const opts =
+    typeof lowDataOrOpts === 'boolean' ? { lowDataMode: lowDataOrOpts } : lowDataOrOpts;
+  const lowOrSlow = Boolean(opts.lowDataMode || opts.isSlowNetwork);
+  const maxDim = lowOrSlow ? 720 : 1280;
+  const maxBytes = lowOrSlow ? 90 * 1024 : 900 * 1024;
 
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const i = new Image();
-    const objUrl = URL.createObjectURL(file);
-    i.onload = () => resolve(i);
-    i.onerror = (err) => {
-      URL.revokeObjectURL(objUrl);
-      reject(err);
-    };
-    i.src = objUrl;
-  });
+  // Skip re-encoding already tiny JPEGs on slow networks
+  if (lowOrSlow && file.type === 'image/jpeg' && file.size <= maxBytes) {
+    return file;
+  }
 
-  let { width, height } = img;
+  let width = 0;
+  let height = 0;
+  let drawSource: CanvasImageSource | null = null;
+  let revokeUrl: string | null = null;
+  let closeBitmap: (() => void) | null = null;
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      width = bitmap.width;
+      height = bitmap.height;
+      drawSource = bitmap;
+      closeBitmap = () => bitmap.close?.();
+    } catch {
+      drawSource = null;
+    }
+  }
+
+  if (!drawSource) {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const i = new Image();
+      const objUrl = URL.createObjectURL(file);
+      revokeUrl = objUrl;
+      i.onload = () => resolve(i);
+      i.onerror = (err) => {
+        URL.revokeObjectURL(objUrl);
+        reject(err);
+      };
+      i.src = objUrl;
+    });
+    width = img.width;
+    height = img.height;
+    drawSource = img;
+  }
+
   if (width > maxDim || height > maxDim) {
     const ratio = Math.min(maxDim / width, maxDim / height);
-    width = Math.round(width * ratio);
-    height = Math.round(height * ratio);
+    width = Math.max(1, Math.round(width * ratio));
+    height = Math.max(1, Math.round(height * ratio));
   }
 
   const canvas = document.createElement('canvas');
@@ -142,21 +176,88 @@ export async function compressImage(file: File, lowDataMode = false): Promise<Fi
   canvas.height = height;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
-    URL.revokeObjectURL(img.src);
+    if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+    closeBitmap?.();
     return file;
   }
-  ctx.drawImage(img, 0, 0, width, height);
-  URL.revokeObjectURL(img.src);
+  ctx.drawImage(drawSource, 0, 0, width, height);
+  if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+  closeBitmap?.();
 
-  let quality = lowDataMode ? 0.72 : 0.84;
+  let quality = lowOrSlow ? 0.7 : 0.84;
   let blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/jpeg', quality));
-  while (blob && blob.size > maxBytes && quality > 0.25) {
+  while (blob && blob.size > maxBytes && quality > 0.28) {
     quality -= 0.1;
     blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/jpeg', quality));
   }
 
   if (!blob) return file;
   return new File([blob], file.name.replace(/\.[^.]+$/, '.jpg'), { type: 'image/jpeg' });
+}
+
+const FAST_MEDIA_CACHE_NAME = 'letchat-fast-media-v1';
+
+export async function fastSaveMedia(url: string, filename = 'letchat_media'): Promise<void> {
+  if (!url) throw new Error('Missing media URL');
+
+  let blob: Blob | null = null;
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(FAST_MEDIA_CACHE_NAME);
+      const cachedRes = await cache.match(url);
+      if (cachedRes) {
+        blob = await cachedRes.blob();
+      }
+    } catch {
+      // CacheStorage unavailable; proceed with network fetch
+    }
+  }
+
+  if (!blob) {
+    try {
+      const res = await fetch(url, { mode: 'cors', cache: 'force-cache' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const resClone = res.clone();
+      blob = await res.blob();
+      if (typeof caches !== 'undefined' && blob.size > 0 && blob.size <= 25 * 1024 * 1024) {
+        caches
+          .open(FAST_MEDIA_CACHE_NAME)
+          .then((cache) => cache.put(url, resClone))
+          .catch(() => {});
+      }
+    } catch {
+      // Fallback for non-CORS endpoints: direct anchor download
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.rel = 'noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+  }
+
+  const hasExt = /\.[a-z0-9]{2,5}$/i.test(filename);
+  const inferredExt = blob.type.includes('video/')
+    ? blob.type.includes('mp4')
+      ? '.mp4'
+      : '.webm'
+    : blob.type.includes('audio/')
+      ? '.webm'
+      : blob.type.includes('png')
+        ? '.png'
+        : '.jpg';
+  const finalName = hasExt ? filename : `${filename}${inferredExt}`;
+
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = finalName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
 }
 
 export function getVideoMetadata(
@@ -364,18 +465,29 @@ async function transcodeVideoWithRange(
   });
 }
 
+export async function compressVideoForNetwork(
+  file: File,
+  options: { lowDataMode?: boolean; isSlowNetwork?: boolean } = {},
+  onProgress?: (pct: number) => void
+): Promise<File> {
+  const lowOrSlow = Boolean(options.lowDataMode || options.isSlowNetwork);
+  const maxHeight = lowOrSlow ? 480 : 720;
+  const targetMaxBytes = lowOrSlow ? 1.8 * 1024 * 1024 : 5 * 1024 * 1024;
+  if (file.size <= targetMaxBytes) {
+    return file;
+  }
+  return transcodeVideoWithRange(file, {
+    maxHeight,
+    targetMaxBytes,
+    onProgress,
+  });
+}
+
 export async function compressVideoTo720p(
   file: File,
   onProgress?: (pct: number) => void
 ): Promise<File> {
-  if (file.size <= 5 * 1024 * 1024) {
-    return file;
-  }
-  return transcodeVideoWithRange(file, {
-    maxHeight: 720,
-    targetMaxBytes: 5 * 1024 * 1024,
-    onProgress,
-  });
+  return compressVideoForNetwork(file, {}, onProgress);
 }
 
 // Backwards-compatible alias
@@ -383,7 +495,7 @@ export async function compressVideoTo480p(
   file: File,
   onProgress?: (pct: number) => void
 ): Promise<File> {
-  return compressVideoTo720p(file, onProgress);
+  return compressVideoForNetwork(file, { lowDataMode: true }, onProgress);
 }
 
 export async function trimVideoSegment(

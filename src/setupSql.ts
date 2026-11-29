@@ -216,6 +216,8 @@ CREATE TABLE IF NOT EXISTS moments (
   category TEXT DEFAULT 'General',
   hashtags TEXT[] DEFAULT '{}',
   music_name TEXT DEFAULT 'Original Sound',
+  sound_id UUID,
+  audio_url TEXT,
   visibility TEXT DEFAULT 'everyone' CHECK (visibility IN ('everyone', 'friends', 'only_me')),
   is_pinned BOOLEAN DEFAULT false,
   views_count INTEGER DEFAULT 0,
@@ -232,6 +234,8 @@ ALTER TABLE moments ADD COLUMN IF NOT EXISTS duration INTEGER DEFAULT 0;
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS category TEXT DEFAULT 'General';
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS hashtags TEXT[] DEFAULT '{}';
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS music_name TEXT DEFAULT 'Original Sound';
+ALTER TABLE moments ADD COLUMN IF NOT EXISTS sound_id UUID;
+ALTER TABLE moments ADD COLUMN IF NOT EXISTS audio_url TEXT;
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS visibility TEXT DEFAULT 'everyone';
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN DEFAULT false;
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS views_count INTEGER DEFAULT 0;
@@ -465,6 +469,44 @@ CREATE POLICY "auth_media_insert" ON storage.objects FOR INSERT TO authenticated
 DROP POLICY IF EXISTS "auth_media_update" ON storage.objects;
 CREATE POLICY "auth_media_update" ON storage.objects FOR UPDATE TO authenticated USING (bucket_id IN ('letchat-media', 'chat-media'));
 
+-- 8B. ORIGINAL SOUNDS & NOTIFICATIONS
+CREATE TABLE IF NOT EXISTS original_sounds (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  title TEXT,
+  creator_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+  moment_id UUID,
+  audio_url TEXT NOT NULL,
+  cover_url TEXT,
+  use_count INT DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+ALTER TABLE original_sounds ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "original_sounds_all" ON original_sounds;
+CREATE POLICY "original_sounds_all" ON original_sounds FOR ALL TO authenticated USING (true) WITH CHECK (true);
+
+CREATE OR REPLACE FUNCTION increment_sound_use(sound_id UUID)
+RETURNS VOID AS $$
+BEGIN
+  UPDATE original_sounds
+  SET use_count = COALESCE(use_count, 0) + 1
+  WHERE id = sound_id;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE NOT NULL,
+  type TEXT NOT NULL,
+  title TEXT DEFAULT '',
+  message TEXT DEFAULT '',
+  data JSONB DEFAULT '{}'::jsonb,
+  is_read BOOLEAN DEFAULT false,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "notifications_all" ON notifications;
+CREATE POLICY "notifications_all" ON notifications FOR ALL TO authenticated USING (true) WITH CHECK (true);
+
 -- 9. ENABLE REALTIME
 DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE messages; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE friends; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
@@ -477,4 +519,6 @@ DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE group_members; EXCEPTI
 DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE group_messages; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE calls; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE profiles; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE original_sounds; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE notifications; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 `;

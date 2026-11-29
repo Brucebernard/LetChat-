@@ -39,8 +39,9 @@ import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useUserProfile } from '../../context/UserProfileContext';
 import {
   compressImage,
-  compressVideoTo720p,
+  compressVideoForNetwork,
   copyToClipboard,
+  fastSaveMedia,
   formatBytes,
 } from '../../utils/mediaUtils';
 import {
@@ -91,7 +92,7 @@ export default function GroupChatRoom({
   onGroupDeleted,
 }: GroupChatRoomProps) {
   const { profile } = useAuth();
-  const { lowDataMode } = useSettings();
+  const { lowDataMode, isSlowNetwork } = useSettings();
   const { showToast } = useToast();
   const { openKeyboard, syncFieldText } = useFlowKeyboard();
   const { openUserProfile } = useUserProfile();
@@ -116,7 +117,12 @@ export default function GroupChatRoom({
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [typingNames, setTypingNames] = useState<string[]>([]);
   const [groupCall, setGroupCall] = useState<GroupCallSession | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState(60);
   const [chatPrefs, setChatPrefs] = useState<ChatUserPrefs>(() => getChatPrefs(profile?.id));
+
+  useEffect(() => {
+    setVisibleLimit(60);
+  }, [group.id]);
 
   useEffect(() => {
     setChatPrefs(getChatPrefs(profile?.id));
@@ -304,7 +310,7 @@ export default function GroupChatRoom({
   }, [group.id, loadGroupDetails, loadMessages, onGroupUpdated, profile]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    bottomRef.current?.scrollIntoView({ behavior: messages.length > 40 ? 'auto' : 'smooth' });
   }, [messages.length, typingNames.length]);
 
   const myRole = useMemo(() => {
@@ -470,7 +476,7 @@ export default function GroupChatRoom({
     setShowAttach(false);
     setUploadPct(10);
     try {
-      const compressed = await compressImage(file, lowDataMode);
+      const compressed = await compressImage(file, { lowDataMode, isSlowNetwork });
       const url = await uploadMedia(compressed, 'images');
       playSendSound();
       await insertGroupMessage({
@@ -498,8 +504,11 @@ export default function GroupChatRoom({
     setShowAttach(false);
     setUploadPct(10);
     try {
+      const slowThreshold = lowDataMode || isSlowNetwork ? 1.8 * 1024 * 1024 : 5 * 1024 * 1024;
       const finalFile =
-        lowDataMode || file.size > 5 * 1024 * 1024 ? await compressVideoTo720p(file) : file;
+        lowDataMode || isSlowNetwork || file.size > slowThreshold
+          ? await compressVideoForNetwork(file, { lowDataMode, isSlowNetwork })
+          : file;
       const url = await uploadMedia(finalFile, 'videos');
       playSendSound();
       await insertGroupMessage({
@@ -544,21 +553,88 @@ export default function GroupChatRoom({
   };
 
   const handleGroupWeChatVoice = async (file: File, dur: number) => {
-    setUploadPct(20);
+    if (!profile) return;
+    const localUrl = URL.createObjectURL(file);
+    const tempId = `local_grp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const replyId = replyTo?.id || null;
+    if (replyTo) setReplyTo(null);
+
+    const optimistic: GroupMessage = {
+      id: tempId,
+      group_id: group.id,
+      sender_id: profile.id,
+      content: '',
+      type: 'voice',
+      media_url: localUrl,
+      file_name: file.name,
+      file_size: file.size,
+      duration: dur,
+      reply_to_id: replyId,
+      reactions: {},
+      deleted_for_everyone: false,
+      created_at: new Date().toISOString(),
+      sender: profile,
+    };
+
+    playSendSound();
+    setMessages((prev) => [...prev, optimistic]);
+
     try {
-      const url = await uploadMedia(file, 'voice');
-      playSendSound();
-      await insertGroupMessage({
-        type: 'voice',
+      const safeName = (file.name || 'voice.webm').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const path = `groups/${group.id}/voice/${Date.now()}_${safeName}`;
+      const url = await uploadWithProgress('letchat-media', path, file);
+      const { data, error } = await supabase
+        .from('group_messages')
+        .insert({
+          group_id: group.id,
+          sender_id: profile.id,
+          type: 'voice',
+          content: '',
+          media_url: url,
+          file_name: file.name,
+          file_size: file.size,
+          duration: dur,
+          reply_to_id: replyId,
+        })
+        .select('*, sender:profiles(*)')
+        .single();
+
+      if (error || !data) {
+        setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        URL.revokeObjectURL(localUrl);
+        showToast(error?.message || 'Voice note failed', 'error');
+        return;
+      }
+
+      const r = data as Record<string, unknown>;
+      const mapped: GroupMessage = {
+        id: String(r.id || ''),
+        group_id: group.id,
+        sender_id: profile.id,
         content: '',
-        media_url: url,
-        duration: dur,
-        file_size: file.size,
+        type: 'voice',
+        media_url: typeof r.media_url === 'string' ? r.media_url : url,
+        file_name: typeof r.file_name === 'string' ? r.file_name : file.name,
+        file_size: typeof r.file_size === 'number' ? r.file_size : file.size,
+        duration: typeof r.duration === 'number' ? r.duration : dur,
+        reply_to_id: typeof r.reply_to_id === 'string' ? r.reply_to_id : replyId,
+        reactions: {},
+        deleted_for_everyone: false,
+        created_at: String(r.created_at || optimistic.created_at),
+        sender: profile,
+      };
+      setMessages((prev) => {
+        const next = prev.filter((m) => m.id !== mapped.id).map((m) => (m.id === tempId ? mapped : m));
+        setCachedGroupMessages(group.id, next);
+        return next;
       });
+      setTimeout(() => URL.revokeObjectURL(localUrl), 1500);
+      markGroupRead();
+      onGroupUpdated();
     } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
+      URL.revokeObjectURL(localUrl);
       showToast(err instanceof Error ? err.message : 'Voice note failed', 'error');
-    } finally {
-      setUploadPct(null);
     }
   };
 
@@ -650,6 +726,108 @@ export default function GroupChatRoom({
     onGroupDeleted();
   };
 
+  const visibleMessages = useMemo(
+    () =>
+      messages
+        .filter((m) => !chatPrefs.deletedForMeIds[m.id])
+        .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()),
+    [messages, chatPrefs.deletedForMeIds]
+  );
+
+  const windowedMessages = useMemo(() => {
+    if (visibleMessages.length <= visibleLimit) return visibleMessages;
+    return visibleMessages.slice(-visibleLimit);
+  }, [visibleMessages, visibleLimit]);
+
+  const messageById = useMemo(() => {
+    const map = new Map<string, GroupMessage>();
+    for (const m of messages) map.set(m.id, m);
+    return map;
+  }, [messages]);
+
+  const memberProfileMap = useMemo(() => {
+    const map = new Map<string, Profile>();
+    for (const m of members) {
+      if (m.profile) map.set(m.user_id, m.profile);
+    }
+    return map;
+  }, [members]);
+
+  const handleOpenProfile = useCallback(
+    (p: Profile) => {
+      openUserProfile(p, 'details');
+    },
+    [openUserProfile]
+  );
+
+  const handleSwipeReply = useCallback((msg: GroupMessage) => {
+    setEditingMsg(null);
+    setReplyTo(msg);
+  }, []);
+
+  const handleToggleMsgMenu = useCallback((msg: GroupMessage) => {
+    setActiveMsgMenu((prev) => (prev?.id === msg.id ? null : msg));
+  }, []);
+
+  const handleReplyAction = useCallback((msg: GroupMessage) => {
+    setEditingMsg(null);
+    setReplyTo(msg);
+    setActiveMsgMenu(null);
+  }, []);
+
+  const handleEditAction = useCallback((msg: GroupMessage) => {
+    setReplyTo(null);
+    setEditingMsg(msg);
+    setText(msg.content || '');
+    setActiveMsgMenu(null);
+  }, []);
+
+  const handleCopyAction = useCallback(
+    async (content: string) => {
+      await copyToClipboard(content);
+      showToast('Copied', 'info');
+      setActiveMsgMenu(null);
+    },
+    [showToast]
+  );
+
+  const handleSaveMediaAction = useCallback(
+    async (msg: GroupMessage) => {
+      if (!msg.media_url) return;
+      setActiveMsgMenu(null);
+      showToast('Saving...', 'info');
+      try {
+        await fastSaveMedia(msg.media_url, msg.file_name || 'letchat_group_media');
+        showToast('Saved media file', 'success');
+      } catch {
+        showToast('Download started', 'info');
+      }
+    },
+    [showToast]
+  );
+
+  const handleDeleteForMeAction = useCallback(
+    (msgId: string) => {
+      if (!profile?.id) return;
+      const nextPrefs = markDeletedForMe(profile.id, msgId);
+      setChatPrefs(nextPrefs);
+      setActiveMsgMenu(null);
+    },
+    [profile?.id]
+  );
+
+  const toggleReactionRef = useRef(toggleReaction);
+  toggleReactionRef.current = toggleReaction;
+  const handleToggleReactionStable = useCallback((msg: GroupMessage, emoji: string) => {
+    toggleReactionRef.current(msg, emoji);
+  }, []);
+
+  const deleteMessageRef = useRef(deleteMessage);
+  deleteMessageRef.current = deleteMessage;
+  const handleDeleteEveryoneStable = useCallback((msg: GroupMessage) => {
+    deleteMessageRef.current(msg);
+  }, []);
+
   const existingMemberIds = new Set(members.map((m) => m.user_id));
   const addableFriends = friends.filter(
     (f) =>
@@ -727,266 +905,62 @@ export default function GroupChatRoom({
         </div>
       </header>
 
-      {/* Messages Feed */}
+      {/* Messages Feed — windowed + memoized with swipe-to-reply */}
       <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-3">
         {loading ? (
           <p className="text-center text-xs text-zinc-500 py-12">Loading group messages...</p>
-        ) : messages.filter((m) => !chatPrefs.deletedForMeIds[m.id]).length === 0 ? (
+        ) : visibleMessages.length === 0 ? (
           <div className="py-16 text-center space-y-2">
             <Users size={30} className="mx-auto text-[#7C3AED]/60" />
             <p className="text-sm font-bold text-zinc-300">Welcome to {group.name}</p>
             <p className="text-xs text-zinc-500">Say hello or start a group call!</p>
           </div>
         ) : (
-          messages
-            .filter((m) => !chatPrefs.deletedForMeIds[m.id])
-            .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
-            .map((msg) => {
-              const isMine = msg.sender_id === profile?.id;
-              const memberProfile = members.find((m) => m.user_id === msg.sender_id)?.profile;
-              const senderProfile = isMine ? profile : msg.sender || memberProfile;
-              const senderName = senderProfile ? getDisplayName(senderProfile) : 'Member';
-              const parentMsg = msg.reply_to_id
-                ? messages.find((m) => m.id === msg.reply_to_id)
-                : null;
-            const reactionEntries = Object.entries(msg.reactions || {}).filter(
-              ([, users]) => Array.isArray(users) && users.length > 0
-            );
-
-            return (
-              <div
-                key={msg.id}
-                className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
-              >
-                {/* Sender Name + Avatar Above Each Message */}
+          <>
+            {visibleMessages.length > windowedMessages.length && (
+              <div className="flex justify-center py-1">
                 <button
                   type="button"
-                  onClick={() => {
-                    if (senderProfile?.id) openUserProfile(senderProfile, 'details');
-                  }}
-                  className={`flex items-center gap-1.5 mb-1 px-0.5 hover:opacity-90 ${
-                    isMine ? 'flex-row-reverse' : 'flex-row'
-                  }`}
+                  onClick={() => setVisibleLimit((l) => l + 60)}
+                  className="px-3.5 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-white text-xs font-semibold border border-white/15"
                 >
-                  <ProfileAvatar
-                    profile={senderProfile}
-                    fallbackName={senderName}
-                    sizeClass="w-5 h-5 text-[10px]"
-                    roundedClass="rounded-full"
-                    badgeSize={10}
-                  />
-                  <span className="text-[11px] font-bold text-zinc-300 flex items-center gap-1">
-                    <span>{isMine ? 'You' : senderName}</span>
-                    <VerifiedNameBadge
-                      isVerified={senderProfile?.is_verified}
-                      username={senderProfile?.username}
-                      size={11}
-                    />
-                  </span>
+                  Load earlier messages ({visibleMessages.length - windowedMessages.length})
                 </button>
-
-                {/* Message Bubble */}
-                {(msg.type === 'voice' || msg.type === 'audio') && msg.media_url && !msg.deleted_for_everyone ? (
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setActiveMsgMenu(msg);
-                    }}
-                  >
-                    <VoiceNotePlayer
-                      url={msg.media_url}
-                      duration={msg.duration}
-                      isMine={isMine}
-                    />
-                  </div>
-                ) : (
-                <div
-                  onClick={() => setActiveMsgMenu(activeMsgMenu?.id === msg.id ? null : msg)}
-                  className={`max-w-[80%] sm:max-w-[68%] rounded-2xl px-3.5 py-2.5 text-sm border cursor-pointer transition ${
-                    isMine
-                      ? 'bg-gradient-to-br from-[#7C3AED] to-[#6D28D9] text-white border-[#7C3AED]/40 rounded-tr-sm'
-                      : 'bg-[#12121A] text-white border-white/10 rounded-tl-sm'
-                  }`}
-                >
-                  {parentMsg && !msg.deleted_for_everyone && (
-                    <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-black/30 border-l-2 border-[#00E5FF] text-xs opacity-90 truncate max-w-[220px]">
-                      {parentMsg.content || parentMsg.type}
-                    </div>
-                  )}
-
-                  {msg.deleted_for_everyone ? (
-                    <p className="text-xs italic opacity-75">This message was deleted</p>
-                  ) : msg.type === 'image' && msg.media_url ? (
-                    <img
-                      src={msg.media_url}
-                      alt="Group attachment"
-                      className="rounded-xl max-h-72 object-cover"
-                    />
-                  ) : msg.type === 'video' && msg.media_url ? (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setActiveVideoUrl(msg.media_url || null);
-                      }}
-                      className="relative rounded-xl overflow-hidden bg-black block"
-                    >
-                      <video
-                        src={msg.media_url}
-                        className="max-h-64 rounded-xl"
-                        preload="metadata"
-                      />
-                      <span className="absolute inset-0 flex items-center justify-center bg-black/30">
-                        <span className="w-11 h-11 rounded-full bg-white/90 text-black flex items-center justify-center">
-                          <Play size={20} fill="currentColor" />
-                        </span>
-                      </span>
-                    </button>
-                  ) : msg.type === 'document' && msg.media_url ? (
-                    <a
-                      href={msg.media_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      onClick={(e) => e.stopPropagation()}
-                      className="flex items-center gap-2 underline"
-                    >
-                      <FileText size={16} />
-                      <span className="truncate max-w-[180px]">
-                        {msg.file_name || 'Document'}
-                      </span>
-                      <Download size={14} />
-                      <span className="text-[11px] opacity-75">
-                        ({formatBytes(msg.file_size)})
-                      </span>
-                    </a>
-                  ) : msg.type === 'sticker' && msg.media_url ? (
-                    <img
-                      src={msg.media_url}
-                      alt="Sticker"
-                      className="w-28 h-28 object-contain"
-                    />
-                  ) : (
-                    <p className="whitespace-pre-wrap break-words">{msg.content}</p>
-                  )}
-                </div>
-                )}
-
-                {/* Reaction Pills */}
-                {reactionEntries.length > 0 && !msg.deleted_for_everyone && (
-                  <div className="flex flex-wrap gap-1 mt-1">
-                    {reactionEntries.map(([emoji, users]) => (
-                      <button
-                        key={emoji}
-                        type="button"
-                        onClick={() => toggleReaction(msg, emoji)}
-                        className={`px-1.5 py-0.5 rounded-full text-[11px] border ${
-                          profile && users.includes(profile.id)
-                            ? 'bg-[#7C3AED]/30 border-[#00E5FF] text-white'
-                            : 'bg-white/10 border-white/15 text-zinc-200'
-                        }`}
-                      >
-                        {emoji} {users.length}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                <span className="text-[10px] text-zinc-500 mt-0.5 px-1 tabular-nums flex items-center gap-1.5">
-                  <span>
-                    {new Date(msg.created_at).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </span>
-                  {msg.is_edited && !msg.deleted_for_everyone && (
-                    <span className="italic text-[#00E5FF]/85">Edited</span>
-                  )}
-                </span>
-
-                {/* Message Action Popup */}
-                {activeMsgMenu?.id === msg.id && !msg.deleted_for_everyone && (
-                  <div className="mt-1 p-1.5 rounded-2xl bg-[#1A1A26] border border-white/15 flex flex-wrap items-center gap-1 shadow-xl z-10">
-                    {REACTION_EMOJIS.map((em) => (
-                      <button
-                        key={em}
-                        type="button"
-                        onClick={() => toggleReaction(msg, em)}
-                        className="p-1 text-base hover:scale-125 transition"
-                      >
-                        {em}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingMsg(null);
-                        setReplyTo(msg);
-                        setActiveMsgMenu(null);
-                      }}
-                      className="p-1.5 rounded-lg hover:bg-white/10 text-[#00E5FF]"
-                      title="Reply"
-                    >
-                      <Reply size={14} />
-                    </button>
-                    {msg.content && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await copyToClipboard(msg.content);
-                          showToast('Copied', 'info');
-                          setActiveMsgMenu(null);
-                        }}
-                        className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-200"
-                        title="Copy"
-                      >
-                        <Copy size={14} />
-                      </button>
-                    )}
-                    {isMine && msg.type === 'text' && canEditMessageWithinWindow(msg.created_at) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setReplyTo(null);
-                          setEditingMsg(msg);
-                          setText(msg.content || '');
-                          setActiveMsgMenu(null);
-                        }}
-                        className="p-1.5 rounded-lg hover:bg-white/10 text-emerald-400"
-                        title="Edit (15 min)"
-                      >
-                        <Pencil size={14} />
-                      </button>
-                    )}
-                    {profile?.id && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const nextPrefs = markDeletedForMe(profile.id, msg.id);
-                          setChatPrefs(nextPrefs);
-                          setActiveMsgMenu(null);
-                        }}
-                        className="px-2 py-1 rounded-lg hover:bg-white/10 text-[10px] font-bold text-zinc-300"
-                        title="Delete for Me"
-                      >
-                        Del Me
-                      </button>
-                    )}
-                    {(isMine || isAdmin) && (
-                      <button
-                        type="button"
-                        onClick={() => deleteMessage(msg)}
-                        className="p-1.5 rounded-lg hover:bg-white/10 text-red-400"
-                        title="Delete for Everyone"
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    )}
-                  </div>
-                )}
               </div>
-            );
-          })
+            )}
+            {windowedMessages.map((msg) => {
+              const isMine = msg.sender_id === profile?.id;
+              const senderProfile = isMine
+                ? profile
+                : msg.sender || memberProfileMap.get(msg.sender_id);
+              const parentMsg = msg.reply_to_id
+                ? messageById.get(msg.reply_to_id) || null
+                : null;
+              return (
+                <GroupMessageRow
+                  key={msg.id}
+                  msg={msg}
+                  isMine={isMine}
+                  isAdmin={isAdmin}
+                  myId={profile?.id}
+                  senderProfile={senderProfile}
+                  parentMsg={parentMsg}
+                  isMenuOpen={activeMsgMenu?.id === msg.id}
+                  onOpenProfile={handleOpenProfile}
+                  onToggleMenu={handleToggleMsgMenu}
+                  onSwipeReply={handleSwipeReply}
+                  onToggleReaction={handleToggleReactionStable}
+                  onReply={handleReplyAction}
+                  onCopy={handleCopyAction}
+                  onSaveMedia={handleSaveMediaAction}
+                  onEdit={handleEditAction}
+                  onDeleteForMe={handleDeleteForMeAction}
+                  onDeleteEveryone={handleDeleteEveryoneStable}
+                  onOpenVideo={setActiveVideoUrl}
+                />
+              );
+            })}
+          </>
         )}
 
         {typingNames.length > 0 && (
@@ -1483,5 +1457,397 @@ export default function GroupChatRoom({
         />
       )}
     </div>
+  );
+}
+
+interface GroupMessageRowProps {
+  msg: GroupMessage;
+  isMine: boolean;
+  isAdmin: boolean;
+  myId?: string;
+  senderProfile?: Profile | null;
+  parentMsg: GroupMessage | null;
+  isMenuOpen: boolean;
+  onOpenProfile: (p: Profile) => void;
+  onToggleMenu: (m: GroupMessage) => void;
+  onSwipeReply: (m: GroupMessage) => void;
+  onToggleReaction: (m: GroupMessage, emoji: string) => void;
+  onReply: (m: GroupMessage) => void;
+  onCopy: (text: string) => void;
+  onSaveMedia: (m: GroupMessage) => void;
+  onEdit: (m: GroupMessage) => void;
+  onDeleteForMe: (msgId: string) => void;
+  onDeleteEveryone: (m: GroupMessage) => void;
+  onOpenVideo: (url: string) => void;
+}
+
+const GroupMessageRow = React.memo(function GroupMessageRow({
+  msg,
+  isMine,
+  isAdmin,
+  myId,
+  senderProfile,
+  parentMsg,
+  isMenuOpen,
+  onOpenProfile,
+  onToggleMenu,
+  onSwipeReply,
+  onToggleReaction,
+  onReply,
+  onCopy,
+  onSaveMedia,
+  onEdit,
+  onDeleteForMe,
+  onDeleteEveryone,
+  onOpenVideo,
+}: GroupMessageRowProps) {
+  const [swipeX, setSwipeX] = useState(0);
+  const swipeStateRef = useRef<{
+    startX: number;
+    startY: number;
+    tracking: boolean;
+    horizontalLocked: boolean;
+    triggered: boolean;
+  } | null>(null);
+
+  const senderName = senderProfile ? getDisplayName(senderProfile) : 'Member';
+  const reactionEntries = Object.entries(msg.reactions || {}).filter(
+    ([, users]) => Array.isArray(users) && users.length > 0
+  );
+
+  const startSwipe = (x: number, y: number) => {
+    if (msg.deleted_for_everyone) return;
+    swipeStateRef.current = {
+      startX: x,
+      startY: y,
+      tracking: true,
+      horizontalLocked: false,
+      triggered: false,
+    };
+  };
+
+  const moveSwipe = (x: number, y: number) => {
+    const st = swipeStateRef.current;
+    if (!st || !st.tracking) return;
+    const dx = x - st.startX;
+    const dy = y - st.startY;
+    if (!st.horizontalLocked) {
+      if (Math.abs(dy) > 14 && Math.abs(dy) >= Math.abs(dx)) {
+        st.tracking = false;
+        setSwipeX(0);
+        return;
+      }
+      if (dx > 12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+        st.horizontalLocked = true;
+      } else {
+        return;
+      }
+    }
+    const clamped = Math.max(0, Math.min(72, dx));
+    setSwipeX(clamped);
+    if (clamped >= 44 && !st.triggered) {
+      st.triggered = true;
+      try {
+        navigator.vibrate?.(10);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const endSwipe = () => {
+    const st = swipeStateRef.current;
+    swipeStateRef.current = null;
+    if (st?.horizontalLocked && (swipeX >= 44 || st.triggered)) {
+      onSwipeReply(msg);
+    }
+    setSwipeX(0);
+  };
+
+  return (
+    <div
+      className="relative overflow-hidden"
+      style={{ contentVisibility: 'auto', containIntrinsicSize: '84px' }}
+    >
+      {swipeX > 6 && (
+        <div
+          className="absolute left-1 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full flex items-center justify-center bg-[#7C3AED]/85 text-white shadow-md pointer-events-none"
+          style={{
+            opacity: Math.min(1, swipeX / 42),
+            transform: `translateY(-50%) scale(${swipeX >= 44 ? 1.1 : 0.85})`,
+          }}
+        >
+          <Reply size={14} />
+        </div>
+      )}
+
+      <div
+        style={{
+          transform: swipeX > 0 ? `translate3d(${swipeX}px, 0, 0)` : undefined,
+          transition: swipeX === 0 ? 'transform 160ms ease-out' : 'none',
+        }}
+        onTouchStart={(e) => {
+          const t = e.touches[0];
+          if (t) startSwipe(t.clientX, t.clientY);
+        }}
+        onTouchMove={(e) => {
+          const t = e.touches[0];
+          if (t) moveSwipe(t.clientX, t.clientY);
+        }}
+        onTouchEnd={endSwipe}
+        onTouchCancel={endSwipe}
+        onMouseDown={(e) => startSwipe(e.clientX, e.clientY)}
+        onMouseMove={(e) => {
+          if (swipeStateRef.current?.tracking) moveSwipe(e.clientX, e.clientY);
+        }}
+        onMouseUp={endSwipe}
+        onMouseLeave={() => {
+          if (swipeStateRef.current) endSwipe();
+        }}
+        className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+      >
+        {/* Sender Name + Avatar Above Each Message */}
+        <button
+          type="button"
+          onClick={() => {
+            if (senderProfile?.id) onOpenProfile(senderProfile);
+          }}
+          className={`flex items-center gap-1.5 mb-1 px-0.5 hover:opacity-90 ${
+            isMine ? 'flex-row-reverse' : 'flex-row'
+          }`}
+        >
+          <ProfileAvatar
+            profile={senderProfile}
+            fallbackName={senderName}
+            sizeClass="w-5 h-5 text-[10px]"
+            roundedClass="rounded-full"
+            badgeSize={10}
+          />
+          <span className="text-[11px] font-bold text-zinc-300 flex items-center gap-1">
+            <span>{isMine ? 'You' : senderName}</span>
+            <VerifiedNameBadge
+              isVerified={senderProfile?.is_verified}
+              username={senderProfile?.username}
+              size={11}
+            />
+          </span>
+        </button>
+
+        {/* Message Bubble */}
+        {(msg.type === 'voice' || msg.type === 'audio') &&
+        msg.media_url &&
+        !msg.deleted_for_everyone ? (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              onToggleMenu(msg);
+            }}
+          >
+            <VoiceNotePlayer url={msg.media_url} duration={msg.duration} isMine={isMine} />
+          </div>
+        ) : (
+          <div
+            onClick={() => onToggleMenu(msg)}
+            className={`max-w-[80%] sm:max-w-[68%] rounded-2xl px-3.5 py-2.5 text-sm border cursor-pointer transition ${
+              isMine
+                ? 'bg-gradient-to-br from-[#7C3AED] to-[#6D28D9] text-white border-[#7C3AED]/40 rounded-tr-sm'
+                : 'bg-[#12121A] text-white border-white/10 rounded-tl-sm'
+            }`}
+          >
+            {parentMsg && !msg.deleted_for_everyone && (
+              <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-black/30 border-l-2 border-[#00E5FF] text-xs opacity-90 truncate max-w-[220px]">
+                {parentMsg.content || parentMsg.type}
+              </div>
+            )}
+
+            {msg.deleted_for_everyone ? (
+              <p className="text-xs italic opacity-75">This message was deleted</p>
+            ) : msg.type === 'image' && msg.media_url ? (
+              <img
+                src={msg.media_url}
+                alt="Group attachment"
+                loading="lazy"
+                decoding="async"
+                className="rounded-xl max-h-72 object-cover"
+              />
+            ) : msg.type === 'video' && msg.media_url ? (
+              <GroupVideoBubble url={msg.media_url} onOpen={() => onOpenVideo(msg.media_url!)} />
+            ) : msg.type === 'document' && msg.media_url ? (
+              <a
+                href={msg.media_url}
+                target="_blank"
+                rel="noreferrer"
+                onClick={(e) => e.stopPropagation()}
+                className="flex items-center gap-2 underline"
+              >
+                <FileText size={16} />
+                <span className="truncate max-w-[180px]">{msg.file_name || 'Document'}</span>
+                <Download size={14} />
+                <span className="text-[11px] opacity-75">({formatBytes(msg.file_size)})</span>
+              </a>
+            ) : msg.type === 'sticker' && msg.media_url ? (
+              <img
+                src={msg.media_url}
+                alt="Sticker"
+                loading="lazy"
+                decoding="async"
+                className="w-28 h-28 object-contain"
+              />
+            ) : (
+              <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+            )}
+          </div>
+        )}
+
+        {/* Reaction Pills */}
+        {reactionEntries.length > 0 && !msg.deleted_for_everyone && (
+          <div className="flex flex-wrap gap-1 mt-1">
+            {reactionEntries.map(([emoji, users]) => (
+              <button
+                key={emoji}
+                type="button"
+                onClick={() => onToggleReaction(msg, emoji)}
+                className={`px-1.5 py-0.5 rounded-full text-[11px] border ${
+                  myId && users.includes(myId)
+                    ? 'bg-[#7C3AED]/30 border-[#00E5FF] text-white'
+                    : 'bg-white/10 border-white/15 text-zinc-200'
+                }`}
+              >
+                {emoji} {users.length}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <span className="text-[10px] text-zinc-500 mt-0.5 px-1 tabular-nums flex items-center gap-1.5">
+          <span>
+            {new Date(msg.created_at).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            })}
+          </span>
+          {msg.is_edited && !msg.deleted_for_everyone && (
+            <span className="italic text-[#00E5FF]/85">Edited</span>
+          )}
+        </span>
+
+        {/* Message Action Popup */}
+        {isMenuOpen && !msg.deleted_for_everyone && (
+          <div className="mt-1 p-1.5 rounded-2xl bg-[#1A1A26] border border-white/15 flex flex-wrap items-center gap-1 shadow-xl z-10">
+            {REACTION_EMOJIS.map((em) => (
+              <button
+                key={em}
+                type="button"
+                onClick={() => onToggleReaction(msg, em)}
+                className="p-1 text-base hover:scale-125 transition"
+              >
+                {em}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => onReply(msg)}
+              className="p-1.5 rounded-lg hover:bg-white/10 text-[#00E5FF]"
+              title="Reply"
+            >
+              <Reply size={14} />
+            </button>
+            {msg.content && (
+              <button
+                type="button"
+                onClick={() => onCopy(msg.content)}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-200"
+                title="Copy"
+              >
+                <Copy size={14} />
+              </button>
+            )}
+            {msg.media_url && (
+              <button
+                type="button"
+                onClick={() => onSaveMedia(msg)}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-200"
+                title="Save media"
+              >
+                <Download size={14} />
+              </button>
+            )}
+            {isMine && msg.type === 'text' && canEditMessageWithinWindow(msg.created_at) && (
+              <button
+                type="button"
+                onClick={() => onEdit(msg)}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-emerald-400"
+                title="Edit (15 min)"
+              >
+                <Pencil size={14} />
+              </button>
+            )}
+            {myId && (
+              <button
+                type="button"
+                onClick={() => onDeleteForMe(msg.id)}
+                className="px-2 py-1 rounded-lg hover:bg-white/10 text-[10px] font-bold text-zinc-300"
+                title="Delete for Me"
+              >
+                Del Me
+              </button>
+            )}
+            {(isMine || isAdmin) && (
+              <button
+                type="button"
+                onClick={() => onDeleteEveryone(msg)}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-red-400"
+                title="Delete for Everyone"
+              >
+                <Trash2 size={14} />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+function GroupVideoBubble({ url, onOpen }: { url: string; onOpen: () => void }) {
+  const [inView, setInView] = useState(false);
+  const boxRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => setInView(entries.some((e) => e.isIntersecting)),
+      { rootMargin: '250px' }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  return (
+    <button
+      ref={boxRef}
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpen();
+      }}
+      className="relative rounded-xl overflow-hidden bg-black block min-w-[180px] min-h-[112px]"
+    >
+      {inView ? (
+        <video src={url} className="max-h-64 rounded-xl" preload="metadata" muted playsInline />
+      ) : (
+        <div className="w-48 h-32 bg-black" />
+      )}
+      <span className="absolute inset-0 flex items-center justify-center bg-black/30">
+        <span className="w-11 h-11 rounded-full bg-white/90 text-black flex items-center justify-center">
+          <Play size={20} fill="currentColor" />
+        </span>
+      </span>
+    </button>
   );
 }

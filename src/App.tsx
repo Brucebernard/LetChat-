@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { MessageCircle, Compass, Users, Phone, User } from 'lucide-react';
+import { Bell, MessageCircle, Compass, Users, Phone, User, X } from 'lucide-react';
 import { useAuth } from './context/AuthContext';
+import type { AppNotificationRecord } from './utils/originalSoundService';
 import { useToast } from './context/ToastContext';
 import { supabase } from './supabaseClient';
 import LetChatLogo from './components/LetChatLogo';
@@ -51,6 +52,8 @@ export default function App() {
   const [activeCall, setActiveCall] = useState<CallSession | null>(null);
   const [incomingGroupCall, setIncomingGroupCall] = useState<IncomingGroupCallState | null>(null);
   const [pendingChatPeer, setPendingChatPeer] = useState<Profile | null>(null);
+  const [notifications, setNotifications] = useState<AppNotificationRecord[]>([]);
+  const [showNotifications, setShowNotifications] = useState(false);
 
   const groupIdsRef = useRef<Set<string>>(new Set());
   const senderNameCacheRef = useRef<Record<string, string>>({});
@@ -171,8 +174,9 @@ export default function App() {
                 }
               }
             }
-            setCachedProfiles(normalized.map((m) => m.author).filter((a): a is Profile => Boolean(a)));
-            setCachedMoments(normalized);
+            const orderedNormalized = normalized.reverse();
+            setCachedProfiles(orderedNormalized.map((m) => m.author).filter((a): a is Profile => Boolean(a)));
+            setCachedMoments(orderedNormalized);
           })(),
           fetchNewsByCategory('All', session?.access_token),
           fetchNewsByCategory('Football', session?.access_token),
@@ -298,6 +302,48 @@ export default function App() {
       supabase.removeChannel(msgSub);
     };
   }, [profile?.id]);
+
+  // Listen for real-time notifications (e.g. when someone uses your Original Sound)
+  useEffect(() => {
+    if (!profile?.id) return;
+    let cancelled = false;
+
+    supabase
+      .from('notifications')
+      .select('*')
+      .eq('user_id', profile.id)
+      .order('created_at', { ascending: false })
+      .limit(20)
+      .then(({ data }) => {
+        if (!cancelled && Array.isArray(data)) {
+          setNotifications(data as AppNotificationRecord[]);
+        }
+      });
+
+    const notifSub = supabase
+      .channel(`user-notifications-${profile.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'notifications',
+          filter: `user_id=eq.${profile.id}`,
+        },
+        ({ new: rawRow }) => {
+          const item = rawRow as AppNotificationRecord;
+          if (!item?.id) return;
+          setNotifications((prev) => [item, ...prev.filter((n) => n.id !== item.id)].slice(0, 30));
+          showToast(item.message || item.title || 'New notification', 'info');
+        }
+      )
+      .subscribe();
+
+    return () => {
+      cancelled = true;
+      supabase.removeChannel(notifSub);
+    };
+  }, [profile?.id, showToast]);
 
   // Listen for incoming 1-to-1 WebRTC calls via Supabase Realtime `calls` table
   useEffect(() => {
@@ -493,7 +539,78 @@ export default function App() {
                   FLOW
                 </span>
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextOpen = !showNotifications;
+                  setShowNotifications(nextOpen);
+                  if (nextOpen && profile?.id) {
+                    const unreadIds = notifications.filter((n) => !n.is_read).map((n) => n.id);
+                    if (unreadIds.length > 0) {
+                      setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
+                      supabase
+                        .from('notifications')
+                        .update({ is_read: true })
+                        .in('id', unreadIds)
+                        .then(() => {});
+                    }
+                  }
+                }}
+                className="relative w-9 h-9 rounded-full bg-white/[0.06] hover:bg-white/10 border border-white/10 flex items-center justify-center text-zinc-200"
+                aria-label="Notifications"
+                title="Notifications"
+              >
+                <Bell size={17} />
+                {notifications.some((n) => !n.is_read) && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[#FE2C55] text-[10px] font-extrabold text-white flex items-center justify-center">
+                    {notifications.filter((n) => !n.is_read).length}
+                  </span>
+                )}
+              </button>
             </header>
+          )}
+
+          {showNotifications && (
+            <div
+              className="fixed inset-0 z-[65] bg-black/60 backdrop-blur-sm flex items-start justify-end p-3 pt-16"
+              onClick={() => setShowNotifications(false)}
+            >
+              <div
+                className="w-full max-w-sm max-h-[70vh] rounded-3xl bg-[#12121A] border border-white/15 shadow-2xl overflow-hidden flex flex-col"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
+                  <span className="font-extrabold text-sm">Notifications</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowNotifications(false)}
+                    className="w-7 h-7 rounded-full bg-white/10 flex items-center justify-center"
+                    aria-label="Close notifications"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+                <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+                  {notifications.length === 0 ? (
+                    <p className="text-xs text-zinc-400 text-center py-8">
+                      No notifications yet.
+                    </p>
+                  ) : (
+                    notifications.map((n) => (
+                      <div
+                        key={n.id}
+                        className="p-3 rounded-2xl bg-white/[0.04] border border-white/10 space-y-0.5"
+                      >
+                        <p className="text-xs font-bold text-white">{n.message || n.title}</p>
+                        <p className="text-[10px] text-zinc-400">
+                          {new Date(n.created_at).toLocaleString()}
+                        </p>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
           )}
 
           {/* Main Content */}

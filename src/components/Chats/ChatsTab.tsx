@@ -7,7 +7,6 @@ import {
   MessageSquare,
   QrCode,
   Keyboard,
-  Sparkles,
   Pin,
   PinOff,
   VolumeX,
@@ -19,6 +18,7 @@ import {
   ChevronDown,
   ChevronUp,
   User,
+  MoreVertical,
 } from 'lucide-react';
 import { supabase } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
@@ -27,7 +27,7 @@ import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useUserProfile } from '../../context/UserProfileContext';
 import ChatRoom from './ChatRoom';
 import FriendsModal, { FriendsModalView } from '../Friends/FriendsModal';
-import FlowAiChatModal from '../AI/FlowAiChatModal';
+import ChatSettingsModal from '../Modals/ChatSettingsModal';
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
 import {
   fetchRecentUserMessages,
@@ -85,7 +85,7 @@ export default function ChatsTab({
   const [search, setSearch] = useState('');
   const [activeChat, setActiveChat] = useState<ChatItem | null>(null);
   const [selectedReceiverId, setSelectedReceiverId] = useState<string | null>(null);
-  const [showFlowAi, setShowFlowAi] = useState(false);
+  const [showChatSettings, setShowChatSettings] = useState(false);
 
   const [friendsModalOpen, setFriendsModalOpen] = useState(false);
   const [friendsModalView, setFriendsModalView] = useState<FriendsModalView>('friends');
@@ -594,20 +594,6 @@ export default function ChatsTab({
           </button>
         </div>
 
-        {/* Small Circle Flow AI Icon Button (Next to Search) */}
-        <button
-          type="button"
-          onClick={() => setShowFlowAi(true)}
-          className="relative w-10 h-10 rounded-full bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] text-white flex items-center justify-center shrink-0 shadow-md shadow-[#7C3AED]/30 hover:scale-105 transition"
-          title="Flow AI"
-          aria-label="Open Flow AI"
-        >
-          <Sparkles size={16} />
-          <span className="absolute -bottom-1 px-1 rounded-full bg-[#0A0A0A] border border-[#00E5FF]/50 text-[8px] font-extrabold text-[#00E5FF] leading-tight">
-            AI
-          </span>
-        </button>
-
         <button
           type="button"
           onClick={() => {
@@ -636,6 +622,17 @@ export default function ChatsTab({
               {incomingReqCount}
             </span>
           )}
+        </button>
+
+        {/* Three-dot Chat & App Settings Button */}
+        <button
+          type="button"
+          onClick={() => setShowChatSettings(true)}
+          className="min-h-[42px] min-w-[38px] flex items-center justify-center rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/10 text-zinc-200 shrink-0"
+          title="Chat & App Settings"
+          aria-label="Chat Settings"
+        >
+          <MoreVertical size={18} />
         </button>
       </div>
 
@@ -969,11 +966,10 @@ export default function ChatsTab({
         onStartCall={onStartCall}
       />
 
-      {/* Standalone @FLOW AI Chat Modal */}
-      <FlowAiChatModal
-        open={showFlowAi}
-        mode="standalone"
-        onClose={() => setShowFlowAi(false)}
+      {/* Three-Dot Chat & App Settings Modal */}
+      <ChatSettingsModal
+        open={showChatSettings}
+        onClose={() => setShowChatSettings(false)}
       />
     </div>
   );

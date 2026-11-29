@@ -26,6 +26,7 @@ import {
   Keyboard,
   Scissors,
 } from 'lucide-react';
+import MusicPickerSheet, { MusicTrack } from './MusicPickerSheet';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
@@ -33,7 +34,7 @@ import { useToast } from '../../context/ToastContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
 import {
   compressImage,
-  compressVideoTo720p,
+  compressVideoForNetwork,
   formatDuration,
   formatEta,
   getVideoMetadata,
@@ -42,6 +43,11 @@ import {
 import { getUsernameHandle } from '../../utils/appCache';
 import { VerifiedNameBadge } from '../Common/VerifiedBadge';
 import { MomentDraft, MomentItem, MomentVisibility } from '../../types';
+import {
+  createOriginalSound,
+  detectVideoHasAudio,
+  useOriginalSound,
+} from '../../utils/originalSoundService';
 
 const MAX_VIDEO_SECONDS = 900; // 15 minutes
 const RECORD_PRESETS = [
@@ -104,6 +110,7 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 
 interface CreateMomentModalProps {
   initialDraft?: MomentDraft | null;
+  initialSound?: MusicTrack | null;
   onClose: () => void;
   onPublished: (moment: MomentItem) => void;
   onDraftSaved: () => void;
@@ -111,23 +118,33 @@ interface CreateMomentModalProps {
 
 export function CreateMomentModal({
   initialDraft = null,
+  initialSound = null,
   onClose,
   onPublished,
   onDraftSaved,
 }: CreateMomentModalProps) {
   const { profile } = useAuth();
-  const { lowDataMode } = useSettings();
+  const { lowDataMode, isSlowNetwork } = useSettings();
   const { showToast } = useToast();
   const { openKeyboard } = useFlowKeyboard();
 
   const [mode, setMode] = useState<'camera' | 'upload'>('upload');
   const [caption, setCaption] = useState(initialDraft?.caption || '');
   const [hashtagsText, setHashtagsText] = useState(initialDraft?.hashtagsText || '');
-  const [musicName, setMusicName] = useState(initialDraft?.musicName || 'Original Sound');
+  const [musicName, setMusicName] = useState(
+    initialSound
+      ? (initialSound.isOriginalSound
+          ? initialSound.title
+          : `${initialSound.title} — ${initialSound.artist}`
+        ).slice(0, 80)
+      : initialDraft?.musicName || 'Original Sound'
+  );
   const [visibility, setVisibility] = useState<MomentVisibility>(
     initialDraft?.visibility || 'everyone'
   );
   const [category, setCategory] = useState(initialDraft?.category || 'General');
+  const [showMusicSheet, setShowMusicSheet] = useState(false);
+  const [selectedTrack, setSelectedTrack] = useState<MusicTrack | null>(initialSound);
 
   const [mediaFile, setMediaFile] = useState<File | null>(() => {
     if (initialDraft?.mediaDataUrl && initialDraft.fileName) {
@@ -317,7 +334,7 @@ export function CreateMomentModal({
       setMediaDuration(meta.duration || 0);
       setPreviewUrl(URL.createObjectURL(file));
     } else if (file.type.startsWith('image/')) {
-      const compressed = await compressImage(file, lowDataMode);
+      const compressed = await compressImage(file, { lowDataMode, isSlowNetwork });
       setMediaFile(compressed);
       setMediaType('image');
       setMediaDuration(0);
@@ -420,9 +437,19 @@ export function CreateMomentModal({
     try {
       let uploadedUrl: string | null = null;
       let fileToUpload = mediaFile;
-      if (fileToUpload && mediaType === 'video' && fileToUpload.size > 5 * 1024 * 1024) {
+      const videoHasAudio =
+        fileToUpload && mediaType === 'video' && !selectedTrack
+          ? await detectVideoHasAudio(fileToUpload)
+          : true;
+
+      const slowThreshold = lowDataMode || isSlowNetwork ? 1.8 * 1024 * 1024 : 5 * 1024 * 1024;
+      if (fileToUpload && mediaType === 'video' && fileToUpload.size > slowThreshold) {
         setCompressPct(1);
-        fileToUpload = await compressVideoTo720p(fileToUpload, (pct) => setCompressPct(pct));
+        fileToUpload = await compressVideoForNetwork(
+          fileToUpload,
+          { lowDataMode, isSlowNetwork },
+          (pct) => setCompressPct(pct)
+        );
         setCompressPct(null);
       }
 
@@ -444,6 +471,9 @@ export function CreateMomentModal({
 
       const tags = parseHashtags(hashtagsText);
       const cleanCaption = caption.trim();
+      const resolvedMusicName =
+        musicName.trim() ||
+        (profile.username ? `Original Sound - @${profile.username}` : 'Original Sound');
       const fullPayload = {
         user_id: profile.id,
         caption: cleanCaption,
@@ -453,7 +483,9 @@ export function CreateMomentModal({
         image_url: mediaType === 'image' ? uploadedUrl : null,
         category,
         hashtags: tags,
-        music_name: musicName.trim() || 'Original Sound',
+        music_name: resolvedMusicName,
+        sound_id: selectedTrack?.soundId || null,
+        audio_url: selectedTrack?.previewUrl || null,
         visibility,
         duration: mediaDuration || 0,
         likes_count: 0,
@@ -478,6 +510,7 @@ export function CreateMomentModal({
               video_url: mediaType === 'video' ? uploadedUrl : null,
               image_url: mediaType === 'image' ? uploadedUrl : null,
               category,
+              music_name: resolvedMusicName,
               likes_count: 0,
             }
           : fullPayload;
@@ -520,8 +553,45 @@ export function CreateMomentModal({
       }
 
       const publishedRow = data as unknown as MomentItem;
+      let createdSoundId = publishedRow.sound_id || selectedTrack?.soundId || null;
+      let createdAudioUrl = publishedRow.audio_url || selectedTrack?.previewUrl || null;
+      let finalMusicName = publishedRow.music_name || resolvedMusicName;
+
+      if (selectedTrack?.soundId) {
+        useOriginalSound(supabase, selectedTrack.soundId, publishedRow.id, {
+          id: profile.id,
+          username: profile.username,
+        }).catch(() => {});
+      } else if (mediaType === 'video' && uploadedUrl && !selectedTrack) {
+        const extracted = await createOriginalSound(supabase, {
+          videoUrl: uploadedUrl,
+          userId: profile.id,
+          username: profile.username,
+          momentId: publishedRow.id,
+          coverUrl: profile.avatar_url || null,
+          isMuted: !videoHasAudio,
+        }).catch(() => null);
+        if (extracted) {
+          createdSoundId = extracted.id;
+          createdAudioUrl = extracted.audio_url;
+          finalMusicName = extracted.title || finalMusicName;
+          supabase
+            .from('moments')
+            .update({
+              sound_id: extracted.id,
+              audio_url: extracted.audio_url,
+              music_name: finalMusicName,
+            })
+            .eq('id', publishedRow.id)
+            .then(() => {});
+        }
+      }
+
       const hydratedMoment: MomentItem = {
         ...publishedRow,
+        sound_id: createdSoundId,
+        audio_url: createdAudioUrl,
+        music_name: finalMusicName,
         author: publishedRow.author || profile,
       };
 
@@ -759,6 +829,13 @@ export function CreateMomentModal({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
+                  onClick={() => setShowMusicSheet(true)}
+                  className="px-2.5 py-1 rounded-lg bg-[#FE2C55]/20 hover:bg-[#FE2C55]/35 border border-[#FE2C55]/45 text-[11px] font-bold text-white flex items-center gap-1"
+                >
+                  <Music2 size={12} className="text-[#FE2C55]" /> Add music
+                </button>
+                <button
+                  type="button"
                   onClick={() =>
                     openKeyboard({
                       id: 'moment-caption',
@@ -821,31 +898,83 @@ export function CreateMomentModal({
                 <label className="text-xs font-bold text-zinc-300 flex items-center gap-1">
                   <Music2 size={12} className="text-[#00E5FF]" /> Music / Sound Name
                 </label>
-                <button
-                  type="button"
-                  onClick={() =>
-                    openKeyboard({
-                      id: 'moment-music',
-                      label: 'Music / Sound Name',
-                      placeholder: 'Original Sound',
-                      text: musicName,
-                      onChange: (next) => setMusicName(next.slice(0, 80)),
-                    })
-                  }
-                  className="text-[11px] text-[#00E5FF] flex items-center gap-1"
-                  title="FLOW Keyboard"
-                >
-                  <Keyboard size={12} />
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowMusicSheet(true)}
+                    className="text-[11px] font-bold text-[#FE2C55] hover:underline"
+                  >
+                    + Add music
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openKeyboard({
+                        id: 'moment-music',
+                        label: 'Music / Sound Name',
+                        placeholder: 'Original Sound',
+                        text: musicName,
+                        onChange: (next) => setMusicName(next.slice(0, 80)),
+                      })
+                    }
+                    className="text-[11px] text-[#00E5FF] flex items-center gap-1"
+                    title="FLOW Keyboard"
+                  >
+                    <Keyboard size={12} />
+                  </button>
+                </div>
               </div>
-              <input
-                type="text"
-                maxLength={80}
-                value={musicName}
-                onChange={(e) => setMusicName(e.target.value)}
-                placeholder="Original Sound"
-                className="w-full px-3.5 min-h-[42px] rounded-2xl bg-white/[0.06] border border-white/10 text-sm text-white outline-none focus:border-[#00E5FF]"
-              />
+
+              {selectedTrack ? (
+                <div className="flex items-center gap-2.5 px-3 py-2 rounded-2xl bg-[#FE2C55]/15 border border-[#FE2C55]/45">
+                  {selectedTrack.cover ? (
+                    <img
+                      src={selectedTrack.cover}
+                      alt={selectedTrack.title}
+                      className="w-9 h-9 rounded-lg object-cover shrink-0"
+                    />
+                  ) : (
+                    <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] flex items-center justify-center shrink-0">
+                      <Music2 size={16} className="text-white" />
+                    </div>
+                  )}
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-extrabold text-white truncate">
+                      {selectedTrack.isOriginalSound
+                        ? selectedTrack.title
+                        : `${selectedTrack.title} — ${selectedTrack.artist}`}
+                    </p>
+                    <p className="text-[10px] text-zinc-300 truncate">{selectedTrack.category}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowMusicSheet(true)}
+                    className="px-2 py-1 rounded-lg bg-white/10 text-[10px] font-bold text-white"
+                  >
+                    Change
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedTrack(null);
+                      setMusicName('Original Sound');
+                    }}
+                    className="p-1 text-zinc-300 hover:text-white"
+                    aria-label="Remove music"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              ) : (
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={musicName}
+                  onChange={(e) => setMusicName(e.target.value)}
+                  placeholder="Original Sound"
+                  className="w-full px-3.5 min-h-[42px] rounded-2xl bg-white/[0.06] border border-white/10 text-sm text-white outline-none focus:border-[#00E5FF]"
+                />
+              )}
             </div>
           </div>
 
@@ -1022,6 +1151,21 @@ export function CreateMomentModal({
           </div>
         </div>
       )}
+
+      <MusicPickerSheet
+        open={showMusicSheet}
+        selectedTrackId={selectedTrack?.id}
+        onClose={() => setShowMusicSheet(false)}
+        onUseTrack={(track) => {
+          setSelectedTrack(track);
+          setMusicName(
+            (track.isOriginalSound
+              ? track.title
+              : `${track.title} — ${track.artist}`
+            ).slice(0, 80)
+          );
+        }}
+      />
     </div>
   );
 }

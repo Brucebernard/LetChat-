@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Session, User } from '@supabase/supabase-js';
 import { supabase, verifyRequiredTables, uploadWithProgress } from '../supabaseClient';
 import { Profile } from '../types';
@@ -23,6 +23,7 @@ interface AuthContextValue {
     avatarFile?: File | null;
   }) => Promise<{ needsEmailVerification: boolean; profile: Profile | null }>;
   signInWithEmail: (params: { email: string; password: string }) => Promise<Profile | null>;
+  verifyEmailOtp: (email: string, token: string) => Promise<Profile | null>;
   resendVerificationEmail: (email: string) => Promise<void>;
   completeProfileSetup: (params: {
     fullName: string;
@@ -94,6 +95,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [needsProfileSetup, setNeedsProfileSetup] = useState<boolean>(false);
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
   const [missingTables, setMissingTables] = useState<string[]>([]);
+  const pendingAvatarFileRef = useRef<File | null>(null);
+  const pendingSignupMetaRef = useRef<{
+    username: string;
+    fullName: string;
+    phone?: string;
+  } | null>(null);
 
   const checkSchema = async () => {
     const missing = await verifyRequiredTables();
@@ -376,33 +383,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       throw new Error('Unable to create account. Please try again.');
     }
 
-    // If Supabase requires email confirmation before issuing a session
-    if (!authData.session) {
-      setPendingVerificationEmail(cleanEmail);
-      return { needsEmailVerification: true, profile: null };
-    }
-
-    let avatarUrl = '';
-    if (avatarFile) {
-      try {
-        const compressed = await compressImage(avatarFile, true);
-        avatarUrl = await uploadWithProgress(
-          'letchat-media',
-          `avatars/${authData.user.id}_${Date.now()}.jpg`,
-          compressed
-        );
-      } catch {
-        // Avatar upload failure shouldn't block account creation
-      }
-    }
-
-    const loaded = await loadOrSyncUserProfile(authData.user, {
+    // Always require email code verification before approving new email account
+    pendingAvatarFileRef.current = avatarFile ?? null;
+    pendingSignupMetaRef.current = {
       username: cleanUsername,
       fullName: cleanName,
       phone: cleanPhone || undefined,
-      avatar_url: avatarUrl,
-    });
-    return { needsEmailVerification: false, profile: loaded };
+    };
+
+    if (authData.session) {
+      // If Supabase project has auto-confirm enabled, pause login and send an explicit email OTP code
+      await supabase.auth.signOut();
+      setSession(null);
+      setProfile(null);
+      await supabase.auth.signInWithOtp({
+        email: cleanEmail,
+        options: {
+          shouldCreateUser: false,
+          emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+        },
+      });
+    }
+
+    setPendingVerificationEmail(cleanEmail);
+    return { needsEmailVerification: true, profile: null };
   };
 
   const signInWithEmail = async ({
@@ -429,11 +433,75 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (error) {
       if (error.message?.toLowerCase().includes('email not confirmed')) {
         setPendingVerificationEmail(cleanEmail);
-        throw new Error('Please verify your email address before logging in.');
+        throw new Error('Please verify your email with the code sent to your inbox.');
       }
       throw error;
     }
     const loaded = await loadOrSyncUserProfile(data.user);
+    return loaded;
+  };
+
+  const verifyEmailOtp = async (email: string, token: string): Promise<Profile | null> => {
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanToken = token.trim().replace(/\s+/g, '');
+    if (!cleanEmail) throw new Error('Email address is required.');
+    if (cleanToken.length < 4) {
+      throw new Error('Enter the verification code sent to your email.');
+    }
+
+    let authResult = await supabase.auth.verifyOtp({
+      email: cleanEmail,
+      token: cleanToken,
+      type: 'signup',
+    });
+
+    if (authResult.error) {
+      authResult = await supabase.auth.verifyOtp({
+        email: cleanEmail,
+        token: cleanToken,
+        type: 'email',
+      });
+    }
+
+    if (authResult.error || !authResult.data.user) {
+      throw authResult.error || new Error('Invalid or expired verification code.');
+    }
+
+    const verifiedUser = authResult.data.user;
+    setSession(authResult.data.session ?? null);
+    setPendingVerificationEmail(null);
+
+    let avatarUrl = '';
+    const stashedAvatar = pendingAvatarFileRef.current;
+    const stashedMeta = pendingSignupMetaRef.current;
+    pendingAvatarFileRef.current = null;
+    pendingSignupMetaRef.current = null;
+
+    if (stashedAvatar) {
+      try {
+        const compressed = await compressImage(stashedAvatar, true);
+        avatarUrl = await uploadWithProgress(
+          'letchat-media',
+          `avatars/${verifiedUser.id}_${Date.now()}.jpg`,
+          compressed
+        );
+      } catch {
+        // non-fatal avatar upload error
+      }
+    }
+
+    const loaded = await loadOrSyncUserProfile(verifiedUser, {
+      username: stashedMeta?.username,
+      fullName: stashedMeta?.fullName,
+      phone: stashedMeta?.phone,
+      avatar_url: avatarUrl || undefined,
+    });
+
+    if (avatarUrl && loaded && !loaded.avatar_url) {
+      await supabase.from('profiles').update({ avatar_url: avatarUrl }).eq('id', verifiedUser.id);
+      return loadOrSyncUserProfile(verifiedUser);
+    }
+
     return loaded;
   };
 
@@ -447,7 +515,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
       },
     });
-    if (error) throw error;
+    if (error) {
+      // Fallback to OTP email dispatch when user exists / already confirmed
+      const otpRes = await supabase.auth.signInWithOtp({
+        email: cleanEmail,
+        options: { shouldCreateUser: false },
+      });
+      if (otpRes.error) throw otpRes.error;
+    }
   };
 
   const completeProfileSetup = async ({
@@ -576,6 +651,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         verifyPhoneOtp,
         signUpWithEmail,
         signInWithEmail,
+        verifyEmailOtp,
         resendVerificationEmail,
         completeProfileSetup,
         clearPendingVerification,

@@ -8,6 +8,8 @@ import {
   UserPlus,
   Check,
   Music2,
+  Disc3,
+  Pause,
   Play,
   Volume2,
   VolumeX,
@@ -23,6 +25,7 @@ import {
   Keyboard,
   Pin,
   PinOff,
+  Download,
 } from 'lucide-react';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
@@ -31,7 +34,7 @@ import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useUserProfile } from '../../context/UserProfileContext';
 import { useViewportVideoFeed } from '../../hooks/useViewportVideoFeed';
 import { loadFriendshipsAndRequests, normalizeProfileRecord } from '../../utils/friendService';
-import { copyToClipboard, formatDuration } from '../../utils/mediaUtils';
+import { copyToClipboard, fastSaveMedia, formatDuration } from '../../utils/mediaUtils';
 import {
   getCachedMoments,
   getCachedProfile,
@@ -50,6 +53,11 @@ import ReportModal from '../Modals/ReportModal';
 import SearchMomentsView from './SearchMomentsView';
 import NewsMomentsView from './NewsMomentsView';
 import MyMomentsView, { CreateMomentModal } from './MyMomentsView';
+import type { MusicTrack } from './MusicPickerSheet';
+import {
+  deriveFallbackAudioUrl,
+  OriginalSoundRecord,
+} from '../../utils/originalSoundService';
 import {
   GroupItem,
   MomentComment,
@@ -101,6 +109,11 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
   const [showMyMoments, setShowMyMoments] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [editingDraft, setEditingDraft] = useState<MomentDraft | null>(null);
+  const [createInitialSound, setCreateInitialSound] = useState<MusicTrack | null>(null);
+  const [soundSheetMoment, setSoundSheetMoment] = useState<MomentItem | null>(null);
+  const [soundSheetRecord, setSoundSheetRecord] = useState<OriginalSoundRecord | null>(null);
+  const [soundSheetPlaying, setSoundSheetPlaying] = useState(false);
+  const soundSheetAudioRef = useRef<HTMLAudioElement | null>(null);
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
 
   // Comments Drawer
@@ -205,12 +218,14 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
             }
           }
         }
+        // Oldest at top -> newly posted at the bottom (TikTok scroll-down order)
+        const ordered = [...preNormalized].reverse();
         setCachedProfiles(
-          preNormalized.map((m) => m.author).filter((a): a is Profile => Boolean(a))
+          ordered.map((m) => m.author).filter((a): a is Profile => Boolean(a))
         );
 
-        setMoments(preNormalized);
-        setCachedMoments(preNormalized);
+        setMoments(ordered);
+        setCachedMoments(ordered);
       }
       if (likesRes.data) {
         setLikedIds(
@@ -296,7 +311,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
     };
   }, [profile?.id, loadAllMomentsData]);
 
-  // Filter Moments by visibility ('everyone' | 'friends' | 'only_me') and prioritize pinned creators
+  // Filter Moments by visibility ('everyone' | 'friends' | 'only_me'), keep oldest->newest bottom order
   const visibleMoments = useMemo(() => {
     if (!profile?.id) return [];
     const filtered = moments.filter((m) => {
@@ -306,14 +321,15 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
       if (vis === 'friends') return acceptedFriendIds.has(m.user_id);
       return true;
     });
-    if (pinnedAccountIds.length === 0) return filtered;
     return [...filtered].sort((a, b) => {
       const aPin = pinnedAccountIds.indexOf(a.user_id);
       const bPin = pinnedAccountIds.indexOf(b.user_id);
-      if (aPin !== -1 && bPin !== -1) return aPin - bPin;
-      if (aPin !== -1) return -1;
-      if (bPin !== -1) return 1;
-      return 0;
+      if (aPin !== -1 && bPin !== -1 && aPin !== bPin) return aPin - bPin;
+      if (aPin !== -1 && bPin === -1) return -1;
+      if (bPin !== -1 && aPin === -1) return 1;
+      const aTime = a.created_at ? new Date(a.created_at).getTime() : 0;
+      const bTime = b.created_at ? new Date(b.created_at).getTime() : 0;
+      return aTime - bTime;
     });
   }, [moments, profile?.id, acceptedFriendIds, pinnedAccountIds]);
 
@@ -331,9 +347,20 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
     subTab !== 'forYou' ||
     showMyMoments ||
     showCreateModal ||
+    Boolean(soundSheetMoment) ||
     Boolean(commentMoment) ||
     Boolean(shareMoment) ||
     Boolean(reportTarget);
+
+  useEffect(() => {
+    return () => {
+      if (soundSheetAudioRef.current) {
+        soundSheetAudioRef.current.pause();
+        soundSheetAudioRef.current.src = '';
+        soundSheetAudioRef.current = null;
+      }
+    };
+  }, []);
 
   const {
     activeId: activeVideoId,
@@ -361,13 +388,44 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
     return 0;
   }, [activeVideoId, visibleMoments]);
 
-  const handleOpenCreateModal = (draft?: MomentDraft | null) => {
+  const handleOpenCreateModal = (draft?: MomentDraft | null, initialSound?: MusicTrack | null) => {
     if (!isProfileComplete(profile)) {
       showToast('Please set your Full Name and @username in Profile before posting Moments.', 'error');
       return;
     }
     setEditingDraft(draft || null);
+    setCreateInitialSound(initialSound || null);
     setShowCreateModal(true);
+  };
+
+  const closeSoundSheet = () => {
+    if (soundSheetAudioRef.current) {
+      soundSheetAudioRef.current.pause();
+      soundSheetAudioRef.current.src = '';
+      soundSheetAudioRef.current = null;
+    }
+    setSoundSheetPlaying(false);
+    setSoundSheetMoment(null);
+    setSoundSheetRecord(null);
+  };
+
+  const openSoundSheet = async (momentItem: MomentItem) => {
+    closeSoundSheet();
+    setSoundSheetMoment(momentItem);
+    try {
+      let query = supabase.from('original_sounds').select('*');
+      if (momentItem.sound_id) {
+        query = query.eq('id', momentItem.sound_id);
+      } else {
+        query = query.eq('moment_id', momentItem.id);
+      }
+      const { data } = await query.maybeSingle();
+      if (data) {
+        setSoundSheetRecord(data as OriginalSoundRecord);
+      }
+    } catch {
+      // ignore if original_sounds table not yet created
+    }
   };
 
   // Track views_count when a video becomes active
@@ -906,7 +964,8 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                     if (isVideo) registerItemRef(m.id)(el);
                   }}
                   onClick={(e) => handleStageTap(m, e)}
-                  className="snap-start snap-always h-full w-full relative overflow-hidden bg-black select-none cursor-pointer"
+                  style={{ contentVisibility: 'auto', containIntrinsicSize: '100% 100%' }}
+                  className="snap-start snap-always h-full w-full relative overflow-hidden bg-black select-none cursor-pointer [contain:layout_style_paint]"
                 >
                   {/* Video / Photo / Text Background — Lazy load video only for active +/- 1 slide */}
                   {isVideo && mediaUrl ? (
@@ -1235,14 +1294,19 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                     )}
 
                     <div className="flex items-center justify-between gap-2 pt-0.5">
-                      <div className="flex items-center gap-2 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => openSoundSheet(m)}
+                        className="flex items-center gap-2 min-w-0 text-left group"
+                        title="Tap to preview or use this sound"
+                      >
                         <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-[#7C3AED] to-[#00E5FF] flex items-center justify-center animate-spin shrink-0">
                           <Music2 size={12} className="text-white" />
                         </div>
-                        <span className="text-xs font-semibold text-white/95 truncate drop-shadow">
+                        <span className="text-xs font-semibold text-white/95 group-hover:text-[#00E5FF] truncate drop-shadow transition">
                           {m.music_name || 'Original Sound'}
                         </span>
-                      </div>
+                      </button>
 
                       <button
                         type="button"
@@ -1299,9 +1363,11 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
       {showCreateModal && (
         <CreateMomentModal
           initialDraft={editingDraft}
+          initialSound={createInitialSound}
           onClose={() => {
             setShowCreateModal(false);
             setEditingDraft(null);
+            setCreateInitialSound(null);
           }}
           onPublished={(newMoment) => {
             const hydrated: MomentItem = {
@@ -1310,13 +1376,150 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                 ? normalizeProfileRecord(newMoment.author as unknown as Record<string, unknown>)
                 : profile || undefined,
             };
-            setMoments((prev) => [hydrated, ...prev.filter((m) => m.id !== hydrated.id)]);
+            setMoments((prev) => {
+              const next = [...prev.filter((m) => m.id !== hydrated.id), hydrated];
+              setCachedMoments(next);
+              return next;
+            });
             setSubTab('forYou');
           }}
           onDraftSaved={() => {
             loadAllMomentsData();
           }}
         />
+      )}
+
+      {/* Sound Detail / Use This Sound Sheet */}
+      {soundSheetMoment && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center"
+          onClick={closeSoundSheet}
+        >
+          <div
+            className="w-full sm:max-w-md bg-[#12121A] border border-white/15 rounded-t-3xl sm:rounded-3xl p-4 space-y-4 text-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-14 h-14 rounded-2xl overflow-hidden bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] flex items-center justify-center shrink-0">
+                  {soundSheetRecord?.cover_url || soundSheetMoment.author?.avatar_url ? (
+                    <img
+                      src={soundSheetRecord?.cover_url || soundSheetMoment.author?.avatar_url || ''}
+                      alt={soundSheetMoment.music_name || 'Original Sound'}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <Disc3 size={24} className={soundSheetPlaying ? 'animate-spin text-white' : 'text-white'} />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <h4 className="font-extrabold text-sm truncate">
+                    {soundSheetRecord?.title || soundSheetMoment.music_name || 'Original Sound'}
+                  </h4>
+                  <p className="text-xs text-zinc-400 truncate">
+                    {soundSheetMoment.author
+                      ? getUsernameHandle(soundSheetMoment.author) || getDisplayName(soundSheetMoment.author)
+                      : 'Creator Sound'}
+                    {soundSheetRecord ? ` · ${soundSheetRecord.use_count || 0} uses` : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeSoundSheet}
+                className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
+                aria-label="Close sound sheet"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const previewSrc =
+                    soundSheetRecord?.audio_url ||
+                    soundSheetMoment.audio_url ||
+                    (soundSheetMoment.video_url
+                      ? deriveFallbackAudioUrl(soundSheetMoment.video_url)
+                      : '');
+                  if (!previewSrc) {
+                    showToast('No audio preview available for this post.', 'info');
+                    return;
+                  }
+                  if (soundSheetPlaying && soundSheetAudioRef.current) {
+                    soundSheetAudioRef.current.pause();
+                    setSoundSheetPlaying(false);
+                    return;
+                  }
+                  if (soundSheetAudioRef.current) {
+                    soundSheetAudioRef.current.pause();
+                    soundSheetAudioRef.current.src = '';
+                  }
+                  const audio = new Audio(previewSrc);
+                  audio.preload = 'auto';
+                  soundSheetAudioRef.current = audio;
+                  setSoundSheetPlaying(true);
+                  audio.onended = () => setSoundSheetPlaying(false);
+                  audio.onerror = () => {
+                    setSoundSheetPlaying(false);
+                    showToast('Unable to play sound preview.', 'error');
+                  };
+                  audio.play().catch(() => setSoundSheetPlaying(false));
+                }}
+                className="flex-1 min-h-[42px] rounded-2xl bg-white/[0.08] hover:bg-white/15 border border-white/10 text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                {soundSheetPlaying ? (
+                  <>
+                    <Pause size={15} /> Pause
+                  </>
+                ) : (
+                  <>
+                    <Play size={15} /> Play Sound
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const targetMoment = soundSheetMoment;
+                  const targetRec = soundSheetRecord;
+                  const soundUrl =
+                    targetRec?.audio_url ||
+                    targetMoment.audio_url ||
+                    (targetMoment.video_url
+                      ? deriveFallbackAudioUrl(targetMoment.video_url)
+                      : '');
+                  const trackToUse: MusicTrack = {
+                    id: targetRec ? `orig_${targetRec.id}` : `moment_sound_${targetMoment.id}`,
+                    soundId: targetRec?.id || targetMoment.sound_id || undefined,
+                    creatorId: targetRec?.creator_id || targetMoment.user_id,
+                    useCount: targetRec?.use_count || 0,
+                    isOriginalSound: true,
+                    artist: targetMoment.author
+                      ? getUsernameHandle(targetMoment.author) || getDisplayName(targetMoment.author)
+                      : 'Creator',
+                    title:
+                      targetRec?.title ||
+                      targetMoment.music_name ||
+                      'Original Sound',
+                    category: 'Original Sounds',
+                    cover: targetRec?.cover_url || targetMoment.author?.avatar_url || '',
+                    previewUrl: soundUrl,
+                    duration: targetMoment.duration || 30,
+                  };
+                  closeSoundSheet();
+                  handleOpenCreateModal(null, trackToUse);
+                }}
+                className="flex-1 min-h-[42px] rounded-2xl bg-gradient-to-r from-[#FE2C55] to-[#7C3AED] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-lg"
+              >
+                <Music2 size={15} /> Use this sound
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Moment Comments Drawer */}
@@ -1525,23 +1728,44 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
             </div>
 
             <div className="p-4 space-y-4 overflow-y-auto">
-              <button
-                type="button"
-                onClick={async () => {
-                  const link =
-                    shareMoment.video_url ||
-                    shareMoment.media_url ||
-                    shareMoment.image_url ||
-                    window.location.href;
-                  const ok = await copyToClipboard(link);
-                  if (ok) showToast('Moment link copied!', 'success');
-                  setShareMoment(null);
-                }}
-                className="w-full p-3 rounded-2xl bg-white/[0.05] hover:bg-white/[0.09] border border-white/10 flex items-center gap-3 text-xs font-bold"
-              >
-                <Copy size={16} className="text-[#00E5FF]" />
-                <span>Copy Link</span>
-              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const link =
+                      shareMoment.video_url ||
+                      shareMoment.media_url ||
+                      shareMoment.image_url ||
+                      window.location.href;
+                    const ok = await copyToClipboard(link);
+                    if (ok) showToast('Moment link copied!', 'success');
+                    setShareMoment(null);
+                  }}
+                  className="p-3 rounded-2xl bg-white/[0.05] hover:bg-white/[0.09] border border-white/10 flex items-center justify-center gap-2 text-xs font-bold"
+                >
+                  <Copy size={15} className="text-[#00E5FF]" />
+                  <span>Copy Link</span>
+                </button>
+                {(shareMoment.video_url || shareMoment.media_url || shareMoment.image_url) && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const media =
+                        shareMoment.video_url || shareMoment.media_url || shareMoment.image_url;
+                      if (!media) return;
+                      const ext = shareMoment.video_url ? 'mp4' : 'jpg';
+                      showToast('Saving...', 'info');
+                      await fastSaveMedia(media, `letchat-moment-${shareMoment.id.slice(0, 8)}.${ext}`);
+                      showToast('Saved to device!', 'success');
+                      setShareMoment(null);
+                    }}
+                    className="p-3 rounded-2xl bg-[#00E5FF]/15 hover:bg-[#00E5FF]/25 border border-[#00E5FF]/30 flex items-center justify-center gap-2 text-xs font-bold text-[#00E5FF]"
+                  >
+                    <Download size={15} />
+                    <span>Save Media</span>
+                  </button>
+                )}
+              </div>
 
               {shareGroups.length > 0 && (
                 <div className="space-y-2">

@@ -85,9 +85,11 @@ export async function uploadWithProgress(
     const url = `${SUPABASE_URL}/storage/v1/object/${bucket}/${path}`;
     const startedAt = Date.now();
     xhr.open('POST', url, true);
+    xhr.timeout = 120_000;
     xhr.setRequestHeader('apikey', SUPABASE_ANON_KEY);
     xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
     xhr.setRequestHeader('x-upsert', 'true');
+    xhr.setRequestHeader('cache-control', '31536000');
     if (file.type) xhr.setRequestHeader('Content-Type', file.type);
 
     xhr.upload.onprogress = (e) => {
@@ -110,6 +112,7 @@ export async function uploadWithProgress(
       }
     };
     xhr.onerror = () => reject(new Error('Network error during file upload'));
+    xhr.ontimeout = () => reject(new Error('Upload timed out on slow network. Please try again.'));
     xhr.send(file);
   });
 }

@@ -31,6 +31,7 @@ export default function AuthScreen() {
     verifyPhoneOtp,
     signUpWithEmail,
     signInWithEmail,
+    verifyEmailOtp,
     resendVerificationEmail,
     completeProfileSetup,
     clearPendingVerification,
@@ -72,6 +73,7 @@ export default function AuthScreen() {
   }>({ checking: true, ok: false, error: null, latency: null });
   const [showSql, setShowSql] = useState(false);
   const [showRules, setShowRules] = useState(false);
+  const [emailOtpCode, setEmailOtpCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [resending, setResending] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -158,11 +160,27 @@ export default function AuthScreen() {
           avatarFile: signupAvatar,
         });
         if (res.needsEmailVerification) {
-          showToast('Verification email sent! Check your inbox.', 'success');
+          setEmailOtpCode('');
+          showToast('Verification code sent! Check your email inbox.', 'success');
         }
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Authentication failed.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleVerifyEmailCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingVerificationEmail) return;
+    setErrorMsg('');
+    setSubmitting(true);
+    try {
+      await verifyEmailOtp(pendingVerificationEmail, emailOtpCode);
+      showToast('Email verified! Account approved.', 'success');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Invalid verification code.');
     } finally {
       setSubmitting(false);
     }
@@ -193,9 +211,9 @@ export default function AuthScreen() {
     setResending(true);
     try {
       await resendVerificationEmail(pendingVerificationEmail);
-      showToast(`Verification link resent to ${pendingVerificationEmail}`, 'success');
+      showToast(`Verification code resent to ${pendingVerificationEmail}`, 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to resend email.', 'error');
+      showToast(err instanceof Error ? err.message : 'Failed to resend code.', 'error');
     } finally {
       setResending(false);
     }
@@ -281,43 +299,73 @@ export default function AuthScreen() {
           </div>
         )}
 
-        {/* 1. Email Verification Pending Screen */}
+        {/* 1. Email Verification Code Pending Screen */}
         {pendingVerificationEmail ? (
-          <div className="flow-glass rounded-3xl p-6 space-y-4 text-center">
+          <form onSubmit={handleVerifyEmailCode} className="flow-glass rounded-3xl p-6 space-y-4 text-center">
             <div className="w-14 h-14 mx-auto rounded-2xl bg-[#00E5FF]/15 border border-[#00E5FF]/30 flex items-center justify-center text-[#00E5FF]">
               <Mail size={26} />
             </div>
             <div className="space-y-1.5">
-              <h2 className="text-lg font-extrabold text-white">Verify Your Email</h2>
+              <h2 className="text-lg font-extrabold text-white">Enter Email Verification Code</h2>
               <p className="text-xs text-zinc-400 leading-relaxed">
-                We sent a verification link to{' '}
+                We sent a verification code to{' '}
                 <span className="text-[#00E5FF] font-semibold">{pendingVerificationEmail}</span>.
-                Open the email and verify your account, then return here to sign in.
+                Enter the code below to verify and approve your account.
               </p>
             </div>
 
-            <div className="space-y-2.5 pt-2">
+            <div className="text-left">
+              <label className="block text-xs font-semibold text-zinc-300 mb-1">
+                Verification Code
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                required
+                value={emailOtpCode}
+                onChange={(e) => setEmailOtpCode(e.target.value)}
+                placeholder="Enter 6-digit code from email"
+                className="w-full px-3.5 min-h-[46px] rounded-2xl border border-white/15 bg-white/5 text-center text-base font-bold tracking-[0.25em] text-white outline-none focus:border-[#00E5FF]"
+              />
+            </div>
+
+            {errorMsg && (
+              <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/30 text-red-300 text-xs font-medium text-left">
+                {errorMsg}
+              </div>
+            )}
+
+            <div className="space-y-2.5 pt-1">
+              <button
+                type="submit"
+                disabled={submitting || emailOtpCode.trim().length < 4}
+                className="w-full min-h-[44px] rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-bold text-sm hover:opacity-95 disabled:opacity-50"
+              >
+                {submitting ? 'Verifying...' : 'Verify Code & Approve Account'}
+              </button>
               <button
                 type="button"
                 onClick={handleResendVerification}
                 disabled={resending}
-                className="w-full min-h-[44px] rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-bold text-sm hover:opacity-95 disabled:opacity-50"
+                className="w-full min-h-[42px] rounded-2xl bg-white/10 hover:bg-white/15 text-xs font-bold text-white disabled:opacity-50"
               >
-                {resending ? 'Resending...' : 'Resend Verification Email'}
+                {resending ? 'Resending Code...' : 'Resend Email Code'}
               </button>
               <button
                 type="button"
                 onClick={() => {
                   clearPendingVerification();
+                  setEmailOtpCode('');
+                  setErrorMsg('');
                   setAuthTab('email');
                   setEmailMode('login');
                 }}
-                className="w-full min-h-[42px] rounded-2xl border border-white/15 hover:bg-white/5 text-xs font-semibold text-zinc-300"
+                className="w-full min-h-[40px] rounded-2xl border border-white/15 hover:bg-white/5 text-xs font-semibold text-zinc-300"
               >
                 Back to Email Login
               </button>
             </div>
-          </div>
+          </form>
         ) : session && needsProfileSetup ? (
           /* 2. Complete Profile Onboarding (after Phone OTP or uninitialized user) */
           <div className="flow-glass rounded-3xl p-6 space-y-4">

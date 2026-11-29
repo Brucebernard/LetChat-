@@ -3,26 +3,12 @@ import fs from 'fs';
 import path from 'path';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 
 const PORT = Number(process.env.PORT) || 3000;
 const SUPABASE_URL =
   process.env.VITE_SUPABASE_URL || 'https://lqgixqbciaperisapfnm.supabase.co';
 const SUPABASE_ANON_KEY =
   process.env.VITE_SUPABASE_ANON_KEY || 'sb_publishable_Ms6qDzTYBDJ7qY9C-Dc89Q_HJKsjXi7';
-
-function getFlowAiClient(): GoogleGenAI | null {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
 
 export type NewsCategory =
   | 'Football'
@@ -599,6 +585,141 @@ async function createApp() {
     res.json({ items });
   });
 
+  function getAudiusAuthHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'User-Agent': 'LetChatFlow/3.0',
+    };
+    const apiKey = process.env.AUDIUS_API_KEY?.trim();
+    const bearer = process.env.AUDIUS_BEARER_TOKEN?.trim();
+    if (apiKey) headers['x-api-key'] = apiKey;
+    if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
+    return headers;
+  }
+
+  interface AudiusRawTrack {
+    id?: string;
+    title?: string;
+    genre?: string;
+    duration?: number;
+    is_streamable?: boolean;
+    artwork?: {
+      '480x480'?: string;
+      '150x150'?: string;
+      '1000x1000'?: string;
+    } | null;
+    user?: { name?: string } | null;
+  }
+
+  app.get('/api/music/tracks', async (req: Request, res: Response) => {
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    const category = String(req.query.category || 'Trending').trim().slice(0, 40);
+
+    let upstreamUrl =
+      'https://api.audius.co/v1/tracks/trending?limit=20&app_name=LetChatFLOW';
+    if (q) {
+      upstreamUrl = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(q)}&limit=20&app_name=LetChatFLOW`;
+    } else if (category && category !== 'All' && category !== 'Trending') {
+      const genreMap: Record<string, string> = {
+        'Hip Hop': 'Hip-Hop/Rap',
+        Pop: 'Pop',
+        Electronic: 'Electronic',
+      };
+      if (genreMap[category]) {
+        upstreamUrl = `https://api.audius.co/v1/tracks/trending?genre=${encodeURIComponent(genreMap[category])}&limit=20&app_name=LetChatFLOW`;
+      } else {
+        upstreamUrl = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(category)}&limit=20&app_name=LetChatFLOW`;
+      }
+    }
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      const upstream = await fetch(upstreamUrl, {
+        headers: getAudiusAuthHeaders(),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!upstream.ok) {
+        res.status(502).json({ tracks: [] });
+        return;
+      }
+      const json = (await upstream.json()) as { data?: AudiusRawTrack[] };
+      const rows = Array.isArray(json.data) ? json.data : [];
+      const tracks = rows
+        .filter((t) => {
+          if (!t.id || !/^[a-zA-Z0-9_-]{2,40}$/.test(t.id)) return false;
+          if (!t.title || !t.user?.name) return false;
+          if (t.is_streamable === false) return false;
+          const cover =
+            t.artwork?.['480x480'] || t.artwork?.['150x150'] || t.artwork?.['1000x1000'] || '';
+          return isSafePublicHttpUrl(cover);
+        })
+        .slice(0, 20)
+        .map((t) => {
+          const cover =
+            t.artwork?.['480x480'] || t.artwork?.['150x150'] || t.artwork?.['1000x1000'] || '';
+          const trackId = String(t.id);
+          return {
+            id: `audius_${trackId}`,
+            audiusId: trackId,
+            artist: String(t.user?.name || 'Artist'),
+            title: String(t.title || 'Untitled'),
+            category: q ? category || 'Search' : category || t.genre || 'Trending',
+            cover,
+            previewUrl: `/api/music/stream/${encodeURIComponent(trackId)}`,
+            duration: Math.min(Number(t.duration) || 30, 30),
+            source: 'Audius API',
+            license: 'Audius Licensed Stream',
+          };
+        });
+      res.json({ tracks });
+    } catch {
+      res.status(502).json({ tracks: [] });
+    }
+  });
+
+  app.get('/api/music/stream/:trackId', async (req: Request, res: Response) => {
+    const trackId = String(req.params.trackId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{2,40}$/.test(trackId)) {
+      res.status(400).json({ error: 'Invalid track ID.' });
+      return;
+    }
+
+    const streamUrl = `https://api.audius.co/v1/tracks/${encodeURIComponent(trackId)}/stream?app_name=LetChatFLOW`;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      const upstream = await fetch(streamUrl, {
+        headers: getAudiusAuthHeaders(),
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      const location = upstream.headers.get('location');
+      if (location && isSafePublicHttpUrl(location)) {
+        res.redirect(302, location);
+        return;
+      }
+
+      if (upstream.ok) {
+        const contentType = upstream.headers.get('content-type') || 'audio/mpeg';
+        res.setHeader('Content-Type', contentType);
+        const buf = Buffer.from(await upstream.arrayBuffer());
+        res.send(buf);
+        return;
+      }
+    } catch {
+      // Fall through to discovery provider redirect
+    }
+
+    res.redirect(
+      302,
+      `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(trackId)}/stream?app_name=LetChatFLOW`
+    );
+  });
+
 async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
   const apiKey = process.env.TMDB_API_KEY?.trim();
   const token = process.env.TMDB_ACCESS_TOKEN?.trim();
@@ -756,105 +877,6 @@ async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
       });
     } catch {
       res.status(502).json({ error: 'Article reader timed out.' });
-    }
-  });
-
-  // @FLOW AI Assistant route (fast server-side Gemini 4 Hydrogen)
-  app.post('/api/ai/flow', requireSupabaseUser, async (req: Request, res: Response) => {
-    const flowAiClient = getFlowAiClient();
-    if (!flowAiClient) {
-      res.status(503).json({
-        code: 'MISSING_API_KEY',
-        error: 'Gemini API key is not configured in server secrets (Settings > Secrets).',
-      });
-      return;
-    }
-
-    const body = (req.body || {}) as {
-      action?: 'chat' | 'write' | 'translate' | 'summarize' | 'suggest_reply' | 'moment_caption';
-      prompt?: string;
-      targetLanguage?: 'Twi' | 'English' | 'French';
-      contextMessages?: { sender?: string; text?: string }[];
-      history?: { role?: 'user' | 'assistant'; text?: string }[];
-    };
-
-    const action = body.action || 'chat';
-    const userPrompt = String(body.prompt || '').trim().slice(0, 2500);
-    const targetLanguage = body.targetLanguage || 'Twi';
-    const recentChat = Array.isArray(body.contextMessages)
-      ? body.contextMessages
-          .slice(-14)
-          .map((m) => `${m.sender || 'User'}: ${String(m.text || '').slice(0, 240)}`)
-          .join('\n')
-      : '';
-    const historyBlock = Array.isArray(body.history)
-      ? body.history
-          .slice(-6)
-          .map((h) => `${h.role === 'assistant' ? '@FLOW AI' : 'User'}: ${String(h.text || '').slice(0, 400)}`)
-          .join('\n')
-      : '';
-
-    let taskPrompt = userPrompt;
-    if (action === 'write') {
-      taskPrompt = `Draft a natural, ready-to-send chat message for this request. Output ONLY the message text with no quotes or preamble:\n${userPrompt}`;
-    } else if (action === 'translate') {
-      taskPrompt = `Translate the following text accurately and naturally into ${targetLanguage} (use natural Ghanaian Akan/Asante Twi when Twi is selected). Output ONLY the translation:\n${userPrompt || recentChat}`;
-    } else if (action === 'summarize') {
-      taskPrompt = `Summarize this conversation in 3 crisp bullet points focusing on key updates, plans, and decisions:\n${recentChat || userPrompt}`;
-    } else if (action === 'suggest_reply') {
-      taskPrompt = `Based on the recent chat below, write 3 short, natural, friendly reply options ready to send (put each option on its own line, with no numbering or quotes):\n${recentChat}${userPrompt ? `\nNote: ${userPrompt}` : ''}`;
-    } else if (action === 'moment_caption') {
-      taskPrompt = `Create 3 engaging short Moment video captions, each with 3 relevant hashtags on its own line, for:\n${userPrompt || 'a cool Moment video'}`;
-    } else if (historyBlock) {
-      taskPrompt = `Previous conversation:\n${historyBlock}\n\nUser: ${userPrompt}`;
-    }
-
-    if (!taskPrompt.trim()) {
-      res.status(400).json({ error: 'Please provide a prompt or chat context.' });
-      return;
-    }
-
-    try {
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('AI_TIMEOUT')), 7500)
-      );
-      const response = await Promise.race([
-        flowAiClient.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: taskPrompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            systemInstruction:
-              'You are @FLOW AI inside LetChat FLOW. Be ultra-concise, fast, warm, and helpful (under 90 words unless summarizing). Support English, Asante Twi, and French fluently. Return clean plain text without markdown wrappers when drafting messages or translations.',
-          },
-        }),
-        timeoutPromise,
-      ]);
-      const reply = (response.text || '').trim();
-      if (!reply) {
-        res.status(502).json({ error: 'Empty response from AI.' });
-        return;
-      }
-      res.json({ reply });
-    } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : 'AI request failed.';
-      if (rawMsg === 'AI_TIMEOUT') {
-        res.status(504).json({ error: 'FLOW AI timed out. Please try again.' });
-        return;
-      }
-      const lower = rawMsg.toLowerCase();
-      if (lower.includes('api key') || lower.includes('permission') || lower.includes('401') || lower.includes('403') || lower.includes('unauthenticated')) {
-        res.status(401).json({
-          code: 'INVALID_API_KEY',
-          error: 'Gemini API key was rejected. Check GEMINI_API_KEY in Settings > Secrets.',
-        });
-        return;
-      }
-      if (lower.includes('429') || lower.includes('quota') || lower.includes('rate limit')) {
-        res.status(429).json({ error: 'FLOW AI rate limit reached. Please wait a moment and try again.' });
-        return;
-      }
-      res.status(502).json({ error: rawMsg });
     }
   });
 
