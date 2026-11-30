@@ -8,7 +8,10 @@
   "orientation": "portrait",
   "background_color": "#0a0a1a",
   "theme_color": "#7c3aed",
-  "categories": ["social", "communication"],
+  "categories": [
+    "social",
+    "communication"
+  ],
   "icons": [
     {
       "src": "/icon-192.png",
@@ -22,5 +25,6 @@
       "type": "image/png",
       "purpose": "any maskable"
     }
-  ]
+  ],
+  "id": "letchat.com"
 }
