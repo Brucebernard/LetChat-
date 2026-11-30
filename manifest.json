@@ -1,0 +1,28 @@
+{
+  "background_color": "#ffffff",
+  "description": "Real-time messaging, moments, and HD voice &amp; video calls.",
+  "dir": "ltr",
+  "display": "standalone",
+  "name": "LetChat",
+  "orientation": "any",
+  "scope": "/",
+  "short_name": "LetChat",
+  "start_url": "/",
+  "theme_color": "#ffffff",
+  "icons": [
+    {
+      "src": "https://let-chat-ten.vercel.app/favicon.ico",
+      "type": "image/x-icon",
+      "sizes": "1024x1024",
+      "isSquare": true,
+      "isPng": false,
+      "isWebp": false,
+      "isJpg": false,
+      "width": 1024,
+      "is512x512": false,
+      "is256x256": false,
+      "is192x192": false
+    }
+  ],
+  "id": "com.letchat.app"
+}
