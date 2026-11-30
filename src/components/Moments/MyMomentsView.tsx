@@ -25,6 +25,14 @@ import {
   Send,
   Keyboard,
   Scissors,
+  Sparkles,
+  Type,
+  Sliders,
+  Play,
+  Pause,
+  Sticker,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import MusicPickerSheet, { MusicTrack } from './MusicPickerSheet';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
@@ -38,8 +46,11 @@ import {
   formatDuration,
   formatEta,
   getVideoMetadata,
+  MediaOverlayText,
+  renderEditedImageFile,
   trimVideoSegment,
 } from '../../utils/mediaUtils';
+import { parseAudioTrimBounds, playTrack, stopTrack } from '../../lib/audiusPlayer';
 import { getUsernameHandle } from '../../utils/appCache';
 import { VerifiedNameBadge } from '../Common/VerifiedBadge';
 import { MomentDraft, MomentItem, MomentVisibility } from '../../types';
@@ -48,6 +59,51 @@ import {
   detectVideoHasAudio,
   useOriginalSound,
 } from '../../utils/originalSoundService';
+
+interface EditorFilterPreset {
+  id: string;
+  label: string;
+  css: string;
+  swatch: string;
+}
+
+const EDITOR_FILTERS: EditorFilterPreset[] = [
+  { id: 'normal', label: 'Normal', css: 'none', swatch: 'from-zinc-600 to-zinc-800' },
+  {
+    id: 'golden',
+    label: 'Golden',
+    css: 'sepia(0.28) saturate(1.38) contrast(1.06) brightness(1.05)',
+    swatch: 'from-amber-300 to-amber-600',
+  },
+  {
+    id: 'vivid',
+    label: 'Vivid',
+    css: 'saturate(1.48) contrast(1.12) brightness(1.02)',
+    swatch: 'from-pink-500 to-cyan-400',
+  },
+  {
+    id: 'cool',
+    label: 'Cool',
+    css: 'hue-rotate(15deg) saturate(1.15) contrast(1.06)',
+    swatch: 'from-cyan-400 to-blue-600',
+  },
+  {
+    id: 'cinema',
+    label: 'Cinema',
+    css: 'contrast(1.22) saturate(0.86) brightness(0.95)',
+    swatch: 'from-indigo-500 to-slate-900',
+  },
+  {
+    id: 'mono',
+    label: 'B&W',
+    css: 'grayscale(1) contrast(1.16)',
+    swatch: 'from-zinc-200 to-zinc-700',
+  },
+];
+
+const OVERLAY_COLORS = ['#FFFFFF', '#FDE047', '#00E5FF', '#FE2C55', '#C084FC'];
+const EDITOR_STICKERS = ['🔥', '❤️', '😂', '🇬🇭', '✨', '👑', '💯', '🎶', '⚡', '🎉'];
+const AUDIO_WAVE_BARS = [35, 68, 48, 88, 56, 94, 42, 76, 62, 90, 50, 82, 40, 72, 95, 58, 84, 46, 74, 60, 86, 52, 66, 44];
 
 const MAX_VIDEO_SECONDS = 900; // 15 minutes
 const RECORD_PRESETS = [
@@ -111,6 +167,7 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 interface CreateMomentModalProps {
   initialDraft?: MomentDraft | null;
   initialSound?: MusicTrack | null;
+  initialMode?: 'camera' | 'upload';
   onClose: () => void;
   onPublished: (moment: MomentItem) => void;
   onDraftSaved: () => void;
@@ -119,6 +176,7 @@ interface CreateMomentModalProps {
 export function CreateMomentModal({
   initialDraft = null,
   initialSound = null,
+  initialMode = 'camera',
   onClose,
   onPublished,
   onDraftSaved,
@@ -128,7 +186,10 @@ export function CreateMomentModal({
   const { showToast } = useToast();
   const { openKeyboard } = useFlowKeyboard();
 
-  const [mode, setMode] = useState<'camera' | 'upload'>('upload');
+  const [mode, setMode] = useState<'camera' | 'upload'>(
+    initialDraft?.mediaDataUrl ? 'upload' : initialMode
+  );
+  const [cameraCaptureType, setCameraCaptureType] = useState<'video' | 'photo'>('video');
   const [caption, setCaption] = useState(initialDraft?.caption || '');
   const [hashtagsText, setHashtagsText] = useState(initialDraft?.hashtagsText || '');
   const [musicName, setMusicName] = useState(
@@ -145,6 +206,33 @@ export function CreateMomentModal({
   const [category, setCategory] = useState(initialDraft?.category || 'General');
   const [showMusicSheet, setShowMusicSheet] = useState(false);
   const [selectedTrack, setSelectedTrack] = useState<MusicTrack | null>(initialSound);
+
+  // TikTok-style Photo & Video Editor state
+  const [editorTool, setEditorTool] = useState<'none' | 'filters' | 'text' | 'stickers'>('filters');
+  const [selectedFilterId, setSelectedFilterId] = useState<string>('normal');
+  const [brightnessPct, setBrightnessPct] = useState<number>(100);
+  const [overlayTextValue, setOverlayTextValue] = useState<string>('');
+  const [overlayTextColor, setOverlayTextColor] = useState<string>('#FFFFFF');
+  const [overlayTextPos, setOverlayTextPos] = useState<'top' | 'center' | 'bottom'>('center');
+  const [editorStickers, setEditorStickers] = useState<string[]>([]);
+
+  // Audio Trimming Studio state
+  const initTrim = initialSound?.previewUrl
+    ? parseAudioTrimBounds(initialSound.previewUrl)
+    : { baseUrl: '', startSec: 0, endSec: null };
+  const initialTotalAudioSec = Math.max(15, Math.round(initialSound?.duration || 30));
+  const [audioTotalDuration, setAudioTotalDuration] = useState<number>(initialTotalAudioSec);
+  const [audioTrimStart, setAudioTrimStart] = useState<number>(initTrim.startSec || 0);
+  const [audioTrimEnd, setAudioTrimEnd] = useState<number>(
+    initTrim.endSec !== null ? Math.min(initialTotalAudioSec, initTrim.endSec) : initialTotalAudioSec
+  );
+  const [audioTrimPlaying, setAudioTrimPlaying] = useState<boolean>(false);
+  const [showAudioTrimmer, setShowAudioTrimmer] = useState<boolean>(Boolean(initialSound));
+  const [photoAudioPlaying, setPhotoAudioPlaying] = useState<boolean>(false);
+  const [mixVideoOriginalAudio, setMixVideoOriginalAudio] = useState<boolean>(false);
+  const audioPreviewReqRef = useRef(0);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const attachedAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const [mediaFile, setMediaFile] = useState<File | null>(() => {
     if (initialDraft?.mediaDataUrl && initialDraft.fileName) {
@@ -173,7 +261,7 @@ export function CreateMomentModal({
   const [uploadEtaText, setUploadEtaText] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Built-in Trimmer state for videos > 15 minutes
+  // Built-in Video Trimmer state
   const [trimTarget, setTrimTarget] = useState<{
     file: File;
     url: string;
@@ -190,6 +278,57 @@ export function CreateMomentModal({
   const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const recordDurationRef = useRef(0);
+
+  const activeFilterCss = useMemo(() => {
+    const preset = EDITOR_FILTERS.find((f) => f.id === selectedFilterId);
+    const parts: string[] = [];
+    if (preset && preset.css !== 'none') parts.push(preset.css);
+    if (brightnessPct !== 100) parts.push(`brightness(${(brightnessPct / 100).toFixed(2)})`);
+    return parts.length > 0 ? parts.join(' ') : 'none';
+  }, [selectedFilterId, brightnessPct]);
+
+  const activeOverlayPayload: MediaOverlayText | null = useMemo(
+    () =>
+      overlayTextValue.trim()
+        ? { text: overlayTextValue.trim(), color: overlayTextColor, position: overlayTextPos }
+        : null,
+    [overlayTextValue, overlayTextColor, overlayTextPos]
+  );
+
+  const attachedAudioBaseUrl = useMemo(() => {
+    const raw = selectedTrack?.previewUrl || '';
+    if (!raw) return '';
+    return parseAudioTrimBounds(raw).baseUrl || raw;
+  }, [selectedTrack?.previewUrl]);
+
+  const stopAttachedAudio = () => {
+    const el = attachedAudioRef.current;
+    if (el) {
+      el.pause();
+    }
+    setPhotoAudioPlaying(false);
+  };
+
+  const syncAttachedAudioToTime = (offsetSec = 0) => {
+    const el = attachedAudioRef.current;
+    if (!el || !attachedAudioBaseUrl) return;
+    const span = Math.max(1, audioTrimEnd - audioTrimStart);
+    const target = audioTrimStart + (Math.max(0, offsetSec) % span);
+    try {
+      if (Math.abs(el.currentTime - target) > 0.35) {
+        el.currentTime = target;
+      }
+    } catch {
+      // ignore seek before metadata loads
+    }
+  };
+
+  const stopAudioTrimPreview = () => {
+    audioPreviewReqRef.current += 1;
+    stopTrack();
+    setAudioTrimPlaying(false);
+    stopAttachedAudio();
+  };
 
   const stopCameraStream = () => {
     if (recordTimerRef.current) {
@@ -220,7 +359,7 @@ export function CreateMomentModal({
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode },
-          audio: true,
+          audio: cameraCaptureType === 'video',
         });
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
@@ -234,7 +373,7 @@ export function CreateMomentModal({
         }
         setCameraReady(true);
       } catch {
-        showToast('Camera permission denied or unavailable. Use Upload instead.', 'error');
+        showToast('Camera unavailable or permission denied. Choose a file to edit.', 'info');
         setMode('upload');
       }
     })();
@@ -243,13 +382,44 @@ export function CreateMomentModal({
       cancelled = true;
       stopCameraStream();
     };
-  }, [mode, facingMode, previewUrl, showToast]);
+  }, [mode, facingMode, previewUrl, cameraCaptureType, showToast]);
 
   useEffect(() => {
     return () => {
       stopCameraStream();
+      stopAudioTrimPreview();
     };
   }, []);
+
+  const captureCameraPhoto = () => {
+    const vid = liveVideoRef.current;
+    if (!vid || !cameraReady) return;
+    const w = vid.videoWidth || 720;
+    const h = vid.videoHeight || 1280;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    if (activeFilterCss !== 'none' && 'filter' in ctx) {
+      ctx.filter = activeFilterCss;
+    }
+    ctx.drawImage(vid, 0, 0, w, h);
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        const file = new File([blob], `moment_photo_${Date.now()}.jpg`, { type: 'image/jpeg' });
+        const objUrl = URL.createObjectURL(blob);
+        setMediaFile(file);
+        setMediaType('image');
+        setMediaDuration(0);
+        setPreviewUrl(objUrl);
+        stopCameraStream();
+      },
+      'image/jpeg',
+      0.92
+    );
+  };
 
   const startRecording = () => {
     const stream = cameraStreamRef.current;
@@ -351,22 +521,70 @@ export function CreateMomentModal({
     setTrimming(true);
     setCompressPct(1);
     try {
-      const trimmedFile = await trimVideoSegment(trimTarget.file, trimStart, finalEnd, (p) =>
-        setCompressPct(p)
+      const trimmedFile = await trimVideoSegment(
+        trimTarget.file,
+        trimStart,
+        finalEnd,
+        (p) => setCompressPct(p),
+        {
+          filterCss: activeFilterCss,
+          overlayText: activeOverlayPayload,
+          stickers: editorStickers,
+        }
       );
       URL.revokeObjectURL(trimTarget.url);
       setTrimTarget(null);
       setMediaFile(trimmedFile);
       setMediaType('video');
-      setMediaDuration(Math.round(finalEnd - trimStart));
+      setMediaDuration(Math.max(1, Math.round(finalEnd - trimStart)));
       setPreviewUrl(URL.createObjectURL(trimmedFile));
-      showToast('Clip trimmed to fit 15 min limit!', 'success');
+      showToast('Video clip trimmed!', 'success');
     } catch {
       showToast('Could not trim video clip.', 'error');
     } finally {
       setTrimming(false);
       setCompressPct(null);
     }
+  };
+
+  const toggleAudioTrimPreview = () => {
+    if (audioTrimPlaying) {
+      stopAudioTrimPreview();
+      return;
+    }
+    const sourceTrack = selectedTrack;
+    const videoAudioSrc = mediaType === 'video' && previewUrl ? previewUrl : '';
+    const candidateUrl = sourceTrack?.previewUrl || videoAudioSrc;
+    if (!candidateUrl) {
+      showToast('Pick a sound or record a video first to preview trim.', 'info');
+      return;
+    }
+
+    stopAttachedAudio();
+    audioPreviewReqRef.current += 1;
+    const reqId = audioPreviewReqRef.current;
+    const resolvedUrl = parseAudioTrimBounds(candidateUrl).baseUrl || candidateUrl;
+
+    setAudioTrimPlaying(true);
+    const audio = playTrack(
+      resolvedUrl,
+      () => {
+        if (audioPreviewReqRef.current === reqId) setAudioTrimPlaying(false);
+      },
+      {
+        startSec: audioTrimStart,
+        endSec: audioTrimEnd,
+        loopSegment: true,
+      }
+    );
+    audio.onloadedmetadata = () => {
+      if (audioPreviewReqRef.current !== reqId) return;
+      if (Number.isFinite(audio.duration) && audio.duration > 3) {
+        const total = Math.round(audio.duration);
+        setAudioTotalDuration(total);
+        setAudioTrimEnd((prev) => Math.min(total, Math.max(audioTrimStart + 2, prev)));
+      }
+    };
   };
 
   const handleSaveDraft = async () => {
@@ -433,6 +651,7 @@ export function CreateMomentModal({
       return;
     }
 
+    stopAudioTrimPreview();
     setSubmitting(true);
     try {
       let uploadedUrl: string | null = null;
@@ -442,12 +661,35 @@ export function CreateMomentModal({
           ? await detectVideoHasAudio(fileToUpload)
           : true;
 
+      // Bake TikTok-style photo edits (filters, stickers, text overlays)
+      if (fileToUpload && mediaType === 'image') {
+        fileToUpload = await renderEditedImageFile(fileToUpload, {
+          filterCss: activeFilterCss,
+          overlayText: activeOverlayPayload,
+          stickers: editorStickers,
+          lowDataMode,
+          isSlowNetwork,
+        });
+      }
+
       const slowThreshold = lowDataMode || isSlowNetwork ? 1.8 * 1024 * 1024 : 5 * 1024 * 1024;
-      if (fileToUpload && mediaType === 'video' && fileToUpload.size > slowThreshold) {
+      const hasVideoEdits =
+        activeFilterCss !== 'none' || Boolean(activeOverlayPayload) || editorStickers.length > 0;
+      if (
+        fileToUpload &&
+        mediaType === 'video' &&
+        (fileToUpload.size > slowThreshold || hasVideoEdits)
+      ) {
         setCompressPct(1);
         fileToUpload = await compressVideoForNetwork(
           fileToUpload,
-          { lowDataMode, isSlowNetwork },
+          {
+            lowDataMode,
+            isSlowNetwork,
+            filterCss: activeFilterCss,
+            overlayText: activeOverlayPayload,
+            stickers: editorStickers,
+          },
           (pct) => setCompressPct(pct)
         );
         setCompressPct(null);
@@ -469,6 +711,16 @@ export function CreateMomentModal({
         setUploadEtaText('');
       }
 
+      const isTrimmedAudio =
+        audioTrimStart > 0 || (audioTrimEnd > audioTrimStart && audioTrimEnd < audioTotalDuration);
+      const trimmedAudioUrl = selectedTrack?.previewUrl
+        ? isTrimmedAudio
+          ? `${parseAudioTrimBounds(selectedTrack.previewUrl).baseUrl}#t=${Math.floor(audioTrimStart)},${Math.ceil(audioTrimEnd)}`
+          : selectedTrack.previewUrl
+        : uploadedUrl && mediaType === 'video' && isTrimmedAudio
+          ? `${uploadedUrl}#t=${Math.floor(audioTrimStart)},${Math.ceil(audioTrimEnd)}`
+          : null;
+
       const tags = parseHashtags(hashtagsText);
       const cleanCaption = caption.trim();
       const resolvedMusicName =
@@ -485,7 +737,7 @@ export function CreateMomentModal({
         hashtags: tags,
         music_name: resolvedMusicName,
         sound_id: selectedTrack?.soundId || null,
-        audio_url: selectedTrack?.previewUrl || null,
+        audio_url: trimmedAudioUrl || selectedTrack?.previewUrl || null,
         visibility,
         duration: mediaDuration || 0,
         likes_count: 0,
@@ -554,7 +806,7 @@ export function CreateMomentModal({
 
       const publishedRow = data as unknown as MomentItem;
       let createdSoundId = publishedRow.sound_id || selectedTrack?.soundId || null;
-      let createdAudioUrl = publishedRow.audio_url || selectedTrack?.previewUrl || null;
+      let createdAudioUrl = publishedRow.audio_url || trimmedAudioUrl || selectedTrack?.previewUrl || null;
       let finalMusicName = publishedRow.music_name || resolvedMusicName;
 
       if (selectedTrack?.soundId) {
@@ -563,6 +815,7 @@ export function CreateMomentModal({
           username: profile.username,
         }).catch(() => {});
       } else if (mediaType === 'video' && uploadedUrl && !selectedTrack) {
+        // Auto-sync the posted video's sound directly into the App Music Box
         const extracted = await createOriginalSound(supabase, {
           videoUrl: uploadedUrl,
           userId: profile.id,
@@ -570,16 +823,18 @@ export function CreateMomentModal({
           momentId: publishedRow.id,
           coverUrl: profile.avatar_url || null,
           isMuted: !videoHasAudio,
+          customTitle:
+            resolvedMusicName !== 'Original Sound' ? resolvedMusicName : undefined,
         }).catch(() => null);
         if (extracted) {
           createdSoundId = extracted.id;
-          createdAudioUrl = extracted.audio_url;
+          createdAudioUrl = trimmedAudioUrl || extracted.audio_url;
           finalMusicName = extracted.title || finalMusicName;
           supabase
             .from('moments')
             .update({
               sound_id: extracted.id,
-              audio_url: extracted.audio_url,
+              audio_url: createdAudioUrl,
               music_name: finalMusicName,
             })
             .eq('id', publishedRow.id)
@@ -644,12 +899,12 @@ export function CreateMomentModal({
                 onClick={() => setMode('camera')}
                 className={`py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
                   mode === 'camera'
-                    ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white'
+                    ? 'bg-gradient-to-r from-[#FDE047] via-[#F59E0B] to-[#D97706] text-[#1C1003]'
                     : 'text-zinc-300'
                 }`}
               >
                 <Camera size={15} />
-                Record Video (up to 15m)
+                Camera (Photo &amp; Video)
               </button>
               <button
                 type="button"
@@ -666,58 +921,405 @@ export function CreateMomentModal({
             </div>
           )}
 
-          {/* Media Capture / Preview Box */}
+          {/* TikTok-Style Camera + Video & Pictures Editing Studio */}
           {previewUrl ? (
-            <div className="relative rounded-3xl overflow-hidden border border-white/15 bg-black aspect-[9/12] max-h-[380px] mx-auto">
-              {mediaType === 'video' ? (
-                <video
-                  src={previewUrl}
-                  controls
-                  playsInline
-                  className="w-full h-full object-contain"
-                />
-              ) : (
-                <img
-                  src={previewUrl}
-                  alt="Preview"
-                  className="w-full h-full object-contain"
-                />
-              )}
-              {mediaType === 'video' && mediaDuration > 0 && (
-                <span className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-black/75 border border-white/15 text-[11px] font-bold text-[#00E5FF] tabular-nums">
-                  {formatDuration(mediaDuration)}
-                </span>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setMediaFile(null);
-                  setMediaType(null);
-                  setMediaDuration(0);
-                  setPreviewUrl('');
-                }}
-                className="absolute top-3 right-3 px-3 py-1.5 rounded-full bg-black/75 border border-white/20 text-xs font-bold text-white flex items-center gap-1"
-              >
-                <X size={13} /> Change
-              </button>
+            <div className="space-y-3">
+              <div className="relative rounded-3xl overflow-hidden border border-white/15 bg-black aspect-[9/13] max-h-[400px] mx-auto">
+                {attachedAudioBaseUrl && (
+                  <audio
+                    ref={attachedAudioRef}
+                    src={attachedAudioBaseUrl}
+                    preload="auto"
+                    loop
+                    onLoadedMetadata={(e) => {
+                      const el = e.currentTarget;
+                      if (Number.isFinite(el.duration) && el.duration > 3) {
+                        const total = Math.round(el.duration);
+                        setAudioTotalDuration(total);
+                        setAudioTrimEnd((prev) => Math.min(total, Math.max(audioTrimStart + 2, prev)));
+                      }
+                    }}
+                    onTimeUpdate={(e) => {
+                      const el = e.currentTarget;
+                      if (el.currentTime >= audioTrimEnd) {
+                        el.currentTime = audioTrimStart;
+                      }
+                    }}
+                    onPause={() => {
+                      if (mediaType === 'image') setPhotoAudioPlaying(false);
+                    }}
+                  />
+                )}
+                {mediaType === 'video' ? (
+                  <video
+                    ref={previewVideoRef}
+                    src={previewUrl}
+                    controls
+                    playsInline
+                    muted={Boolean(selectedTrack) && !mixVideoOriginalAudio}
+                    onPlay={(e) => {
+                      if (!attachedAudioBaseUrl || !attachedAudioRef.current) return;
+                      stopTrack();
+                      setAudioTrimPlaying(false);
+                      syncAttachedAudioToTime(e.currentTarget.currentTime);
+                      attachedAudioRef.current.play().catch(() => {});
+                    }}
+                    onSeeked={(e) => {
+                      if (!attachedAudioBaseUrl) return;
+                      syncAttachedAudioToTime(e.currentTarget.currentTime);
+                    }}
+                    onPause={() => {
+                      attachedAudioRef.current?.pause();
+                    }}
+                    onEnded={() => {
+                      attachedAudioRef.current?.pause();
+                    }}
+                    style={{ filter: activeFilterCss }}
+                    className="w-full h-full object-contain"
+                  />
+                ) : (
+                  <img
+                    src={previewUrl}
+                    alt="Edited preview"
+                    style={{ filter: activeFilterCss }}
+                    className="w-full h-full object-contain"
+                  />
+                )}
+
+                {/* Live Sticker Preview */}
+                {editorStickers.length > 0 && (
+                  <div className="absolute top-[15%] inset-x-4 flex items-center justify-center gap-2 pointer-events-none">
+                    {editorStickers.slice(0, 4).map((st, idx) => (
+                      <span key={`${st}-${idx}`} className="text-3xl drop-shadow-lg">
+                        {st}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {/* Live Text Overlay Preview */}
+                {overlayTextValue.trim() && (
+                  <div
+                    className={`absolute inset-x-4 flex justify-center pointer-events-none ${
+                      overlayTextPos === 'top'
+                        ? 'top-10'
+                        : overlayTextPos === 'bottom'
+                          ? 'bottom-12'
+                          : 'top-1/2 -translate-y-1/2'
+                    }`}
+                  >
+                    <span
+                      className="px-3 py-1.5 rounded-xl bg-black/55 font-extrabold text-base text-center shadow-lg max-w-[90%] break-words"
+                      style={{ color: overlayTextColor }}
+                    >
+                      {overlayTextValue}
+                    </span>
+                  </div>
+                )}
+
+                {mediaType === 'video' && mediaDuration > 0 && (
+                  <span className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-black/75 border border-white/15 text-[11px] font-bold text-[#00E5FF] tabular-nums">
+                    {formatDuration(mediaDuration)}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopAudioTrimPreview();
+                    setMediaFile(null);
+                    setMediaType(null);
+                    setMediaDuration(0);
+                    setPreviewUrl('');
+                    setSelectedFilterId('normal');
+                    setBrightnessPct(100);
+                    setOverlayTextValue('');
+                    setEditorStickers([]);
+                  }}
+                  className="absolute top-3 right-3 px-3 py-1.5 rounded-full bg-black/75 border border-white/20 text-xs font-bold text-white flex items-center gap-1"
+                >
+                  <X size={13} /> Retake / Change
+                </button>
+
+                {selectedTrack && (
+                  <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2 pointer-events-none">
+                    <div className="px-2.5 py-1 rounded-full bg-black/80 border border-[#FE2C55]/50 text-[11px] font-bold text-white flex items-center gap-1.5 max-w-[70%] pointer-events-auto">
+                      <Music2 size={12} className="text-[#FE2C55] shrink-0" />
+                      <span className="truncate">{selectedTrack.title}</span>
+                    </div>
+                    {mediaType === 'image' ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const el = attachedAudioRef.current;
+                          if (!el) return;
+                          if (photoAudioPlaying) {
+                            el.pause();
+                            setPhotoAudioPlaying(false);
+                          } else {
+                            stopTrack();
+                            setAudioTrimPlaying(false);
+                            syncAttachedAudioToTime(0);
+                            el.play()
+                              .then(() => setPhotoAudioPlaying(true))
+                              .catch(() => {});
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-full bg-[#FE2C55] text-white text-[11px] font-bold flex items-center gap-1 pointer-events-auto shadow"
+                      >
+                        {photoAudioPlaying ? <Pause size={12} /> : <Play size={12} />}
+                        {photoAudioPlaying ? 'Pause' : 'Play'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setMixVideoOriginalAudio((v) => !v)}
+                        className="px-2.5 py-1 rounded-full bg-black/80 border border-white/20 text-[11px] font-bold text-white flex items-center gap-1 pointer-events-auto"
+                        title="Toggle original video audio"
+                      >
+                        {mixVideoOriginalAudio ? (
+                          <>
+                            <Volume2 size={12} className="text-[#00E5FF]" /> Orig Audio On
+                          </>
+                        ) : (
+                          <>
+                            <VolumeX size={12} className="text-zinc-400" /> Music Only
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Editor Tool Tabs */}
+              <div className="p-3 rounded-2xl bg-white/[0.04] border border-white/10 space-y-3">
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                  <button
+                    type="button"
+                    onClick={() => setEditorTool((t) => (t === 'filters' ? 'none' : 'filters'))}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 ${
+                      editorTool === 'filters'
+                        ? 'bg-gradient-to-r from-[#FDE047] to-[#F59E0B] text-black'
+                        : 'bg-white/[0.07] text-zinc-200'
+                    }`}
+                  >
+                    <Sparkles size={13} /> Filters
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditorTool((t) => (t === 'text' ? 'none' : 'text'))}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 ${
+                      editorTool === 'text'
+                        ? 'bg-[#00E5FF] text-black'
+                        : 'bg-white/[0.07] text-zinc-200'
+                    }`}
+                  >
+                    <Type size={13} /> Text
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditorTool((t) => (t === 'stickers' ? 'none' : 'stickers'))}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 ${
+                      editorTool === 'stickers'
+                        ? 'bg-[#7C3AED] text-white'
+                        : 'bg-white/[0.07] text-zinc-200'
+                    }`}
+                  >
+                    <Sticker size={13} /> Stickers
+                  </button>
+                  {mediaType === 'video' && mediaFile && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const trimUrl = URL.createObjectURL(mediaFile);
+                        const dur = Math.max(2, mediaDuration || 30);
+                        setTrimTarget({ file: mediaFile, url: trimUrl, duration: dur });
+                        setTrimStart(0);
+                        setTrimEnd(Math.min(dur, MAX_VIDEO_SECONDS));
+                      }}
+                      className="px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 bg-white/[0.07] hover:bg-white/15 text-[#00E5FF]"
+                    >
+                      <Scissors size={13} /> Trim Video
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowMusicSheet(true)}
+                    className="px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 bg-[#FE2C55]/25 text-[#FE2C55] border border-[#FE2C55]/40"
+                  >
+                    <Music2 size={13} /> Sound
+                  </button>
+                </div>
+
+                {/* Filter Presets & Brightness */}
+                {editorTool === 'filters' && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                      {EDITOR_FILTERS.map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setSelectedFilterId(f.id)}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 border transition ${
+                            selectedFilterId === f.id
+                              ? 'border-[#FDE047] bg-[#FDE047]/15 text-[#FDE047]'
+                              : 'border-white/10 bg-white/[0.04] text-zinc-300'
+                          }`}
+                        >
+                          <span className={`w-3 h-3 rounded-full bg-gradient-to-br ${f.swatch}`} />
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-3 text-[11px] text-zinc-300">
+                      <Sliders size={13} className="text-[#00E5FF] shrink-0" />
+                      <span className="shrink-0 font-semibold">Brightness</span>
+                      <input
+                        type="range"
+                        min={65}
+                        max={145}
+                        value={brightnessPct}
+                        onChange={(e) => setBrightnessPct(Number(e.target.value))}
+                        className="flex-1 accent-[#F59E0B]"
+                      />
+                      <span className="w-9 text-right tabular-nums">{brightnessPct}%</span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Text Overlay Tool */}
+                {editorTool === 'text' && (
+                  <div className="space-y-2">
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={overlayTextValue}
+                      onChange={(e) => setOverlayTextValue(e.target.value)}
+                      placeholder="Add text onto your video or photo..."
+                      className="w-full px-3 min-h-[38px] rounded-xl bg-black/50 border border-white/15 text-xs text-white outline-none focus:border-[#00E5FF]"
+                    />
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5">
+                        {OVERLAY_COLORS.map((col) => (
+                          <button
+                            key={col}
+                            type="button"
+                            onClick={() => setOverlayTextColor(col)}
+                            className={`w-6 h-6 rounded-full border-2 ${
+                              overlayTextColor === col ? 'border-[#00E5FF] scale-110' : 'border-white/25'
+                            }`}
+                            style={{ backgroundColor: col }}
+                            aria-label={`Text color ${col}`}
+                          />
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {(['top', 'center', 'bottom'] as const).map((pos) => (
+                          <button
+                            key={pos}
+                            type="button"
+                            onClick={() => setOverlayTextPos(pos)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold capitalize ${
+                              overlayTextPos === pos
+                                ? 'bg-[#00E5FF] text-black'
+                                : 'bg-white/10 text-zinc-300'
+                            }`}
+                          >
+                            {pos}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Quick Stickers Tool */}
+                {editorTool === 'stickers' && (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {EDITOR_STICKERS.map((st) => {
+                      const active = editorStickers.includes(st);
+                      return (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() =>
+                            setEditorStickers((prev) =>
+                              prev.includes(st)
+                                ? prev.filter((item) => item !== st)
+                                : [...prev.slice(-3), st]
+                            )
+                          }
+                          className={`w-9 h-9 rounded-xl text-lg flex items-center justify-center border transition ${
+                            active
+                              ? 'bg-[#7C3AED]/35 border-[#00E5FF] scale-105'
+                              : 'bg-white/[0.05] border-white/10'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           ) : mode === 'camera' ? (
             <div className="space-y-2.5">
-              {/* Recording Duration Presets */}
-              <div className="flex items-center justify-center gap-1.5">
-                {RECORD_PRESETS.map((p) => (
+              {/* Photo / Video Switch + Recording Duration Presets */}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1 p-1 rounded-full bg-white/[0.06] border border-white/10">
+                  {(['video', 'photo'] as const).map((ct) => (
+                    <button
+                      key={ct}
+                      type="button"
+                      disabled={isRecording}
+                      onClick={() => setCameraCaptureType(ct)}
+                      className={`px-3 py-1 rounded-full text-xs font-extrabold capitalize transition disabled:opacity-50 ${
+                        cameraCaptureType === ct
+                          ? 'bg-gradient-to-r from-[#FDE047] to-[#F59E0B] text-black'
+                          : 'text-zinc-300'
+                      }`}
+                    >
+                      {ct}
+                    </button>
+                  ))}
+                </div>
+
+                {cameraCaptureType === 'video' && (
+                  <div className="flex items-center gap-1">
+                    {RECORD_PRESETS.map((p) => (
+                      <button
+                        key={p.sec}
+                        type="button"
+                        disabled={isRecording}
+                        onClick={() => setSelectedPresetSec(p.sec)}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold transition disabled:opacity-50 ${
+                          selectedPresetSec === p.sec
+                            ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white'
+                            : 'bg-white/[0.06] text-zinc-300 border border-white/10'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Filter Ribbon inside Live Camera */}
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                {EDITOR_FILTERS.map((f) => (
                   <button
-                    key={p.sec}
+                    key={f.id}
                     type="button"
-                    disabled={isRecording}
-                    onClick={() => setSelectedPresetSec(p.sec)}
-                    className={`px-3 py-1 rounded-full text-xs font-extrabold transition disabled:opacity-50 ${
-                      selectedPresetSec === p.sec
-                        ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white'
-                        : 'bg-white/[0.06] text-zinc-300 border border-white/10'
+                    onClick={() => setSelectedFilterId(f.id)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-bold shrink-0 border ${
+                      selectedFilterId === f.id
+                        ? 'border-[#FDE047] bg-[#FDE047]/15 text-[#FDE047]'
+                        : 'border-white/10 bg-white/[0.05] text-zinc-300'
                     }`}
                   >
-                    {p.label}
+                    {f.label}
                   </button>
                 ))}
               </div>
@@ -728,13 +1330,14 @@ export function CreateMomentModal({
                   autoPlay
                   muted
                   playsInline
+                  style={{ filter: activeFilterCss }}
                   className="w-full h-full object-cover"
                 />
                 {/* Recording Progress Bar */}
                 {isRecording && (
                   <div className="absolute top-0 inset-x-0 h-1.5 bg-white/15">
                     <div
-                      className="h-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] transition-all"
+                      className="h-full bg-gradient-to-r from-[#FDE047] via-[#7C3AED] to-[#00E5FF] transition-all"
                       style={{
                         width: `${Math.min(100, (recordSeconds / Math.max(1, selectedPresetSec)) * 100)}%`,
                       }}
@@ -745,7 +1348,9 @@ export function CreateMomentModal({
                 <div className="absolute top-3 left-3 right-3 flex items-center justify-between">
                   <span className="px-3 py-1 rounded-full bg-black/75 text-xs font-bold text-white tabular-nums flex items-center gap-1.5">
                     {isRecording && <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />}
-                    {formatDuration(recordSeconds)} / {formatDuration(selectedPresetSec)}
+                    {cameraCaptureType === 'photo'
+                      ? 'Photo Ready'
+                      : `${formatDuration(recordSeconds)} / ${formatDuration(selectedPresetSec)}`}
                   </span>
                   <button
                     type="button"
@@ -754,17 +1359,38 @@ export function CreateMomentModal({
                     }
                     disabled={isRecording}
                     className="w-9 h-9 rounded-full bg-black/70 border border-white/20 flex items-center justify-center text-white disabled:opacity-40"
+                    aria-label="Flip camera"
                   >
                     <RefreshCw size={15} />
                   </button>
                 </div>
 
-                <div className="absolute bottom-4 inset-x-0 flex justify-center">
-                  {isRecording ? (
+                <div className="absolute bottom-4 inset-x-0 px-6 flex items-center justify-between">
+                  <button
+                    type="button"
+                    disabled={isRecording}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-3 py-2 rounded-2xl bg-black/70 border border-white/20 text-xs font-bold text-white flex items-center gap-1.5 disabled:opacity-40"
+                  >
+                    <Upload size={14} className="text-[#00E5FF]" /> Gallery
+                  </button>
+
+                  {cameraCaptureType === 'photo' ? (
+                    <button
+                      type="button"
+                      disabled={!cameraReady}
+                      onClick={captureCameraPhoto}
+                      className="w-16 h-16 rounded-full bg-gradient-to-br from-[#FEF08A] via-[#F59E0B] to-[#D97706] border-4 border-white flex items-center justify-center shadow-xl disabled:opacity-40"
+                      aria-label="Snap Photo"
+                    >
+                      <Camera size={24} className="text-[#1C1003]" />
+                    </button>
+                  ) : isRecording ? (
                     <button
                       type="button"
                       onClick={stopRecording}
                       className="w-16 h-16 rounded-full bg-red-600 border-4 border-white flex items-center justify-center shadow-xl animate-pulse"
+                      aria-label="Stop Recording"
                     >
                       <Square size={22} fill="white" className="text-white" />
                     </button>
@@ -773,11 +1399,21 @@ export function CreateMomentModal({
                       type="button"
                       disabled={!cameraReady}
                       onClick={startRecording}
-                      className="w-16 h-16 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] border-4 border-white flex items-center justify-center shadow-xl disabled:opacity-40"
+                      className="w-16 h-16 rounded-full bg-gradient-to-br from-[#FDE047] via-[#F59E0B] to-[#FE2C55] border-4 border-white flex items-center justify-center shadow-xl disabled:opacity-40"
+                      aria-label="Start Recording"
                     >
                       <Circle size={24} fill="white" className="text-white" />
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    disabled={isRecording}
+                    onClick={() => setShowMusicSheet(true)}
+                    className="px-3 py-2 rounded-2xl bg-black/70 border border-white/20 text-xs font-bold text-white flex items-center gap-1.5 disabled:opacity-40"
+                  >
+                    <Music2 size={14} className="text-[#FE2C55]" /> Sound
+                  </button>
                 </div>
               </div>
             </div>
@@ -789,10 +1425,10 @@ export function CreateMomentModal({
             >
               <div className="flex items-center gap-3 text-[#00E5FF]">
                 <Video size={26} />
-                <ImageIcon size={26} className="text-[#7C3AED]" />
+                <ImageIcon size={26} className="text-[#F59E0B]" />
               </div>
               <p className="font-bold text-sm">Tap to choose Video (up to 15 min) or Photo</p>
-              <p className="text-xs text-zinc-400">MP4, WebM, MOV, JPG, PNG · Auto-compressed to 720p</p>
+              <p className="text-xs text-zinc-400">MP4, WebM, MOV, JPG, PNG · Edit &amp; trim before posting</p>
             </button>
           )}
           <input
@@ -808,7 +1444,7 @@ export function CreateMomentModal({
               <div className="flex justify-between text-xs font-bold text-[#00E5FF] tabular-nums">
                 <span>
                   {compressPct !== null
-                    ? 'Optimizing video to 720p...'
+                    ? 'Applying edits & optimizing...'
                     : `Uploading Moment...${uploadEtaText ? ` (${uploadEtaText})` : ''}`}
                 </span>
                 <span>{compressPct !== null ? compressPct : uploadPct}%</span>
@@ -822,7 +1458,7 @@ export function CreateMomentModal({
             </div>
           )}
 
-          {/* Caption + @FLOW AI Caption Assist + FLOW Keyboard */}
+          {/* Caption + Music + FLOW Keyboard */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-bold text-zinc-300">Caption</label>
@@ -862,7 +1498,7 @@ export function CreateMomentModal({
             />
           </div>
 
-          {/* Hashtags & Music */}
+          {/* Hashtags & Music + Audio Trimmer */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
@@ -901,26 +1537,17 @@ export function CreateMomentModal({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    onClick={() => setShowAudioTrimmer((v) => !v)}
+                    className="text-[11px] font-bold text-[#FDE047] flex items-center gap-0.5 hover:underline"
+                  >
+                    <Scissors size={11} /> Trim Audio
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setShowMusicSheet(true)}
                     className="text-[11px] font-bold text-[#FE2C55] hover:underline"
                   >
                     + Add music
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      openKeyboard({
-                        id: 'moment-music',
-                        label: 'Music / Sound Name',
-                        placeholder: 'Original Sound',
-                        text: musicName,
-                        onChange: (next) => setMusicName(next.slice(0, 80)),
-                      })
-                    }
-                    className="text-[11px] text-[#00E5FF] flex items-center gap-1"
-                    title="FLOW Keyboard"
-                  >
-                    <Keyboard size={12} />
                   </button>
                 </div>
               </div>
@@ -944,7 +1571,9 @@ export function CreateMomentModal({
                         ? selectedTrack.title
                         : `${selectedTrack.title} — ${selectedTrack.artist}`}
                     </p>
-                    <p className="text-[10px] text-zinc-300 truncate">{selectedTrack.category}</p>
+                    <p className="text-[10px] text-zinc-300 truncate tabular-nums">
+                      {selectedTrack.category} · {formatDuration(audioTrimStart)}–{formatDuration(audioTrimEnd)}
+                    </p>
                   </div>
                   <button
                     type="button"
@@ -956,6 +1585,7 @@ export function CreateMomentModal({
                   <button
                     type="button"
                     onClick={() => {
+                      stopAudioTrimPreview();
                       setSelectedTrack(null);
                       setMusicName('Original Sound');
                     }}
@@ -971,12 +1601,98 @@ export function CreateMomentModal({
                   maxLength={80}
                   value={musicName}
                   onChange={(e) => setMusicName(e.target.value)}
-                  placeholder="Original Sound"
+                  placeholder="Original Sound (auto-syncs from video)"
                   className="w-full px-3.5 min-h-[42px] rounded-2xl bg-white/[0.06] border border-white/10 text-sm text-white outline-none focus:border-[#00E5FF]"
                 />
               )}
             </div>
           </div>
+
+          {/* Audio Trimmer Studio (always available for selected music or video sound) */}
+          {(showAudioTrimmer || Boolean(selectedTrack)) && (
+            <div className="p-3.5 rounded-2xl bg-[#141420] border border-[#FDE047]/30 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Scissors size={15} className="text-[#FDE047] shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-extrabold text-white truncate">
+                      Trim Audio Clip ({Math.max(1, audioTrimEnd - audioTrimStart)}s selected)
+                    </p>
+                    <p className="text-[10px] text-zinc-400 tabular-nums">
+                      {formatDuration(audioTrimStart)} to {formatDuration(audioTrimEnd)} · Total{' '}
+                      {formatDuration(audioTotalDuration)}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={toggleAudioTrimPreview}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 ${
+                    audioTrimPlaying
+                      ? 'bg-[#FE2C55] text-white'
+                      : 'bg-gradient-to-r from-[#FDE047] to-[#F59E0B] text-black'
+                  }`}
+                >
+                  {audioTrimPlaying ? <Pause size={13} /> : <Play size={13} />}
+                  {audioTrimPlaying ? 'Stop' : 'Preview Trim'}
+                </button>
+              </div>
+
+              {/* Waveform visual showing trimmed selection */}
+              <div className="h-9 rounded-xl bg-black/45 px-2 flex items-center gap-1 overflow-hidden">
+                {AUDIO_WAVE_BARS.map((h, i) => {
+                  const pct = (i / (AUDIO_WAVE_BARS.length - 1)) * audioTotalDuration;
+                  const inRange = pct >= audioTrimStart && pct <= audioTrimEnd;
+                  return (
+                    <div
+                      key={i}
+                      className={`flex-1 rounded-full transition-colors ${
+                        inRange ? 'bg-gradient-to-t from-[#F59E0B] to-[#FDE047]' : 'bg-white/15'
+                      }`}
+                      style={{ height: `${h}%` }}
+                    />
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-[11px]">
+                <div>
+                  <div className="flex justify-between font-bold text-zinc-300 mb-1 tabular-nums">
+                    <span>Start</span>
+                    <span className="text-[#FDE047]">{formatDuration(audioTrimStart)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(0, audioTotalDuration - 2)}
+                    value={audioTrimStart}
+                    onChange={(e) => {
+                      const nextStart = Number(e.target.value);
+                      setAudioTrimStart(nextStart);
+                      if (audioTrimEnd <= nextStart + 1) {
+                        setAudioTrimEnd(Math.min(audioTotalDuration, nextStart + 10));
+                      }
+                    }}
+                    className="w-full accent-[#F59E0B]"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between font-bold text-zinc-300 mb-1 tabular-nums">
+                    <span>End</span>
+                    <span className="text-[#00E5FF]">{formatDuration(audioTrimEnd)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={Math.min(audioTotalDuration, audioTrimStart + 2)}
+                    max={audioTotalDuration}
+                    value={audioTrimEnd}
+                    onChange={(e) => setAudioTrimEnd(Number(e.target.value))}
+                    className="w-full accent-[#00E5FF]"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Category */}
           <div className="space-y-1.5">
@@ -1157,13 +1873,28 @@ export function CreateMomentModal({
         selectedTrackId={selectedTrack?.id}
         onClose={() => setShowMusicSheet(false)}
         onUseTrack={(track) => {
+          stopAudioTrimPreview();
+          const parsed = parseAudioTrimBounds(track.previewUrl || '');
+          const totalDur = Math.max(15, Math.round(track.duration || 30));
           setSelectedTrack(track);
+          setMixVideoOriginalAudio(false);
+          setAudioTotalDuration(totalDur);
+          setAudioTrimStart(parsed.startSec || 0);
+          setAudioTrimEnd(
+            parsed.endSec !== null ? Math.min(totalDur, parsed.endSec) : totalDur
+          );
+          setShowAudioTrimmer(true);
           setMusicName(
             (track.isOriginalSound
               ? track.title
               : `${track.title} — ${track.artist}`
             ).slice(0, 80)
           );
+          if (mediaType === 'video' && previewVideoRef.current) {
+            previewVideoRef.current.currentTime = 0;
+            previewVideoRef.current.play().catch(() => {});
+          }
+          showToast(`Added "${track.title}" to your Moment`, 'success');
         }}
       />
     </div>

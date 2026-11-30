@@ -50,7 +50,7 @@ export async function verifyRequiredTables(): Promise<string[]> {
   const missing: string[] = [];
   await Promise.all(
     required.map(async (table) => {
-      const { error } = await supabase.from(table).select('*', { head: true, count: 'exact' });
+      const { error } = await supabase.from(table).select('id').limit(1);
       if (
         error &&
         (error.code === '42P01' ||

@@ -227,14 +227,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let mounted = true;
     (async () => {
-      await checkSchema();
+      checkSchema().catch(() => []);
       const { data } = await supabase.auth.getSession();
       if (!mounted) return;
       setSession(data.session);
       if (data.session?.user) {
         await loadOrSyncUserProfile(data.session.user);
       }
-      setLoading(false);
+      if (mounted) setLoading(false);
     })();
 
     const { data: listener } = supabase.auth.onAuthStateChange(async (_event, newSession) => {

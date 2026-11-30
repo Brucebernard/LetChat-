@@ -20,7 +20,12 @@ import {
 import { KeyboardSize, KeyboardTheme, useSettings } from '../../context/SettingsContext';
 import { useTheme } from '../../context/ThemeContext';
 import { playKeypressSound } from '../../utils/messageSounds';
-import { AUTOCORRECT_MAP, getDictionarySuggestions } from '../../utils/keyboardDictionary';
+import {
+  AUTOCORRECT_MAP,
+  getDictionarySuggestions,
+  learnDictionaryWord,
+  learnWordsFromMessage,
+} from '../../utils/keyboardDictionary';
 
 type KeyboardMode = 'abc' | '123' | 'emoji' | 'gif' | 'settings';
 type ShiftMode = 'off' | 'once' | 'caps';
@@ -308,15 +313,17 @@ const LetChatKeyboard = memo(function LetChatKeyboard({
   const modeRef = useRef(mode);
   modeRef.current = mode;
 
+  const prevVisibleRef = useRef(visible);
   useEffect(() => {
-    if (!keyboardAutoCap) {
-      setShiftMode((cur) => (cur === 'caps' ? 'caps' : 'off'));
-      return;
+    if (visible && !prevVisibleRef.current) {
+      if (!keyboardAutoCap) {
+        setShiftMode((cur) => (cur === 'caps' ? 'caps' : 'off'));
+      } else if (shouldAutoCapitalize(latestTextRef.current, latestCursorRef.current)) {
+        setShiftMode((cur) => (cur === 'caps' ? 'caps' : 'once'));
+      }
     }
-    if (shouldAutoCapitalize(text, cursorPos)) {
-      setShiftMode((cur) => (cur === 'caps' ? 'caps' : 'once'));
-    }
-  }, [text, cursorPos, keyboardAutoCap]);
+    prevVisibleRef.current = visible;
+  }, [visible, keyboardAutoCap]);
 
   useEffect(() => {
     if (mode !== 'gif') return;
@@ -382,6 +389,11 @@ const LetChatKeyboard = memo(function LetChatKeyboard({
         baseCursor = corrected.nextCursor;
       }
 
+      if (charToInsert === ' ' || charToInsert === '.' || charToInsert === ',') {
+        const lastWordMatch = baseText.slice(0, baseCursor).match(/([A-Za-zÀ-ÿ'ɛɔƐƆ]+)$/);
+        if (lastWordMatch) learnDictionaryWord(lastWordMatch[1]);
+      }
+
       const nextText = `${baseText.slice(0, baseCursor)}${charToInsert}${baseText.slice(baseCursor)}`;
       const nextCursor = baseCursor + charToInsert.length;
       latestTextRef.current = nextText;
@@ -392,8 +404,12 @@ const LetChatKeyboard = memo(function LetChatKeyboard({
         if (shiftModeRef.current === 'once') {
           setShiftMode('off');
         }
-      } else if (keyboardAutoCap && shouldAutoCapitalize(nextText, nextCursor)) {
-        setShiftMode((cur) => (cur === 'caps' ? 'caps' : 'once'));
+      } else if (keyboardAutoCap) {
+        if (shouldAutoCapitalize(nextText, nextCursor)) {
+          if (shiftModeRef.current === 'off') setShiftMode('once');
+        } else if (shiftModeRef.current === 'once') {
+          setShiftMode('off');
+        }
       }
     },
     [keyboardAutoCap, keyboardAutoCorrect]
@@ -557,6 +573,7 @@ const LetChatKeyboard = memo(function LetChatKeyboard({
   const applyDictionaryWord = (word: string) => {
     if (!dictionaryResult) return;
     triggerFeedback();
+    learnDictionaryWord(word);
     const curText = latestTextRef.current;
     const curPos = Math.max(0, Math.min(latestCursorRef.current, curText.length));
     const startIdx = dictionaryResult.wordStartIndex;
@@ -567,7 +584,20 @@ const LetChatKeyboard = memo(function LetChatKeyboard({
     latestTextRef.current = nextText;
     latestCursorRef.current = nextCursor;
     onChangeText(nextText, nextCursor);
-    if (shiftMode === 'once') setShiftMode('off');
+    if (keyboardAutoCap && shouldAutoCapitalize(nextText, nextCursor)) {
+      if (shiftModeRef.current === 'off') setShiftMode('once');
+    } else if (shiftModeRef.current === 'once') {
+      setShiftMode('off');
+    }
+  };
+
+  const syncShiftAfterDelete = (nextText: string, nextCursor: number) => {
+    if (!keyboardAutoCap) return;
+    if (shouldAutoCapitalize(nextText, nextCursor)) {
+      if (shiftModeRef.current === 'off') setShiftMode('once');
+    } else if (shiftModeRef.current === 'once') {
+      setShiftMode('off');
+    }
   };
 
   const deleteSingleChar = () => {
@@ -583,6 +613,7 @@ const LetChatKeyboard = memo(function LetChatKeyboard({
     latestTextRef.current = nextText;
     latestCursorRef.current = nextPrefix.length;
     onChangeText(nextText, nextPrefix.length);
+    syncShiftAfterDelete(nextText, nextPrefix.length);
   };
 
   const deleteWholeWord = () => {
@@ -598,6 +629,7 @@ const LetChatKeyboard = memo(function LetChatKeyboard({
     latestTextRef.current = nextText;
     latestCursorRef.current = nextPrefix.length;
     onChangeText(nextText, nextPrefix.length);
+    syncShiftAfterDelete(nextText, nextPrefix.length);
   };
 
   const handleShiftPress = () => {
@@ -617,6 +649,7 @@ const LetChatKeyboard = memo(function LetChatKeyboard({
     const finalText = keyboardAutoCorrect
       ? applyAutoCorrectAtCursor(latestTextRef.current, latestCursorRef.current).nextValue
       : latestTextRef.current;
+    learnWordsFromMessage(finalText);
     onSend(finalText);
   };
 
@@ -918,6 +951,7 @@ const LetChatKeyboard = memo(function LetChatKeyboard({
           <div className="flex-1 overflow-y-auto px-2.5 py-1.5 space-y-1.5">
             <div className="flex items-center gap-1.5">
               <input
+                data-no-flow-keyboard="true"
                 value={gifQuery}
                 onChange={(e) => setGifQuery(e.target.value)}
                 placeholder="Search GIFs..."

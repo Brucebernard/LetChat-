@@ -469,7 +469,9 @@ CREATE POLICY "auth_media_insert" ON storage.objects FOR INSERT TO authenticated
 DROP POLICY IF EXISTS "auth_media_update" ON storage.objects;
 CREATE POLICY "auth_media_update" ON storage.objects FOR UPDATE TO authenticated USING (bucket_id IN ('letchat-media', 'chat-media'));
 
--- 8B. ORIGINAL SOUNDS & NOTIFICATIONS
+-- 8B. ORIGINAL SOUNDS, AUTOMATED TRIGGER & NOTIFICATIONS
+DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS pg_net WITH SCHEMA extensions; EXCEPTION WHEN OTHERS THEN NULL; END $$;
+
 CREATE TABLE IF NOT EXISTS original_sounds (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   title TEXT,
@@ -480,6 +482,9 @@ CREATE TABLE IF NOT EXISTS original_sounds (
   use_count INT DEFAULT 0,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_original_sounds_moment_id
+  ON original_sounds(moment_id)
+  WHERE moment_id IS NOT NULL;
 ALTER TABLE original_sounds ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "original_sounds_all" ON original_sounds;
 CREATE POLICY "original_sounds_all" ON original_sounds FOR ALL TO authenticated USING (true) WITH CHECK (true);
@@ -492,6 +497,78 @@ BEGIN
   WHERE id = sound_id;
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
+
+CREATE OR REPLACE FUNCTION trigger_extract_audio_on_moment_insert()
+RETURNS TRIGGER AS $$
+DECLARE
+  clean_handle TEXT := 'creator';
+  creator_avatar TEXT := NULL;
+  resolved_title TEXT;
+  derived_audio_url TEXT;
+BEGIN
+  IF COALESCE(TRIM(NEW.video_url), '') = '' THEN
+    RETURN NEW;
+  END IF;
+
+  -- 1. Invoke the 'extract-audio' Supabase Edge Function via pg_net if enabled
+  BEGIN
+    PERFORM net.http_post(
+      url := 'https://lqgixqbciaperisapfnm.supabase.co/functions/v1/extract-audio',
+      headers := jsonb_build_object('Content-Type', 'application/json'),
+      body := jsonb_build_object(
+        'type', 'INSERT',
+        'table', 'moments',
+        'momentId', NEW.id,
+        'videoUrl', NEW.video_url,
+        'userId', NEW.user_id,
+        'musicName', NEW.music_name,
+        'record', to_jsonb(NEW)
+      )
+    );
+  EXCEPTION WHEN OTHERS THEN
+    NULL;
+  END;
+
+  -- 2. Automatically register the new track in original_sounds for discovery
+  IF NEW.sound_id IS NULL THEN
+    SELECT
+      COALESCE(NULLIF(TRIM(username), ''), 'creator'),
+      NULLIF(TRIM(avatar_url), '')
+    INTO clean_handle, creator_avatar
+    FROM profiles
+    WHERE id = NEW.user_id;
+
+    resolved_title := COALESCE(
+      NULLIF(TRIM(NEW.music_name), ''),
+      'Original Sound - @' || REPLACE(COALESCE(clean_handle, 'creator'), '@', '')
+    );
+
+    IF COALESCE(TRIM(NEW.audio_url), '') <> '' THEN
+      derived_audio_url := TRIM(NEW.audio_url);
+    ELSIF POSITION('/upload/' IN NEW.video_url) > 0 THEN
+      derived_audio_url := REGEXP_REPLACE(
+        REPLACE(NEW.video_url, '/upload/', '/upload/vc_auto,ac_aac/'),
+        '\\.(mp4|mov|webm)(\\?.*)?$',
+        '.mp3\\2',
+        'i'
+      );
+    ELSE
+      derived_audio_url := TRIM(NEW.video_url);
+    END IF;
+
+    INSERT INTO original_sounds (title, creator_id, moment_id, audio_url, cover_url, use_count)
+    VALUES (resolved_title, NEW.user_id, NEW.id, derived_audio_url, creator_avatar, 0)
+    ON CONFLICT (moment_id) WHERE moment_id IS NOT NULL DO NOTHING;
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+DROP TRIGGER IF EXISTS trg_moments_auto_extract_audio ON moments;
+CREATE TRIGGER trg_moments_auto_extract_audio
+  AFTER INSERT ON moments
+  FOR EACH ROW EXECUTE FUNCTION trigger_extract_audio_on_moment_insert();
 
 CREATE TABLE IF NOT EXISTS notifications (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

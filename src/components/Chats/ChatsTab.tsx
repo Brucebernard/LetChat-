@@ -208,16 +208,25 @@ export default function ChatsTab({
 
   useEffect(() => {
     loadChats();
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = () => {
+      if (reloadTimer) clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(() => {
+        loadChats();
+      }, 350);
+    };
+
     const ch = supabase
-      .channel('chats-list-sync')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, loadChats)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'friends' }, loadChats)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, loadChats)
+      .channel(`chats-list-sync-${profile?.id || 'anon'}`)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, scheduleReload)
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'messages' }, scheduleReload)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'friends' }, scheduleReload)
       .subscribe();
     return () => {
+      if (reloadTimer) clearTimeout(reloadTimer);
       supabase.removeChannel(ch);
     };
-  }, [loadChats]);
+  }, [loadChats, profile?.id]);
 
   const openDirectChat = (targetUser: Profile) => {
     if (!profile) return;

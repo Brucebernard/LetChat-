@@ -283,6 +283,120 @@ export function getVideoMetadata(
   });
 }
 
+export interface MediaOverlayText {
+  text: string;
+  color: string;
+  position: 'top' | 'center' | 'bottom';
+}
+
+export interface EditedImageOptions {
+  filterCss?: string;
+  overlayText?: MediaOverlayText | null;
+  stickers?: string[];
+  lowDataMode?: boolean;
+  isSlowNetwork?: boolean;
+}
+
+export async function renderEditedImageFile(
+  file: File,
+  opts: EditedImageOptions = {}
+): Promise<File> {
+  const {
+    filterCss = 'none',
+    overlayText = null,
+    stickers = [],
+    lowDataMode = false,
+    isSlowNetwork = false,
+  } = opts;
+
+  const hasFilter = filterCss && filterCss !== 'none';
+  const hasText = Boolean(overlayText?.text?.trim());
+  const hasStickers = stickers.length > 0;
+  if (!hasFilter && !hasText && !hasStickers) {
+    return compressImage(file, { lowDataMode, isSlowNetwork });
+  }
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const i = new Image();
+    const objUrl = URL.createObjectURL(file);
+    i.onload = () => {
+      URL.revokeObjectURL(objUrl);
+      resolve(i);
+    };
+    i.onerror = (err) => {
+      URL.revokeObjectURL(objUrl);
+      reject(err);
+    };
+    i.src = objUrl;
+  }).catch(() => null);
+
+  if (!img) return compressImage(file, { lowDataMode, isSlowNetwork });
+
+  const maxDim = lowDataMode || isSlowNetwork ? 720 : 1280;
+  let w = img.naturalWidth || img.width || 720;
+  let h = img.naturalHeight || img.height || 1080;
+  if (w > maxDim || h > maxDim) {
+    const ratio = Math.min(maxDim / w, maxDim / h);
+    w = Math.max(1, Math.round(w * ratio));
+    h = Math.max(1, Math.round(h * ratio));
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return compressImage(file, { lowDataMode, isSlowNetwork });
+
+  if (hasFilter && 'filter' in ctx) {
+    ctx.filter = filterCss;
+  }
+  ctx.drawImage(img, 0, 0, w, h);
+  ctx.filter = 'none';
+
+  if (hasStickers) {
+    const stickerSize = Math.max(28, Math.round(w * 0.1));
+    ctx.font = `${stickerSize}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const startX = w * 0.5 - ((Math.min(stickers.length, 4) - 1) * stickerSize * 1.1) / 2;
+    stickers.slice(0, 4).forEach((emoji, idx) => {
+      ctx.fillText(emoji, startX + idx * stickerSize * 1.1, h * 0.18);
+    });
+  }
+
+  if (hasText && overlayText) {
+    const fontSize = Math.max(22, Math.round(w * 0.055));
+    ctx.font = `800 ${fontSize}px system-ui, -apple-system, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const yPos =
+      overlayText.position === 'top'
+        ? h * 0.16
+        : overlayText.position === 'bottom'
+          ? h * 0.82
+          : h * 0.5;
+    const label = overlayText.text.trim().slice(0, 80);
+    const metrics = ctx.measureText(label);
+    const padX = Math.round(fontSize * 0.55);
+    const padY = Math.round(fontSize * 0.32);
+    const boxW = Math.min(w * 0.9, metrics.width + padX * 2);
+    const boxH = fontSize + padY * 2;
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.52)';
+    ctx.beginPath();
+    ctx.roundRect?.(w / 2 - boxW / 2, yPos - boxH / 2, boxW, boxH, 12);
+    ctx.fill();
+    ctx.fillStyle = overlayText.color || '#FFFFFF';
+    ctx.fillText(label, w / 2, yPos, w * 0.84);
+  }
+
+  const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/jpeg', 0.86));
+  if (!blob) return compressImage(file, { lowDataMode, isSlowNetwork });
+  const editedFile = new File([blob], file.name.replace(/\.[^.]+$/, '_edited.jpg'), {
+    type: 'image/jpeg',
+  });
+  return compressImage(editedFile, { lowDataMode, isSlowNetwork });
+}
+
 async function transcodeVideoWithRange(
   file: File,
   options: {
@@ -292,6 +406,9 @@ async function transcodeVideoWithRange(
     targetMaxBytes?: number;
     onProgress?: (pct: number) => void;
     forceProcess?: boolean;
+    filterCss?: string;
+    overlayText?: MediaOverlayText | null;
+    stickers?: string[];
   }
 ): Promise<File> {
   const {
@@ -301,10 +418,15 @@ async function transcodeVideoWithRange(
     targetMaxBytes = 5 * 1024 * 1024,
     onProgress,
     forceProcess = false,
+    filterCss = 'none',
+    overlayText = null,
+    stickers = [],
   } = options;
 
+  const hasFilter = Boolean(filterCss && filterCss !== 'none');
+  const hasOverlay = Boolean(overlayText?.text?.trim()) || stickers.length > 0;
   const hasTrim = startSec > 0 || (typeof endSec === 'number' && endSec > 0);
-  if (!forceProcess && !hasTrim && file.size <= targetMaxBytes) {
+  if (!forceProcess && !hasTrim && !hasFilter && !hasOverlay && file.size <= targetMaxBytes) {
     return file;
   }
   if (typeof MediaRecorder === 'undefined') {
@@ -412,7 +534,10 @@ async function transcodeVideoWithRange(
       recorder.onstop = () => {
         cleanup();
         const blob = new Blob(chunks, { type: 'video/webm' });
-        if (blob.size > 0 && (hasTrim || blob.size < file.size || file.size > targetMaxBytes)) {
+        if (
+          blob.size > 0 &&
+          (hasTrim || hasFilter || hasOverlay || blob.size < file.size || file.size > targetMaxBytes)
+        ) {
           resolve(
             new File([blob], file.name.replace(/\.[^.]+$/, '.webm'), { type: 'video/webm' })
           );
@@ -423,7 +548,45 @@ async function transcodeVideoWithRange(
 
       const draw = () => {
         if (stopped || video.paused || video.ended) return;
+        if (hasFilter && 'filter' in ctx) {
+          ctx.filter = filterCss;
+        }
         ctx.drawImage(video, 0, 0, targetWidth, evenHeight);
+        ctx.filter = 'none';
+
+        if (stickers.length > 0) {
+          const stickerSize = Math.max(24, Math.round(targetWidth * 0.09));
+          ctx.font = `${stickerSize}px sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const startX =
+            targetWidth * 0.5 - ((Math.min(stickers.length, 4) - 1) * stickerSize * 1.1) / 2;
+          stickers.slice(0, 4).forEach((emoji, idx) => {
+            ctx.fillText(emoji, startX + idx * stickerSize * 1.1, evenHeight * 0.16);
+          });
+        }
+
+        if (overlayText?.text?.trim()) {
+          const fontSize = Math.max(18, Math.round(targetWidth * 0.055));
+          ctx.font = `800 ${fontSize}px system-ui, -apple-system, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const yPos =
+            overlayText.position === 'top'
+              ? evenHeight * 0.16
+              : overlayText.position === 'bottom'
+                ? evenHeight * 0.82
+                : evenHeight * 0.5;
+          const label = overlayText.text.trim().slice(0, 80);
+          ctx.fillStyle = 'rgba(0,0,0,0.5)';
+          const metrics = ctx.measureText(label);
+          const boxW = Math.min(targetWidth * 0.9, metrics.width + fontSize);
+          const boxH = fontSize * 1.65;
+          ctx.fillRect(targetWidth / 2 - boxW / 2, yPos - boxH / 2, boxW, boxH);
+          ctx.fillStyle = overlayText.color || '#FFFFFF';
+          ctx.fillText(label, targetWidth / 2, yPos, targetWidth * 0.84);
+        }
+
         if (onProgress) {
           const elapsed = Math.max(0, video.currentTime - safeStart);
           onProgress(Math.min(99, Math.round((elapsed / segDuration) * 100)));
@@ -467,19 +630,33 @@ async function transcodeVideoWithRange(
 
 export async function compressVideoForNetwork(
   file: File,
-  options: { lowDataMode?: boolean; isSlowNetwork?: boolean } = {},
+  options: {
+    lowDataMode?: boolean;
+    isSlowNetwork?: boolean;
+    filterCss?: string;
+    overlayText?: MediaOverlayText | null;
+    stickers?: string[];
+  } = {},
   onProgress?: (pct: number) => void
 ): Promise<File> {
   const lowOrSlow = Boolean(options.lowDataMode || options.isSlowNetwork);
   const maxHeight = lowOrSlow ? 480 : 720;
   const targetMaxBytes = lowOrSlow ? 1.8 * 1024 * 1024 : 5 * 1024 * 1024;
-  if (file.size <= targetMaxBytes) {
+  const hasEdits =
+    Boolean(options.filterCss && options.filterCss !== 'none') ||
+    Boolean(options.overlayText?.text?.trim()) ||
+    Boolean(options.stickers && options.stickers.length > 0);
+  if (file.size <= targetMaxBytes && !hasEdits) {
     return file;
   }
   return transcodeVideoWithRange(file, {
     maxHeight,
     targetMaxBytes,
     onProgress,
+    forceProcess: hasEdits,
+    filterCss: options.filterCss,
+    overlayText: options.overlayText,
+    stickers: options.stickers,
   });
 }
 
@@ -502,7 +679,12 @@ export async function trimVideoSegment(
   file: File,
   startSec: number,
   endSec: number,
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  edits?: {
+    filterCss?: string;
+    overlayText?: MediaOverlayText | null;
+    stickers?: string[];
+  }
 ): Promise<File> {
   return transcodeVideoWithRange(file, {
     startSec,
@@ -511,6 +693,9 @@ export async function trimVideoSegment(
     targetMaxBytes: 5 * 1024 * 1024,
     onProgress,
     forceProcess: true,
+    filterCss: edits?.filterCss,
+    overlayText: edits?.overlayText,
+    stickers: edits?.stickers,
   });
 }
 

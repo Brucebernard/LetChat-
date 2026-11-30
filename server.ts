@@ -720,6 +720,127 @@ async function createApp() {
     );
   });
 
+  function isAllowedAudioStreamUrl(rawUrl: string, allowCdnStorageRedirect = false): boolean {
+    if (!isSafePublicHttpUrl(rawUrl)) return false;
+    try {
+      const parsed = new URL(rawUrl.trim());
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === 'audius.co' ||
+        host.endsWith('.audius.co') ||
+        host === 'archive.org' ||
+        host.endsWith('.archive.org') ||
+        host.endsWith('.supabase.co') ||
+        host === 'res.cloudinary.com' ||
+        host.endsWith('.audiusindex.org') ||
+        host.endsWith('.staked.cloud') ||
+        host.endsWith('.figment.io') ||
+        host.endsWith('.monophonic.digital') ||
+        host.endsWith('.open-audio-validator.com') ||
+        host.endsWith('.theblueprint.xyz')
+      ) {
+        return true;
+      }
+      if (
+        allowCdnStorageRedirect &&
+        parsed.protocol === 'https:' &&
+        (host.endsWith('.r2.cloudflarestorage.com') ||
+          host.endsWith('.cloudflarestorage.com') ||
+          host.endsWith('.amazonaws.com'))
+      ) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  app.get('/api/stream', async (req: Request, res: Response) => {
+    const rawParam = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawParam) {
+      res.status(400).json({ error: 'No url' });
+      return;
+    }
+
+    let currentUrl = rawParam;
+    if (!isAllowedAudioStreamUrl(currentUrl, false)) {
+      res.status(403).json({ error: 'Blocked host' });
+      return;
+    }
+
+    try {
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+
+      let upstream: globalThis.Response | null = null;
+      for (let hop = 0; hop < 4; hop++) {
+        const parsedHost = new URL(currentUrl).hostname.toLowerCase();
+        const isAudius = parsedHost === 'audius.co' || parsedHost.endsWith('.audius.co');
+        const reqHeaders: Record<string, string> = {
+          ...(isAudius ? getAudiusAuthHeaders() : {}),
+          'User-Agent': 'LetChat/1.0',
+          Accept: 'audio/*,*/*',
+        };
+        if (rangeHeader) {
+          reqHeaders.Range = rangeHeader;
+        }
+
+        const resp = await fetch(currentUrl, {
+          headers: reqHeaders,
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+
+        if (resp.status >= 300 && resp.status < 400) {
+          const location = resp.headers.get('location');
+          if (!location) break;
+          const resolvedNext = new URL(location, currentUrl).toString();
+          if (!isAllowedAudioStreamUrl(resolvedNext, true)) {
+            clearTimeout(timer);
+            res.status(403).json({ error: 'Blocked redirect host' });
+            return;
+          }
+          currentUrl = resolvedNext;
+          continue;
+        }
+
+        upstream = resp;
+        break;
+      }
+
+      clearTimeout(timer);
+
+      if (!upstream || (!upstream.ok && upstream.status !== 206)) {
+        res.status(upstream?.status || 502).json({ error: 'Upstream failed' });
+        return;
+      }
+
+      const contentLength = Number(upstream.headers.get('content-length') || 0);
+      if (contentLength > 25 * 1024 * 1024) {
+        res.status(413).json({ error: 'Audio stream exceeds size limit' });
+        return;
+      }
+
+      const contentType = upstream.headers.get('content-type') || 'audio/mpeg';
+      const contentRange = upstream.headers.get('content-range');
+      const acceptRanges = upstream.headers.get('accept-ranges');
+
+      res.status(upstream.status);
+      res.setHeader('Content-Type', contentType);
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.send(buf);
+    } catch {
+      res.status(502).json({ error: 'Proxy failed' });
+    }
+  });
+
 async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
   const apiKey = process.env.TMDB_API_KEY?.trim();
   const token = process.env.TMDB_ACCESS_TOKEN?.trim();

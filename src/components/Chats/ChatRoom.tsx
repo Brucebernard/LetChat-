@@ -33,6 +33,7 @@ import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
 import { useToast } from '../../context/ToastContext';
+import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useUserProfile } from '../../context/UserProfileContext';
 import {
   compressImage,
@@ -145,6 +146,7 @@ export default function ChatRoom({
     customWallpaperUrl: globalCustomWallpaperUrl,
   } = useSettings();
   const { showToast } = useToast();
+  const { closeKeyboard } = useFlowKeyboard();
   const { openUserProfile } = useUserProfile();
 
   const initialReceiverId = !chat.isGroup
@@ -2492,6 +2494,7 @@ export default function ChatRoom({
             tabIndex={0}
             aria-label="Type message..."
             onClick={() => {
+              closeKeyboard();
               setShowAttach(false);
               setShowEmoji(false);
               setShowStickers(false);
@@ -2499,6 +2502,7 @@ export default function ChatRoom({
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !showKeyboard) {
+                closeKeyboard();
                 setShowKeyboard(true);
               }
             }}

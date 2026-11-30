@@ -45,7 +45,6 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<BottomTab>('Chats');
   const [showBottomTabs, setShowBottomTabs] = useState<boolean>(true);
   const [isDetailOpen, setIsDetailOpen] = useState<boolean>(false);
-  const [showSplash, setShowSplash] = useState<boolean>(true);
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(
     () => window.location.pathname === '/admin'
   );
@@ -60,8 +59,6 @@ export default function App() {
 
   useEffect(() => {
     preloadMessageSounds();
-    const timer = setTimeout(() => setShowSplash(false), 250);
-    return () => clearTimeout(timer);
   }, []);
 
   // Preload Chats, Moments, and News in the background so tab switches render instantaneously
@@ -125,13 +122,13 @@ export default function App() {
               .from('moments')
               .select('*, author:profiles(*)')
               .order('created_at', { ascending: false })
-              .limit(30);
+              .limit(20);
             if (mErr) {
               const fb = await supabase
                 .from('moments')
                 .select('*')
                 .order('created_at', { ascending: false })
-                .limit(30);
+                .limit(20);
               momentsRows = fb.data;
             }
             if (cancelled || !momentsRows) return;
@@ -456,7 +453,7 @@ export default function App() {
     })();
   }, [profile, showToast]);
 
-  if (showSplash || loading) {
+  if (loading) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-[#0A0A0A] text-white gap-4 relative overflow-hidden">
         <div

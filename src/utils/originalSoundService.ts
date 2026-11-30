@@ -22,6 +22,37 @@ export interface AppNotificationRecord {
   created_at: string;
 }
 
+const SYNCED_MUSIC_BOX_KEY = 'letchat_synced_music_box_v1';
+export const MUSIC_BOX_SYNCED_EVENT = 'flow:music-box-synced';
+
+function loadLocalSyncedSounds(): OriginalSoundRecord[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(SYNCED_MUSIC_BOX_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? (parsed as OriginalSoundRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalSyncedSound(record: OriginalSoundRecord): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const existing = loadLocalSyncedSounds();
+      const filtered = existing.filter(
+        (r) => r.id !== record.id && (r.moment_id ? r.moment_id !== record.moment_id : true)
+      );
+      localStorage.setItem(SYNCED_MUSIC_BOX_KEY, JSON.stringify([record, ...filtered].slice(0, 60)));
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(MUSIC_BOX_SYNCED_EVENT, { detail: record }));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function deriveFallbackAudioUrl(videoUrl: string): string {
   const trimmed = videoUrl.trim();
   if (!trimmed) return '';
@@ -80,7 +111,7 @@ export async function detectVideoHasAudio(file: File): Promise<boolean> {
   });
 }
 
-// When user posts a Moment, call this
+// When user posts a Moment, call this to auto-sync the video sound into the app Music Box
 export async function createOriginalSound(
   supabase: SupabaseClient,
   params: {
@@ -90,9 +121,10 @@ export async function createOriginalSound(
     momentId: string;
     coverUrl?: string | null;
     isMuted?: boolean;
+    customTitle?: string | null;
   }
 ): Promise<OriginalSoundRecord | null> {
-  const { videoUrl, userId, username, momentId, coverUrl, isMuted } = params;
+  const { videoUrl, userId, username, momentId, coverUrl, isMuted, customTitle } = params;
   if (!videoUrl || isMuted) return null;
 
   let extractedAudioUrl: string | null = null;
@@ -113,10 +145,25 @@ export async function createOriginalSound(
   if (!finalAudioUrl) return null;
 
   const cleanUsername = (username || 'creator').replace(/^@+/, '').trim() || 'creator';
+  const title = (customTitle || '').trim() || `Original Sound - @${cleanUsername}`;
+
+  // Check if DB trigger already registered this moment's original sound
+  const { data: existingRow } = await supabase
+    .from('original_sounds')
+    .select('*')
+    .eq('moment_id', momentId)
+    .maybeSingle();
+
+  if (existingRow) {
+    const rec = existingRow as OriginalSoundRecord;
+    saveLocalSyncedSound(rec);
+    return rec;
+  }
+
   const { data: sound, error: insertError } = await supabase
     .from('original_sounds')
     .insert({
-      title: `Original Sound - @${cleanUsername}`,
+      title,
       creator_id: userId,
       moment_id: momentId,
       audio_url: finalAudioUrl,
@@ -126,8 +173,25 @@ export async function createOriginalSound(
     .select()
     .single();
 
-  if (insertError || !sound) return null;
-  return sound as OriginalSoundRecord;
+  if (!insertError && sound) {
+    const rec = sound as OriginalSoundRecord;
+    saveLocalSyncedSound(rec);
+    return rec;
+  }
+
+  // Resilient local + feed auto-sync fallback when DB table/RLS isn't provisioned yet
+  const fallbackRecord: OriginalSoundRecord = {
+    id: `moment_sound_${momentId}`,
+    title,
+    creator_id: userId,
+    moment_id: momentId,
+    audio_url: finalAudioUrl,
+    cover_url: coverUrl || null,
+    use_count: 0,
+    created_at: new Date().toISOString(),
+  };
+  saveLocalSyncedSound(fallbackRecord);
+  return fallbackRecord;
 }
 
 // When someone uses your sound
@@ -183,14 +247,76 @@ export async function useOriginalSound(
 
 export async function fetchOriginalSounds(
   supabase: SupabaseClient,
-  limit = 40
+  limit = 50
 ): Promise<OriginalSoundRecord[]> {
-  const { data, error } = await supabase
-    .from('original_sounds')
-    .select('*')
-    .order('use_count', { ascending: false })
-    .order('created_at', { ascending: false })
-    .limit(limit);
-  if (error || !Array.isArray(data)) return [];
-  return data as OriginalSoundRecord[];
+  const [soundsRes, momentsRes] = await Promise.all([
+    supabase
+      .from('original_sounds')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(limit),
+    supabase
+      .from('moments')
+      .select('id, user_id, video_url, audio_url, sound_id, music_name, created_at, author:profiles(username, avatar_url)')
+      .not('video_url', 'is', null)
+      .order('created_at', { ascending: false })
+      .limit(limit),
+  ]);
+
+  const byMomentOrUrl = new Map<string, OriginalSoundRecord>();
+
+  if (!soundsRes.error && Array.isArray(soundsRes.data)) {
+    for (const row of soundsRes.data as OriginalSoundRecord[]) {
+      if (!row.audio_url) continue;
+      const key = row.moment_id || row.audio_url;
+      byMomentOrUrl.set(key, row);
+    }
+  }
+
+  // Auto-sync any video Moments whose sounds aren't yet in original_sounds
+  if (!momentsRes.error && Array.isArray(momentsRes.data)) {
+    for (const m of momentsRes.data as Array<{
+      id: string;
+      user_id: string;
+      video_url?: string | null;
+      audio_url?: string | null;
+      sound_id?: string | null;
+      music_name?: string | null;
+      created_at?: string;
+      author?: { username?: string; avatar_url?: string } | null;
+    }>) {
+      if (!m.video_url) continue;
+      const audioUrl = m.audio_url || deriveFallbackAudioUrl(m.video_url);
+      if (!audioUrl) continue;
+      const key = m.id;
+      if (byMomentOrUrl.has(key) || byMomentOrUrl.has(audioUrl)) continue;
+      const handle = (m.author?.username || 'creator').replace(/^@+/, '');
+      byMomentOrUrl.set(key, {
+        id: m.sound_id || `moment_sound_${m.id}`,
+        title: m.music_name || `Original Sound - @${handle}`,
+        creator_id: m.user_id,
+        moment_id: m.id,
+        audio_url: audioUrl,
+        cover_url: m.author?.avatar_url || null,
+        use_count: 0,
+        created_at: m.created_at || new Date().toISOString(),
+      });
+    }
+  }
+
+  // Merge recently synced local sounds so the poster sees their newly synced sound immediately
+  for (const localRec of loadLocalSyncedSounds()) {
+    const key = localRec.moment_id || localRec.audio_url;
+    if (!byMomentOrUrl.has(key) && !byMomentOrUrl.has(localRec.audio_url)) {
+      byMomentOrUrl.set(key, localRec);
+    }
+  }
+
+  return Array.from(byMomentOrUrl.values())
+    .sort((a, b) => {
+      const tA = new Date(a.created_at || 0).getTime();
+      const tB = new Date(b.created_at || 0).getTime();
+      return tB - tA;
+    })
+    .slice(0, limit);
 }

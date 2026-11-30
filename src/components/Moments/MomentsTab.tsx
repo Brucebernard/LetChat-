@@ -54,6 +54,7 @@ import SearchMomentsView from './SearchMomentsView';
 import NewsMomentsView from './NewsMomentsView';
 import MyMomentsView, { CreateMomentModal } from './MyMomentsView';
 import type { MusicTrack } from './MusicPickerSheet';
+import { parseAudioTrimBounds, stopTrack } from '../../lib/audiusPlayer';
 import {
   deriveFallbackAudioUrl,
   OriginalSoundRecord,
@@ -108,12 +109,14 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
   // Fullscreen modals / subviews
   const [showMyMoments, setShowMyMoments] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [createInitialMode, setCreateInitialMode] = useState<'camera' | 'upload'>('camera');
   const [editingDraft, setEditingDraft] = useState<MomentDraft | null>(null);
   const [createInitialSound, setCreateInitialSound] = useState<MusicTrack | null>(null);
   const [soundSheetMoment, setSoundSheetMoment] = useState<MomentItem | null>(null);
   const [soundSheetRecord, setSoundSheetRecord] = useState<OriginalSoundRecord | null>(null);
   const [soundSheetPlaying, setSoundSheetPlaying] = useState(false);
   const soundSheetAudioRef = useRef<HTMLAudioElement | null>(null);
+  const feedAudioRef = useRef<HTMLAudioElement | null>(null);
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
 
   // Comments Drawer
@@ -131,6 +134,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
 
   // TikTok feed playback & tap gestures
   const [feedContainerEl, setFeedContainerEl] = useState<HTMLDivElement | null>(null);
+  const [currentSlideIndex, setCurrentSlideIndex] = useState<number>(0);
   const [muted, setMuted] = useState<boolean>(true);
   const [heartBursts, setHeartBursts] = useState<Record<string, HeartBurst[]>>({});
 
@@ -138,6 +142,8 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
   const lastTapTimeRef = useRef<Record<string, number>>({});
   const slideRefs = useRef<Record<string, HTMLElement | null>>({});
   const viewedIdsRef = useRef<Set<string>>(new Set());
+  const momentsRef = useRef<MomentItem[]>(moments);
+  momentsRef.current = moments;
 
   const loadAllMomentsData = useCallback(async () => {
     if (!profile?.id) return;
@@ -294,19 +300,34 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
     return () => window.removeEventListener('flow:chat-prefs-changed', onPrefsChanged);
   }, [profile?.id]);
 
-  // Realtime updates for Moments, Likes, Comments, Follows
+  // Realtime updates for Moments & Comments (debounced, INSERT/DELETE only to avoid refetching on view/like updates)
   useEffect(() => {
     if (!profile?.id) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        loadAllMomentsData();
+      }, 400);
+    };
     const sub = supabase
       .channel(`moments-realtime-${profile.id}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'moments' }, loadAllMomentsData)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'moments' }, scheduleReload)
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'moments' }, scheduleReload)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'moment_comments' },
-        loadAllMomentsData
+        { event: 'INSERT', schema: 'public', table: 'moment_comments' },
+        scheduleReload
+      )
+      .on(
+        'postgres_changes',
+        { event: 'DELETE', schema: 'public', table: 'moment_comments' },
+        scheduleReload
       )
       .subscribe();
     return () => {
+      if (timer) clearTimeout(timer);
       supabase.removeChannel(sub);
     };
   }, [profile?.id, loadAllMomentsData]);
@@ -354,10 +375,12 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
 
   useEffect(() => {
     return () => {
+      stopTrack();
       if (soundSheetAudioRef.current) {
         soundSheetAudioRef.current.pause();
-        soundSheetAudioRef.current.src = '';
-        soundSheetAudioRef.current = null;
+      }
+      if (feedAudioRef.current) {
+        feedAudioRef.current.pause();
       }
     };
   }, []);
@@ -379,30 +402,122 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
     feedKey: 'moments-for-you',
   });
 
+  // Track true active slide index directly from scroll position so video elements never snap back to 0 when swiping past photo/text slides
+  useEffect(() => {
+    if (!feedContainerEl || subTab !== 'forYou') return;
+    let rafId: number | null = null;
+
+    const updateSlideFromScroll = () => {
+      const h = Math.max(feedContainerEl.clientHeight, 1);
+      const nextIdx = Math.max(
+        0,
+        Math.min(visibleMoments.length - 1, Math.round(feedContainerEl.scrollTop / h))
+      );
+      setCurrentSlideIndex((prev) => {
+        if (prev !== nextIdx) {
+          stopTrack();
+        }
+        return nextIdx;
+      });
+    };
+
+    const onScroll = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        updateSlideFromScroll();
+      });
+    };
+
+    updateSlideFromScroll();
+    feedContainerEl.addEventListener('scroll', onScroll, { passive: true });
+    feedContainerEl.addEventListener('scrollend', updateSlideFromScroll, { passive: true });
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      feedContainerEl.removeEventListener('scroll', onScroll);
+      feedContainerEl.removeEventListener('scrollend', updateSlideFromScroll);
+    };
+  }, [feedContainerEl, subTab, visibleMoments.length]);
+
   const activeSlideIndex = useMemo(() => {
     if (!visibleMoments.length) return 0;
     if (activeVideoId) {
       const idx = visibleMoments.findIndex((m) => m.id === activeVideoId);
       if (idx >= 0) return idx;
     }
-    return 0;
-  }, [activeVideoId, visibleMoments]);
+    return Math.max(0, Math.min(visibleMoments.length - 1, currentSlideIndex));
+  }, [activeVideoId, currentSlideIndex, visibleMoments]);
 
-  const handleOpenCreateModal = (draft?: MomentDraft | null, initialSound?: MusicTrack | null) => {
+  const activeSlideMoment = visibleMoments[activeSlideIndex] || null;
+  const activeAddedAudio = useMemo(() => {
+    if (!activeSlideMoment?.audio_url) return null;
+    if (activeSlideMoment.video_url && activeSlideMoment.audio_url === activeSlideMoment.video_url) {
+      return null;
+    }
+    if (activeSlideMoment.audio_url.includes('vc_auto,ac_aac')) {
+      return null;
+    }
+    const parsed = parseAudioTrimBounds(activeSlideMoment.audio_url);
+    return parsed.baseUrl ? { momentId: activeSlideMoment.id, ...parsed } : null;
+  }, [activeSlideMoment]);
+
+  useEffect(() => {
+    const audio = feedAudioRef.current;
+    if (!audio) return;
+    const isSlidePaused = activeAddedAudio ? Boolean(pausedMap[activeAddedAudio.momentId]) : true;
+    const shouldPlay = Boolean(activeAddedAudio && !feedDisabled && !muted && !isSlidePaused);
+    if (!shouldPlay || !activeAddedAudio) {
+      if (!audio.paused) audio.pause();
+      return;
+    }
+    if (audio.getAttribute('data-track-src') !== activeAddedAudio.baseUrl) {
+      audio.setAttribute('data-track-src', activeAddedAudio.baseUrl);
+      audio.src = activeAddedAudio.baseUrl;
+      audio.currentTime = activeAddedAudio.startSec;
+    } else if (audio.paused && activeAddedAudio.startSec > 0 && audio.currentTime < activeAddedAudio.startSec) {
+      try {
+        audio.currentTime = activeAddedAudio.startSec;
+      } catch {
+        // ignore seek before metadata
+      }
+    }
+    audio.muted = false;
+    audio.play().catch(() => {});
+  }, [activeAddedAudio, feedDisabled, muted, pausedMap]);
+
+  const handleOpenCreateModal = (
+    draft?: MomentDraft | null,
+    initialSound?: MusicTrack | null,
+    mode: 'camera' | 'upload' = 'camera'
+  ) => {
     if (!isProfileComplete(profile)) {
       showToast('Please set your Full Name and @username in Profile before posting Moments.', 'error');
       return;
     }
     setEditingDraft(draft || null);
     setCreateInitialSound(initialSound || null);
+    setCreateInitialMode(draft?.mediaDataUrl ? 'upload' : mode);
     setShowCreateModal(true);
   };
 
+  const soundSheetSrc = useMemo(() => {
+    if (!soundSheetMoment) return '';
+    return (
+      soundSheetRecord?.audio_url ||
+      soundSheetMoment.audio_url ||
+      (soundSheetMoment.video_url ? deriveFallbackAudioUrl(soundSheetMoment.video_url) : '')
+    );
+  }, [soundSheetMoment, soundSheetRecord]);
+
+  const soundSheetParsed = useMemo(
+    () => (soundSheetSrc ? parseAudioTrimBounds(soundSheetSrc) : { baseUrl: '', startSec: 0, endSec: null }),
+    [soundSheetSrc]
+  );
+
   const closeSoundSheet = () => {
+    stopTrack();
     if (soundSheetAudioRef.current) {
       soundSheetAudioRef.current.pause();
-      soundSheetAudioRef.current.src = '';
-      soundSheetAudioRef.current = null;
     }
     setSoundSheetPlaying(false);
     setSoundSheetMoment(null);
@@ -432,7 +547,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
   useEffect(() => {
     if (!activeVideoId || viewedIdsRef.current.has(activeVideoId)) return;
     viewedIdsRef.current.add(activeVideoId);
-    const current = moments.find((m) => m.id === activeVideoId);
+    const current = momentsRef.current.find((m) => m.id === activeVideoId);
     if (!current) return;
     const nextViews = (current.views_count || 0) + 1;
     setMoments((prev) =>
@@ -443,7 +558,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
       .update({ views_count: nextViews })
       .eq('id', activeVideoId)
       .then(() => {});
-  }, [activeVideoId, moments]);
+  }, [activeVideoId]);
 
   // Keyboard ArrowUp / ArrowDown navigation for For You feed
   useEffect(() => {
@@ -834,6 +949,17 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
 
   return (
     <div className="relative h-full w-full bg-[#0A0A0A] text-white overflow-hidden">
+      <audio
+        ref={feedAudioRef}
+        preload="auto"
+        loop
+        onTimeUpdate={(e) => {
+          if (!activeAddedAudio || activeAddedAudio.endSec === null) return;
+          if (e.currentTarget.currentTime >= activeAddedAudio.endSec) {
+            e.currentTarget.currentTime = activeAddedAudio.startSec;
+          }
+        }}
+      />
       {/* Top Overlay Header: [ For You ] [ Search ] [ News ] + My Moments + (+) */}
       <div className="absolute top-0 inset-x-0 z-30 px-3 pt-2.5 pb-2 flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent pointer-events-none">
         <div className="flex items-center gap-1 bg-black/45 backdrop-blur-md border border-white/10 rounded-full p-1 pointer-events-auto">
@@ -873,11 +999,12 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
           </button>
           <button
             type="button"
-            onClick={() => handleOpenCreateModal(null)}
-            className="w-8 h-8 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white flex items-center justify-center shadow-lg shadow-[#7C3AED]/30 hover:opacity-95"
-            aria-label="Create Moment"
+            onClick={() => handleOpenCreateModal(null, null, 'camera')}
+            className="w-9 h-9 rounded-full bg-gradient-to-br from-[#FEF08A] via-[#F59E0B] to-[#B45309] text-[#1C1003] flex items-center justify-center ring-2 ring-[#FDE047]/65 shadow-[0_0_18px_rgba(245,158,11,0.5)] hover:brightness-105 active:scale-95 transition"
+            aria-label="Open Camera & Editor to Create Moment"
+            title="Create Moment (Camera & Editor)"
           >
-            <Plus size={17} />
+            <Plus size={19} strokeWidth={2.75} />
           </button>
         </div>
       </div>
@@ -925,16 +1052,21 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
               </div>
               <button
                 type="button"
-                onClick={() => handleOpenCreateModal(null)}
-                className="px-5 min-h-[44px] rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-extrabold text-sm flex items-center gap-2 shadow-lg shadow-[#7C3AED]/30"
+                onClick={() => handleOpenCreateModal(null, null, 'camera')}
+                className="px-5 min-h-[44px] rounded-2xl bg-gradient-to-br from-[#FEF08A] via-[#F59E0B] to-[#B45309] text-[#1C1003] font-extrabold text-sm flex items-center gap-2 ring-2 ring-[#FDE047]/60 shadow-[0_0_20px_rgba(245,158,11,0.45)] hover:brightness-105 transition"
               >
-                <Plus size={18} />
+                <Plus size={18} strokeWidth={2.75} />
                 Create Moment
               </button>
             </div>
           ) : (
             visibleMoments.map((m, idx) => {
               const isVideo = Boolean(m.video_url);
+              const hasAddedAudio = Boolean(
+                m.audio_url &&
+                  m.audio_url !== m.video_url &&
+                  !m.audio_url.includes('vc_auto,ac_aac')
+              );
               const mediaUrl = m.video_url || m.media_url || m.image_url;
               const isNearViewport = Math.abs(idx - activeSlideIndex) <= 1;
               const isLiked = likedIds.has(m.id);
@@ -987,6 +1119,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                         )}
                         <video
                           ref={registerVideoRef(m.id)}
+                          data-mute-video={hasAddedAudio ? '1' : '0'}
                           src={
                             mediaUrl.startsWith('http') && !mediaUrl.includes('#')
                               ? `${mediaUrl}#t=0.05`
@@ -1160,12 +1293,12 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                     </button>
 
                     {/* Sound Mute / Unmute */}
-                    {isVideo && (
+                    {(isVideo || hasAddedAudio) && (
                       <button
                         type="button"
                         onClick={() => setMuted((prev) => !prev)}
                         className="w-10 h-10 rounded-full bg-black/55 border border-white/15 flex items-center justify-center text-white"
-                        aria-label={muted ? 'Unmute video' : 'Mute video'}
+                        aria-label={muted ? 'Unmute sound' : 'Mute sound'}
                       >
                         {muted ? <VolumeX size={18} /> : <Volume2 size={18} className="text-[#00E5FF]" />}
                       </button>
@@ -1364,6 +1497,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
         <CreateMomentModal
           initialDraft={editingDraft}
           initialSound={createInitialSound}
+          initialMode={createInitialMode}
           onClose={() => {
             setShowCreateModal(false);
             setEditingDraft(null);
@@ -1382,6 +1516,15 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
               return next;
             });
             setSubTab('forYou');
+            setTimeout(() => {
+              const targetEl = slideRefs.current[hydrated.id];
+              if (targetEl) {
+                targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }
+              if (hydrated.video_url) {
+                setManualPlay(hydrated.id);
+              }
+            }, 90);
           }}
           onDraftSaved={() => {
             loadAllMomentsData();
@@ -1395,6 +1538,31 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center"
           onClick={closeSoundSheet}
         >
+          <audio
+            ref={soundSheetAudioRef}
+            src={soundSheetParsed.baseUrl || undefined}
+            preload="auto"
+            onLoadedMetadata={(e) => {
+              if (soundSheetParsed.startSec > 0) {
+                try {
+                  e.currentTarget.currentTime = soundSheetParsed.startSec;
+                } catch {
+                  // ignore seek error
+                }
+              }
+            }}
+            onTimeUpdate={(e) => {
+              if (
+                soundSheetParsed.endSec !== null &&
+                e.currentTarget.currentTime >= soundSheetParsed.endSec
+              ) {
+                e.currentTarget.pause();
+                e.currentTarget.currentTime = soundSheetParsed.startSec;
+                setSoundSheetPlaying(false);
+              }
+            }}
+            onEnded={() => setSoundSheetPlaying(false)}
+          />
           <div
             className="w-full sm:max-w-md bg-[#12121A] border border-white/15 rounded-t-3xl sm:rounded-3xl p-4 space-y-4 text-white shadow-2xl"
             onClick={(e) => e.stopPropagation()}
@@ -1438,34 +1606,28 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
               <button
                 type="button"
                 onClick={() => {
-                  const previewSrc =
-                    soundSheetRecord?.audio_url ||
-                    soundSheetMoment.audio_url ||
-                    (soundSheetMoment.video_url
-                      ? deriveFallbackAudioUrl(soundSheetMoment.video_url)
-                      : '');
-                  if (!previewSrc) {
+                  const audio = soundSheetAudioRef.current;
+                  if (!soundSheetParsed.baseUrl || !audio) {
                     showToast('No audio preview available for this post.', 'info');
                     return;
                   }
-                  if (soundSheetPlaying && soundSheetAudioRef.current) {
-                    soundSheetAudioRef.current.pause();
+                  if (soundSheetPlaying) {
+                    audio.pause();
                     setSoundSheetPlaying(false);
                     return;
                   }
-                  if (soundSheetAudioRef.current) {
-                    soundSheetAudioRef.current.pause();
-                    soundSheetAudioRef.current.src = '';
+                  stopTrack();
+                  if (feedAudioRef.current && !feedAudioRef.current.paused) {
+                    feedAudioRef.current.pause();
                   }
-                  const audio = new Audio(previewSrc);
-                  audio.preload = 'auto';
-                  soundSheetAudioRef.current = audio;
+                  if (soundSheetParsed.startSec > 0 && audio.currentTime < soundSheetParsed.startSec) {
+                    try {
+                      audio.currentTime = soundSheetParsed.startSec;
+                    } catch {
+                      // ignore seek error before metadata
+                    }
+                  }
                   setSoundSheetPlaying(true);
-                  audio.onended = () => setSoundSheetPlaying(false);
-                  audio.onerror = () => {
-                    setSoundSheetPlaying(false);
-                    showToast('Unable to play sound preview.', 'error');
-                  };
                   audio.play().catch(() => setSoundSheetPlaying(false));
                 }}
                 className="flex-1 min-h-[42px] rounded-2xl bg-white/[0.08] hover:bg-white/15 border border-white/10 text-xs font-bold flex items-center justify-center gap-1.5"
