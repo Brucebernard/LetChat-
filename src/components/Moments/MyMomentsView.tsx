@@ -59,6 +59,18 @@ import {
   detectVideoHasAudio,
   useOriginalSound,
 } from '../../utils/originalSoundService';
+import {
+  analyzeExternalAppVideo,
+  ExternalWatermarkAnalysis,
+  getSupportedVideoMimeType,
+  mimeTypeToExtension,
+  processUploadedVideoBranding,
+} from '../../utils/videoBranding';
+
+function isValidUuid(val?: string | null): boolean {
+  if (!val) return false;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim());
+}
 
 interface EditorFilterPreset {
   id: string;
@@ -181,7 +193,8 @@ export function CreateMomentModal({
   onPublished,
   onDraftSaved,
 }: CreateMomentModalProps) {
-  const { profile } = useAuth();
+  const { session, profile } = useAuth();
+  const activeUserId = profile?.id || session?.user?.id || '';
   const { lowDataMode, isSlowNetwork } = useSettings();
   const { showToast } = useToast();
   const { openKeyboard } = useFlowKeyboard();
@@ -205,7 +218,22 @@ export function CreateMomentModal({
   );
   const [category, setCategory] = useState(initialDraft?.category || 'General');
   const [showMusicSheet, setShowMusicSheet] = useState(false);
-  const [selectedTrack, setSelectedTrack] = useState<MusicTrack | null>(initialSound);
+  const [selectedTrack, setSelectedTrack] = useState<MusicTrack | null>(() => {
+    if (initialSound) return initialSound;
+    if (initialDraft?.audioUrl) {
+      return {
+        id: initialDraft.soundId || `draft_sound_${initialDraft.id}`,
+        soundId: initialDraft.soundId || undefined,
+        artist: 'Sound',
+        title: initialDraft.musicName || 'Original Sound',
+        category: 'Saved Sound',
+        cover: '',
+        previewUrl: initialDraft.audioUrl,
+        duration: 30,
+      };
+    }
+    return null;
+  });
 
   // TikTok-style Photo & Video Editor state
   const [editorTool, setEditorTool] = useState<'none' | 'filters' | 'text' | 'stickers'>('filters');
@@ -257,9 +285,19 @@ export function CreateMomentModal({
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [compressPct, setCompressPct] = useState<number | null>(null);
+  const [compressStageText, setCompressStageText] = useState<string>('Applying edits & optimizing...');
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [uploadEtaText, setUploadEtaText] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
+
+  // Auto-save draft & external watermark replacement state
+  const activeDraftIdRef = useRef<string>(initialDraft?.id || `autosave_${Date.now()}`);
+  const [autoSaveStatus, setAutoSaveStatus] = useState<'idle' | 'saving' | 'saved'>(
+    initialDraft ? 'saved' : 'idle'
+  );
+  const wasPublishedRef = useRef(false);
+  const mediaOriginRef = useRef<'camera' | 'upload'>(initialDraft?.mediaDataUrl ? 'upload' : 'camera');
+  const [watermarkAnalysis, setWatermarkAnalysis] = useState<ExternalWatermarkAnalysis | null>(null);
 
   // Built-in Video Trimmer state
   const [trimTarget, setTrimTarget] = useState<{
@@ -277,6 +315,8 @@ export function CreateMomentModal({
   const mediaRecRef = useRef<MediaRecorder | null>(null);
   const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
   const recordDurationRef = useRef(0);
 
   const activeFilterCss = useMemo(() => {
@@ -410,6 +450,8 @@ export function CreateMomentModal({
         if (!blob) return;
         const file = new File([blob], `moment_photo_${Date.now()}.jpg`, { type: 'image/jpeg' });
         const objUrl = URL.createObjectURL(blob);
+        mediaOriginRef.current = 'camera';
+        setWatermarkAnalysis(null);
         setMediaFile(file);
         setMediaType('image');
         setMediaDuration(0);
@@ -425,11 +467,7 @@ export function CreateMomentModal({
     const stream = cameraStreamRef.current;
     if (!stream || isRecording) return;
 
-    const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
-      ? 'video/webm;codecs=vp8,opus'
-      : MediaRecorder.isTypeSupported('video/webm')
-        ? 'video/webm'
-        : '';
+    const mimeType = getSupportedVideoMimeType();
 
     const recorder = mimeType
       ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 900_000 })
@@ -445,12 +483,16 @@ export function CreateMomentModal({
         recordTimerRef.current = null;
       }
       setIsRecording(false);
-      const blob = new Blob(chunks, { type: recorder.mimeType || 'video/webm' });
+      const outMime = recorder.mimeType || mimeType || 'video/webm';
+      const outExt = mimeTypeToExtension(outMime);
+      const blob = new Blob(chunks, { type: outMime });
       if (blob.size > 0) {
-        const file = new File([blob], `moment_${Date.now()}.webm`, {
-          type: blob.type || 'video/webm',
+        const file = new File([blob], `moment_${Date.now()}.${outExt}`, {
+          type: outMime,
         });
         const objUrl = URL.createObjectURL(blob);
+        mediaOriginRef.current = 'camera';
+        setWatermarkAnalysis(null);
         setMediaFile(file);
         setMediaType('video');
         setMediaDuration(Math.max(1, recordDurationRef.current));
@@ -489,7 +531,17 @@ export function CreateMomentModal({
     e.target.value = '';
     if (!file) return;
 
-    if (file.type.startsWith('video/')) {
+    const lowerName = file.name.toLowerCase();
+    const isVideoFile =
+      file.type.startsWith('video/') ||
+      /\.(mp4|mov|webm|m4v|3gp|mkv|avi)$/i.test(lowerName);
+    const isImageFile =
+      file.type.startsWith('image/') ||
+      /\.(jpe?g|png|webp|gif|heic|heif|bmp|avif)$/i.test(lowerName);
+
+    if (isVideoFile) {
+      mediaOriginRef.current = 'upload';
+      setWatermarkAnalysis(null);
       const meta = await getVideoMetadata(file);
       if (meta.duration > MAX_VIDEO_SECONDS) {
         showToast('Video too long - max is 15 minutes. Please trim it.', 'info');
@@ -503,12 +555,26 @@ export function CreateMomentModal({
       setMediaType('video');
       setMediaDuration(meta.duration || 0);
       setPreviewUrl(URL.createObjectURL(file));
-    } else if (file.type.startsWith('image/')) {
-      const compressed = await compressImage(file, { lowDataMode, isSlowNetwork });
-      setMediaFile(compressed);
+
+      // Scan asynchronously for third-party app watermarks (TikTok, Reels, CapCut, Shorts, etc.)
+      analyzeExternalAppVideo(file)
+        .then((analysis) => {
+          setWatermarkAnalysis(analysis);
+        })
+        .catch(() => {});
+    } else if (isImageFile) {
+      mediaOriginRef.current = 'upload';
+      setWatermarkAnalysis(null);
+      let processed = file;
+      try {
+        processed = await compressImage(file, { lowDataMode, isSlowNetwork });
+      } catch {
+        processed = file;
+      }
+      setMediaFile(processed);
       setMediaType('image');
       setMediaDuration(0);
-      setPreviewUrl(URL.createObjectURL(compressed));
+      setPreviewUrl(URL.createObjectURL(processed));
     } else {
       showToast('Please select a photo or video file', 'error');
     }
@@ -587,12 +653,20 @@ export function CreateMomentModal({
     };
   };
 
-  const handleSaveDraft = async () => {
-    if (!profile?.id) return;
-    if (!caption.trim() && !mediaFile && !previewUrl) {
-      showToast('Add a video, photo, or caption before saving draft', 'error');
-      return;
-    }
+  const buildAndPersistDraft = async (
+    notifyParent = false,
+    allowEmpty = false
+  ): Promise<MomentDraft | null> => {
+    if (!activeUserId) return null;
+    const hasContent = Boolean(
+      caption.trim() ||
+        hashtagsText.trim() ||
+        mediaFile ||
+        previewUrl ||
+        selectedTrack ||
+        overlayTextValue.trim()
+    );
+    if (!hasContent && !allowEmpty) return null;
 
     let mediaDataUrl: string | null = null;
     if (mediaFile) {
@@ -602,19 +676,19 @@ export function CreateMomentModal({
         } catch {
           mediaDataUrl = null;
         }
-      } else {
-        showToast('Large video draft saved without local file cache', 'info');
       }
     } else if (previewUrl.startsWith('data:')) {
       mediaDataUrl = previewUrl;
     }
 
-    const existing = loadMomentDrafts(profile.id);
+    const existing = loadMomentDrafts(activeUserId);
     const nextDraft: MomentDraft = {
-      id: initialDraft?.id || `draft_${Date.now()}`,
+      id: activeDraftIdRef.current,
       caption: caption.trim(),
       hashtagsText,
       musicName: musicName.trim() || 'Original Sound',
+      soundId: selectedTrack?.soundId || null,
+      audioUrl: selectedTrack?.previewUrl || null,
       visibility,
       category,
       mediaType,
@@ -626,28 +700,96 @@ export function CreateMomentModal({
 
     const merged = [nextDraft, ...existing.filter((d) => d.id !== nextDraft.id)].slice(0, 12);
     try {
-      saveMomentDrafts(profile.id, merged);
-      showToast('Saved to Drafts', 'success');
-      onDraftSaved();
-      onClose();
+      saveMomentDrafts(activeUserId, merged);
     } catch {
-      // Retry without heavy mediaDataUrl if localStorage quota exceeded
       nextDraft.mediaDataUrl = null;
-      saveMomentDrafts(
-        profile.id,
-        [nextDraft, ...existing.filter((d) => d.id !== nextDraft.id)].slice(0, 12)
-      );
-      showToast('Draft text saved (media exceeded browser storage limit)', 'info');
-      onDraftSaved();
-      onClose();
+      try {
+        saveMomentDrafts(
+          activeUserId,
+          [nextDraft, ...existing.filter((d) => d.id !== nextDraft.id)].slice(0, 12)
+        );
+      } catch {
+        return null;
+      }
     }
+    if (notifyParent) onDraftSaved();
+    return nextDraft;
+  };
+
+  // Quiet background auto-save draft while editing (localStorage only, never posts empty rows to moments table)
+  useEffect(() => {
+    if (!activeUserId || submitting || wasPublishedRef.current) return;
+    const hasContent = Boolean(
+      caption.trim() ||
+        hashtagsText.trim() ||
+        mediaFile ||
+        previewUrl ||
+        selectedTrack ||
+        overlayTextValue.trim()
+    );
+    if (!hasContent) {
+      setAutoSaveStatus('idle');
+      return;
+    }
+
+    setAutoSaveStatus('saving');
+    const timer = setTimeout(async () => {
+      if (wasPublishedRef.current || submitting) return;
+      const saved = await buildAndPersistDraft(true, false);
+      if (saved) setAutoSaveStatus('saved');
+    }, 1100);
+
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    activeUserId,
+    caption,
+    hashtagsText,
+    musicName,
+    selectedTrack,
+    visibility,
+    category,
+    mediaFile,
+    mediaType,
+    mediaDuration,
+    previewUrl,
+    overlayTextValue,
+    submitting,
+  ]);
+
+  const handleSaveDraft = async () => {
+    if (!activeUserId) {
+      onClose();
+      return;
+    }
+    // Allow saving drafts quietly in the background even when empty (TikTok style)
+    const saved = await buildAndPersistDraft(true, true);
+    if (saved) {
+      wasPublishedRef.current = true;
+      showToast('Saved to Drafts', 'info');
+    }
+    onClose();
   };
 
   const handlePublish = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!profile?.id) return;
-    if (!mediaFile && !caption.trim()) {
-      showToast('Record/upload a video or photo, or write a caption', 'error');
+    if (!activeUserId) {
+      showToast('Please sign in before posting a Moment.', 'info');
+      return;
+    }
+    const preTags = parseHashtags(hashtagsText);
+    const hasPublishableInput = Boolean(
+      mediaFile ||
+        previewUrl ||
+        caption.trim() ||
+        overlayTextValue.trim() ||
+        preTags.length > 0
+    );
+    if (!hasPublishableInput) {
+      await buildAndPersistDraft(true, true);
+      wasPublishedRef.current = true;
+      showToast('Saved quietly to Drafts — add a video or caption to post', 'info');
+      onClose();
       return;
     }
 
@@ -656,54 +798,137 @@ export function CreateMomentModal({
     try {
       let uploadedUrl: string | null = null;
       let fileToUpload = mediaFile;
+
+      // Recover File from previewUrl if resuming a draft or blob preview where File wasn't hydrated
+      if (!fileToUpload && previewUrl) {
+        try {
+          if (previewUrl.startsWith('data:')) {
+            fileToUpload = dataUrlToFile(
+              previewUrl,
+              initialDraft?.fileName ||
+                (mediaType === 'video' ? `moment_${Date.now()}.webm` : `moment_${Date.now()}.jpg`)
+            );
+          } else {
+            const resp = await fetch(previewUrl);
+            const recoveredBlob = await resp.blob();
+            if (recoveredBlob.size > 0) {
+              const fallbackExt = mediaType === 'video' ? 'mp4' : 'jpg';
+              fileToUpload = new File(
+                [recoveredBlob],
+                initialDraft?.fileName || `moment_${Date.now()}.${fallbackExt}`,
+                { type: recoveredBlob.type || (mediaType === 'video' ? 'video/mp4' : 'image/jpeg') }
+              );
+            }
+          }
+        } catch {
+          fileToUpload = null;
+        }
+      }
+
       const videoHasAudio =
         fileToUpload && mediaType === 'video' && !selectedTrack
-          ? await detectVideoHasAudio(fileToUpload)
+          ? await detectVideoHasAudio(fileToUpload).catch(() => true)
           : true;
 
       // Bake TikTok-style photo edits (filters, stickers, text overlays)
       if (fileToUpload && mediaType === 'image') {
-        fileToUpload = await renderEditedImageFile(fileToUpload, {
-          filterCss: activeFilterCss,
-          overlayText: activeOverlayPayload,
-          stickers: editorStickers,
-          lowDataMode,
-          isSlowNetwork,
-        });
-      }
-
-      const slowThreshold = lowDataMode || isSlowNetwork ? 1.8 * 1024 * 1024 : 5 * 1024 * 1024;
-      const hasVideoEdits =
-        activeFilterCss !== 'none' || Boolean(activeOverlayPayload) || editorStickers.length > 0;
-      if (
-        fileToUpload &&
-        mediaType === 'video' &&
-        (fileToUpload.size > slowThreshold || hasVideoEdits)
-      ) {
-        setCompressPct(1);
-        fileToUpload = await compressVideoForNetwork(
-          fileToUpload,
-          {
-            lowDataMode,
-            isSlowNetwork,
+        try {
+          fileToUpload = await renderEditedImageFile(fileToUpload, {
             filterCss: activeFilterCss,
             overlayText: activeOverlayPayload,
             stickers: editorStickers,
-          },
-          (pct) => setCompressPct(pct)
-        );
-        setCompressPct(null);
+            lowDataMode,
+            isSlowNetwork,
+          });
+        } catch {
+          // Upload original image file if canvas decode fails on a device codec
+        }
+      }
+
+      const slowThreshold = lowDataMode || isSlowNetwork ? 6 * 1024 * 1024 : 16 * 1024 * 1024;
+      const hasVideoEdits =
+        activeFilterCss !== 'none' || Boolean(activeOverlayPayload) || editorStickers.length > 0;
+      const creatorTag =
+        getUsernameHandle(profile) || (profile?.name ? `@${profile.name.replace(/\s+/g, '')}` : '');
+
+      // Automatically strip external app watermarks (TikTok, Reels, CapCut, Shorts, etc.)
+      // and replace with the LetChat FLOW app sign when uploading external videos
+      let activeAnalysis = watermarkAnalysis;
+      if (fileToUpload && mediaType === 'video' && mediaOriginRef.current === 'upload' && !activeAnalysis) {
+        activeAnalysis = await analyzeExternalAppVideo(fileToUpload).catch(() => null);
+      }
+
+      const shouldStripAndRebrand = Boolean(
+        fileToUpload &&
+          mediaType === 'video' &&
+          mediaOriginRef.current === 'upload' &&
+          (activeAnalysis?.hasExternalWatermark || (mediaDuration > 0 && mediaDuration <= 65))
+      );
+
+      if (fileToUpload && mediaType === 'video' && shouldStripAndRebrand) {
+        try {
+          setCompressStageText(
+            activeAnalysis?.hasExternalWatermark
+              ? `Removing ${activeAnalysis.matchedSourceName || 'external'} sign & adding LetChat FLOW sign...`
+              : 'Adding LetChat FLOW sign...'
+          );
+          setCompressPct(1);
+          fileToUpload = await processUploadedVideoBranding(fileToUpload, {
+            creatorHandle: creatorTag,
+            analysis: activeAnalysis,
+            maxHeight: lowDataMode || isSlowNetwork ? 480 : 720,
+            filterCss: activeFilterCss,
+            overlayText: activeOverlayPayload,
+            stickers: editorStickers,
+            onProgress: (pct) => setCompressPct(pct),
+          });
+        } catch {
+          // Fall back gracefully to original clip on unsupported browser codecs
+        } finally {
+          setCompressPct(null);
+        }
+      } else if (
+        fileToUpload &&
+        mediaType === 'video' &&
+        (hasVideoEdits || (fileToUpload.size > slowThreshold && mediaDuration <= 90))
+      ) {
+        try {
+          setCompressStageText('Applying edits & optimizing...');
+          setCompressPct(1);
+          fileToUpload = await compressVideoForNetwork(
+            fileToUpload,
+            {
+              lowDataMode,
+              isSlowNetwork,
+              filterCss: activeFilterCss,
+              overlayText: activeOverlayPayload,
+              stickers: editorStickers,
+            },
+            (pct) => setCompressPct(pct)
+          );
+        } catch {
+          // Fall back gracefully to original video
+        } finally {
+          setCompressPct(null);
+        }
       }
 
       if (fileToUpload) {
-        const ext =
+        const rawExt = (fileToUpload.name.split('.').pop() || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const safeExt =
           mediaType === 'video'
-            ? fileToUpload.name.split('.').pop() || 'webm'
-            : 'jpg';
-        const path = `moments/${profile.id}/${Date.now()}.${ext}`;
+            ? ['mp4', 'webm', 'mov', 'm4v'].includes(rawExt)
+              ? rawExt
+              : fileToUpload.type.includes('mp4')
+                ? 'mp4'
+                : 'webm'
+            : ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(rawExt)
+              ? rawExt
+              : 'jpg';
+        const storagePath = `moments/${activeUserId}/${Date.now()}.${safeExt}`;
         setUploadPct(1);
         setUploadEtaText('');
-        uploadedUrl = await uploadWithProgress('letchat-media', path, fileToUpload, (pct, meta) => {
+        uploadedUrl = await uploadWithProgress('letchat-media', storagePath, fileToUpload, (pct, meta) => {
           setUploadPct(pct);
           setUploadEtaText(formatEta(meta?.etaSeconds));
         });
@@ -723,23 +948,40 @@ export function CreateMomentModal({
 
       const tags = parseHashtags(hashtagsText);
       const cleanCaption = caption.trim();
+      const effectiveText =
+        cleanCaption ||
+        activeOverlayPayload?.text ||
+        (tags.length > 0 ? tags.map((t) => `#${t}`).join(' ') : '');
+
+      // Never insert an empty row into moments (prevents moments_content_present violation)
+      if (!uploadedUrl && !effectiveText) {
+        await buildAndPersistDraft(true, true);
+        wasPublishedRef.current = true;
+        showToast('Saved quietly to Drafts — add a video, photo, or caption to post', 'info');
+        onClose();
+        return;
+      }
+
       const resolvedMusicName =
         musicName.trim() ||
-        (profile.username ? `Original Sound - @${profile.username}` : 'Original Sound');
+        (profile?.username ? `Original Sound - @${profile.username}` : 'Original Sound');
+      const validSoundUuid = isValidUuid(selectedTrack?.soundId) ? selectedTrack!.soundId! : null;
+      const safeDuration = Math.max(0, Math.round(mediaDuration || 0));
+
       const fullPayload = {
-        user_id: profile.id,
-        caption: cleanCaption,
-        text: cleanCaption,
+        user_id: activeUserId,
+        caption: effectiveText,
+        text: effectiveText,
         media_url: uploadedUrl,
         video_url: mediaType === 'video' ? uploadedUrl : null,
         image_url: mediaType === 'image' ? uploadedUrl : null,
         category,
         hashtags: tags,
         music_name: resolvedMusicName,
-        sound_id: selectedTrack?.soundId || null,
+        sound_id: validSoundUuid,
         audio_url: trimmedAudioUrl || selectedTrack?.previewUrl || null,
         visibility,
-        duration: mediaDuration || 0,
+        duration: safeDuration,
         likes_count: 0,
         views_count: 0,
       };
@@ -750,36 +992,59 @@ export function CreateMomentModal({
         .select('*, author:profiles(*)')
         .single();
 
-      // Graceful fallback if Supabase schema lacks optional columns or FK join cache
-      if (error) {
-        const isSchemaColErr = error.code === '42703' || error.code === 'PGRST204';
-        const fallbackPayload = isSchemaColErr
-          ? {
-              user_id: profile.id,
-              caption: cleanCaption,
-              text: cleanCaption,
-              media_url: uploadedUrl,
-              video_url: mediaType === 'video' ? uploadedUrl : null,
-              image_url: mediaType === 'image' ? uploadedUrl : null,
-              category,
-              music_name: resolvedMusicName,
-              likes_count: 0,
-            }
-          : fullPayload;
-
-        const retry = await supabase
+      // Ensure profile row exists if FK user_id constraint triggers
+      if (error && error.code === '23503' && error.message?.includes('user_id')) {
+        await supabase
+          .from('profiles')
+          .upsert(
+            {
+              id: activeUserId,
+              username: profile?.username || `user_${activeUserId.slice(0, 6)}`,
+              name: profile?.name || profile?.full_name || 'LetChat User',
+              full_name: profile?.full_name || profile?.name || 'LetChat User',
+            },
+            { onConflict: 'id' }
+          )
+          .then(() => {});
+        const afterProf = await supabase
           .from('moments')
-          .insert(fallbackPayload)
+          .insert(fullPayload)
           .select('*')
           .single();
-        if (!retry.error && retry.data) {
-          data = retry.data;
+        data = afterProf.data;
+        error = afterProf.error;
+      }
+
+      // Graceful fallback if Supabase schema lacks optional columns, sound_id FK, or join cache
+      if (error) {
+        const compatiblePayload = {
+          user_id: activeUserId,
+          caption: effectiveText,
+          text: effectiveText,
+          media_url: uploadedUrl,
+          video_url: mediaType === 'video' ? uploadedUrl : null,
+          image_url: mediaType === 'image' ? uploadedUrl : null,
+          category,
+          music_name: resolvedMusicName,
+          audio_url: trimmedAudioUrl || selectedTrack?.previewUrl || null,
+          visibility,
+          duration: safeDuration,
+          likes_count: 0,
+        };
+
+        const retryCompat = await supabase
+          .from('moments')
+          .insert(compatiblePayload)
+          .select('*')
+          .single();
+        if (!retryCompat.error && retryCompat.data) {
+          data = retryCompat.data;
           error = null;
-        } else if (!isSchemaColErr && retry.error) {
+        } else {
           const minimalPayload = {
-            user_id: profile.id,
-            caption: cleanCaption,
-            text: cleanCaption,
+            user_id: activeUserId,
+            caption: effectiveText,
+            text: effectiveText,
             media_url: uploadedUrl,
             video_url: mediaType === 'video' ? uploadedUrl : null,
             image_url: mediaType === 'image' ? uploadedUrl : null,
@@ -793,35 +1058,40 @@ export function CreateMomentModal({
             .single();
           data = retryMinimal.data;
           error = retryMinimal.error;
-        } else {
-          data = retry.data;
-          error = retry.error;
         }
       }
 
       if (error || !data) {
+        const errMsg = String(error?.message || '').toLowerCase();
+        if (errMsg.includes('moments_content_present')) {
+          await buildAndPersistDraft(true, true);
+          wasPublishedRef.current = true;
+          showToast('Saved quietly to Drafts — add a video, photo, or caption to post', 'info');
+          onClose();
+          return;
+        }
         showToast(error?.message || 'Failed to publish Moment', 'error');
         return;
       }
 
       const publishedRow = data as unknown as MomentItem;
-      let createdSoundId = publishedRow.sound_id || selectedTrack?.soundId || null;
+      let createdSoundId = publishedRow.sound_id || validSoundUuid || null;
       let createdAudioUrl = publishedRow.audio_url || trimmedAudioUrl || selectedTrack?.previewUrl || null;
       let finalMusicName = publishedRow.music_name || resolvedMusicName;
 
-      if (selectedTrack?.soundId) {
-        useOriginalSound(supabase, selectedTrack.soundId, publishedRow.id, {
-          id: profile.id,
-          username: profile.username,
+      if (validSoundUuid) {
+        useOriginalSound(supabase, validSoundUuid, publishedRow.id, {
+          id: activeUserId,
+          username: profile?.username || 'user',
         }).catch(() => {});
       } else if (mediaType === 'video' && uploadedUrl && !selectedTrack) {
         // Auto-sync the posted video's sound directly into the App Music Box
         const extracted = await createOriginalSound(supabase, {
           videoUrl: uploadedUrl,
-          userId: profile.id,
-          username: profile.username,
+          userId: activeUserId,
+          username: profile?.username || 'creator',
           momentId: publishedRow.id,
-          coverUrl: profile.avatar_url || null,
+          coverUrl: profile?.avatar_url || null,
           isMuted: !videoHasAudio,
           customTitle:
             resolvedMusicName !== 'Original Sound' ? resolvedMusicName : undefined,
@@ -830,13 +1100,14 @@ export function CreateMomentModal({
           createdSoundId = extracted.id;
           createdAudioUrl = trimmedAudioUrl || extracted.audio_url;
           finalMusicName = extracted.title || finalMusicName;
+          const patchFields: Record<string, unknown> = {
+            audio_url: createdAudioUrl,
+            music_name: finalMusicName,
+          };
+          if (isValidUuid(extracted.id)) patchFields.sound_id = extracted.id;
           supabase
             .from('moments')
-            .update({
-              sound_id: extracted.id,
-              audio_url: createdAudioUrl,
-              music_name: finalMusicName,
-            })
+            .update(patchFields)
             .eq('id', publishedRow.id)
             .then(() => {});
         }
@@ -847,16 +1118,16 @@ export function CreateMomentModal({
         sound_id: createdSoundId,
         audio_url: createdAudioUrl,
         music_name: finalMusicName,
-        author: publishedRow.author || profile,
+        author: publishedRow.author || profile || undefined,
       };
 
-      // Remove from drafts if published from a draft
-      if (initialDraft?.id) {
-        const remaining = loadMomentDrafts(profile.id).filter(
-          (d) => d.id !== initialDraft.id
-        );
-        saveMomentDrafts(profile.id, remaining);
-      }
+      // Clean up auto-saved or resumed draft on publish
+      wasPublishedRef.current = true;
+      const remaining = loadMomentDrafts(activeUserId).filter(
+        (d) => d.id !== activeDraftIdRef.current && d.id !== initialDraft?.id
+      );
+      saveMomentDrafts(activeUserId, remaining);
+      onDraftSaved();
 
       showToast('Moment posted!', 'success');
       onPublished(hydratedMoment);
@@ -874,16 +1145,27 @@ export function CreateMomentModal({
   return (
     <div className="fixed inset-0 z-50 bg-[#0A0A0A] flex flex-col text-white">
       <div className="h-14 px-4 border-b border-white/10 flex items-center justify-between bg-[#0A0A0A]/95 shrink-0">
-        <h3 className="font-extrabold text-base">
-          {initialDraft ? 'Edit Draft Moment' : 'Create Moment'}
-        </h3>
+        <div className="flex items-center gap-2.5 min-w-0">
+          <h3 className="font-extrabold text-base truncate">
+            {initialDraft ? 'Edit Draft Moment' : 'Create Moment'}
+          </h3>
+          {autoSaveStatus !== 'idle' && (
+            <span className="text-[11px] font-semibold text-[#00E5FF] whitespace-nowrap shrink-0">
+              {autoSaveStatus === 'saving' ? 'Saving draft...' : 'Draft auto-saved'}
+            </span>
+          )}
+        </div>
         <button
           type="button"
-          onClick={() => {
+          onClick={async () => {
             stopCameraStream();
+            if (!wasPublishedRef.current) {
+              await buildAndPersistDraft(true);
+            }
             onClose();
           }}
-          className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center"
+          className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center shrink-0"
+          aria-label="Close Create Moment"
         >
           <X size={18} />
         </button>
@@ -1418,18 +1700,34 @@ export function CreateMomentModal({
               </div>
             </div>
           ) : (
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="w-full py-10 rounded-3xl border-2 border-dashed border-white/15 hover:border-[#00E5FF]/60 bg-[#121218] flex flex-col items-center justify-center gap-2.5 transition"
-            >
-              <div className="flex items-center gap-3 text-[#00E5FF]">
-                <Video size={26} />
-                <ImageIcon size={26} className="text-[#F59E0B]" />
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => videoInputRef.current?.click()}
+                  className="min-h-[48px] px-3 py-3 rounded-2xl bg-[#7C3AED]/20 hover:bg-[#7C3AED]/30 border border-[#7C3AED]/45 text-white font-bold text-xs flex items-center justify-center gap-2 transition"
+                >
+                  <Video size={17} className="text-[#00E5FF]" />
+                  <span>Choose Video</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => imageInputRef.current?.click()}
+                  className="min-h-[48px] px-3 py-3 rounded-2xl bg-[#F59E0B]/20 hover:bg-[#F59E0B]/30 border border-[#F59E0B]/45 text-white font-bold text-xs flex items-center justify-center gap-2 transition"
+                >
+                  <ImageIcon size={17} className="text-[#FDE047]" />
+                  <span>Choose Picture</span>
+                </button>
               </div>
-              <p className="font-bold text-sm">Tap to choose Video (up to 15 min) or Photo</p>
-              <p className="text-xs text-zinc-400">MP4, WebM, MOV, JPG, PNG · Edit &amp; trim before posting</p>
-            </button>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="w-full py-8 rounded-3xl border-2 border-dashed border-white/15 hover:border-[#00E5FF]/60 bg-[#121218] flex flex-col items-center justify-center gap-2 transition"
+              >
+                <p className="font-bold text-sm">Or tap here to browse all files</p>
+                <p className="text-xs text-zinc-400">Videos (up to 15 min) &amp; Pictures · MP4, MOV, WebM, JPG, PNG</p>
+              </button>
+            </div>
           )}
           <input
             ref={fileInputRef}
@@ -1438,13 +1736,38 @@ export function CreateMomentModal({
             className="hidden"
             onChange={handleFilePick}
           />
+          <input
+            ref={videoInputRef}
+            type="file"
+            accept="video/*"
+            className="hidden"
+            onChange={handleFilePick}
+          />
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={handleFilePick}
+          />
+
+          {mediaType === 'video' && mediaOriginRef.current === 'upload' && watermarkAnalysis?.hasExternalWatermark && (
+            <div className="px-3.5 py-2.5 rounded-2xl bg-[#7C3AED]/15 border border-[#00E5FF]/35 flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-zinc-100">
+                {watermarkAnalysis.matchedSourceName
+                  ? `${watermarkAnalysis.matchedSourceName} watermark detected`
+                  : 'External app watermark detected'}{' '}
+                — automatically stripped &amp; replaced with LetChat FLOW sign on post.
+              </span>
+            </div>
+          )}
 
           {(compressPct !== null || uploadPct !== null) && (
             <div className="space-y-1">
               <div className="flex justify-between text-xs font-bold text-[#00E5FF] tabular-nums">
                 <span>
                   {compressPct !== null
-                    ? 'Applying edits & optimizing...'
+                    ? compressStageText
                     : `Uploading Moment...${uploadEtaText ? ` (${uploadEtaText})` : ''}`}
                 </span>
                 <span>{compressPct !== null ? compressPct : uploadPct}%</span>

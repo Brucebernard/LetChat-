@@ -1,3 +1,10 @@
+import {
+  getSupportedVideoMimeType,
+  mimeTypeToExtension,
+  renderBrandedImageDownload,
+  renderBrandedVideoDownload,
+} from './videoBranding';
+
 export function formatBytes(bytes?: number): string {
   if (!bytes || bytes === 0) return '0 KB';
   const k = 1024;
@@ -197,7 +204,18 @@ export async function compressImage(
 
 const FAST_MEDIA_CACHE_NAME = 'letchat-fast-media-v1';
 
-export async function fastSaveMedia(url: string, filename = 'letchat_media'): Promise<void> {
+export interface FastSaveOptions {
+  brandVideo?: boolean;
+  brandImage?: boolean;
+  creatorHandle?: string;
+  onProgress?: (pct: number) => void;
+}
+
+export async function fastSaveMedia(
+  url: string,
+  filename = 'letchat_media',
+  options?: FastSaveOptions
+): Promise<void> {
   if (!url) throw new Error('Missing media URL');
 
   let blob: Blob | null = null;
@@ -238,19 +256,58 @@ export async function fastSaveMedia(url: string, filename = 'letchat_media'): Pr
     }
   }
 
-  const hasExt = /\.[a-z0-9]{2,5}$/i.test(filename);
-  const inferredExt = blob.type.includes('video/')
-    ? blob.type.includes('mp4')
-      ? '.mp4'
-      : '.webm'
-    : blob.type.includes('audio/')
-      ? '.webm'
-      : blob.type.includes('png')
-        ? '.png'
-        : '.jpg';
-  const finalName = hasExt ? filename : `${filename}${inferredExt}`;
+  const isVideoBlob =
+    blob.type.startsWith('video/') || /\.(mp4|webm|mov|m4v)(\?|$)/i.test(filename) || /\.(mp4|webm|mov|m4v)(\?|$)/i.test(url);
+  const isImageBlob =
+    !isVideoBlob && (blob.type.startsWith('image/') || /\.(jpe?g|png|webp)(\?|$)/i.test(filename));
 
-  const blobUrl = URL.createObjectURL(blob);
+  let outputBlob = blob;
+  let brandedExt: string | null = null;
+
+  if (isVideoBlob && options?.brandVideo !== false) {
+    try {
+      const branded = await renderBrandedVideoDownload(blob, {
+        creatorHandle: options?.creatorHandle,
+        onProgress: options?.onProgress,
+      });
+      if (branded) {
+        outputBlob = branded.blob;
+        brandedExt = `.${branded.ext}`;
+      }
+    } catch {
+      // Fallback to raw video blob if canvas capture is unavailable
+    }
+  } else if (isImageBlob && options?.brandImage) {
+    try {
+      const brandedImg = await renderBrandedImageDownload(blob, options.creatorHandle);
+      if (brandedImg) {
+        outputBlob = brandedImg;
+        brandedExt = '.jpg';
+      }
+    } catch {
+      // Fallback to raw image blob
+    }
+  }
+
+  const hasExt = /\.[a-z0-9]{2,5}$/i.test(filename);
+  const inferredExt =
+    brandedExt ||
+    (outputBlob.type.includes('video/')
+      ? outputBlob.type.includes('mp4')
+        ? '.mp4'
+        : '.webm'
+      : outputBlob.type.includes('audio/')
+        ? '.webm'
+        : outputBlob.type.includes('png')
+          ? '.png'
+          : '.jpg');
+  const finalName = brandedExt
+    ? `${filename.replace(/\.[^.]+$/, '')}${brandedExt}`
+    : hasExt
+      ? filename
+      : `${filename}${inferredExt}`;
+
+  const blobUrl = URL.createObjectURL(outputBlob);
   const a = document.createElement('a');
   a.href = blobUrl;
   a.download = finalName;
@@ -267,18 +324,27 @@ export function getVideoMetadata(
     const video = document.createElement('video');
     video.preload = 'metadata';
     video.muted = true;
+    video.playsInline = true;
     const objUrl = URL.createObjectURL(file);
+    let settled = false;
+    const finish = (meta: { duration: number; width: number; height: number }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      URL.revokeObjectURL(objUrl);
+      resolve(meta);
+    };
+    const timer = setTimeout(() => finish({ duration: 0, width: 0, height: 0 }), 2500);
     video.src = objUrl;
     video.onloadedmetadata = () => {
-      const duration = Math.round(video.duration || 0);
-      const width = video.videoWidth;
-      const height = video.videoHeight;
-      URL.revokeObjectURL(objUrl);
-      resolve({ duration, width, height });
+      finish({
+        duration: Math.round(video.duration || 0),
+        width: video.videoWidth || 0,
+        height: video.videoHeight || 0,
+      });
     };
     video.onerror = () => {
-      URL.revokeObjectURL(objUrl);
-      resolve({ duration: 0, width: 0, height: 0 });
+      finish({ duration: 0, width: 0, height: 0 });
     };
   });
 }
@@ -462,6 +528,11 @@ async function transcodeVideoWithRange(
       const canvas = document.createElement('canvas');
       canvas.width = targetWidth;
       canvas.height = evenHeight;
+      if (typeof canvas.captureStream !== 'function') {
+        cleanup();
+        resolve(file);
+        return;
+      }
       const ctx = canvas.getContext('2d');
       if (!ctx) {
         cleanup();
@@ -489,19 +560,17 @@ async function transcodeVideoWithRange(
         // continue without audio track if blocked
       }
 
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
-        ? 'video/webm;codecs=vp8,opus'
-        : MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
-          ? 'video/webm;codecs=vp8'
-          : 'video/webm';
+      const mimeType = getSupportedVideoMimeType();
 
       let recorder: MediaRecorder;
       try {
-        recorder = new MediaRecorder(stream, {
-          mimeType,
-          videoBitsPerSecond,
-          audioBitsPerSecond: audioBps,
-        });
+        recorder = mimeType
+          ? new MediaRecorder(stream, {
+              mimeType,
+              videoBitsPerSecond,
+              audioBitsPerSecond: audioBps,
+            })
+          : new MediaRecorder(stream);
       } catch {
         cleanup();
         resolve(file);
@@ -510,7 +579,16 @@ async function transcodeVideoWithRange(
 
       const chunks: Blob[] = [];
       let stopped = false;
+      let resolved = false;
       let animId = 0;
+
+      const safeResolve = (resultFile: File) => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(watchdogTimer);
+        cleanup();
+        resolve(resultFile);
+      };
 
       const finishStop = () => {
         if (stopped) return;
@@ -521,28 +599,33 @@ async function transcodeVideoWithRange(
           try {
             recorder.stop();
           } catch {
-            cleanup();
-            resolve(file);
+            safeResolve(file);
           }
         }
       };
+
+      const watchdogTimer = setTimeout(() => {
+        finishStop();
+        setTimeout(() => safeResolve(file), 600);
+      }, Math.min(25_000, Math.max(8_000, segDuration * 1500 + 5_000)));
 
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunks.push(e.data);
       };
 
       recorder.onstop = () => {
-        cleanup();
-        const blob = new Blob(chunks, { type: 'video/webm' });
+        const outType = recorder.mimeType || mimeType || 'video/webm';
+        const outExt = mimeTypeToExtension(outType);
+        const blob = new Blob(chunks, { type: outType });
         if (
           blob.size > 0 &&
           (hasTrim || hasFilter || hasOverlay || blob.size < file.size || file.size > targetMaxBytes)
         ) {
-          resolve(
-            new File([blob], file.name.replace(/\.[^.]+$/, '.webm'), { type: 'video/webm' })
+          safeResolve(
+            new File([blob], file.name.replace(/\.[^.]+$/, `.${outExt}`), { type: outType })
           );
         } else {
-          resolve(file);
+          safeResolve(file);
         }
       };
 
@@ -605,8 +688,7 @@ async function transcodeVideoWithRange(
         };
         video.onended = () => finishStop();
         video.play().catch(() => {
-          cleanup();
-          resolve(file);
+          safeResolve(file);
         });
       };
 

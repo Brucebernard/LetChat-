@@ -19,12 +19,30 @@
   <body class="bg-[#0A0A0A] text-white antialiased selection:bg-[#7C3AED]/40 selection:text-white">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', async () => {
+          try {
+            const probe = await fetch('/pwabuilder-sw.js', {
+              method: 'GET',
+              cache: 'no-store',
+              redirect: 'manual',
+            });
+            const contentType = probe.headers.get('content-type') || '';
+            if (
+              !probe.ok ||
+              probe.redirected ||
+              probe.type === 'opaqueredirect' ||
+              !contentType.includes('javascript')
+            ) {
+              return;
+            }
+            await navigator.serviceWorker.register('/pwabuilder-sw.js', { scope: '/' });
+          } catch (_err) {
+            // Skip registration gracefully if disallowed by an external preview redirect
+          }
+        });
+      }
+    </script>
   </body>
-  <script>
-  if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/pwabuilder-sw.js');
-    });
-  }
-</script>
 </html>

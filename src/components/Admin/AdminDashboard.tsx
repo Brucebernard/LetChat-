@@ -133,7 +133,10 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
     } else if (r.content_type === 'moment') {
       await supabase.from('moments').delete().eq('id', r.content_id);
     } else if (r.content_type === 'comment') {
-      await supabase.from('moment_comments').delete().eq('id', r.content_id);
+      await Promise.all([
+        supabase.from('comments').delete().eq('id', r.content_id),
+        supabase.from('moment_comments').delete().eq('id', r.content_id),
+      ]);
     }
     await supabase.from('reports').update({ status: 'resolved' }).eq('id', r.id);
     await logAction(`delete_${r.content_type}`, r.reported_user_id, r.reason);

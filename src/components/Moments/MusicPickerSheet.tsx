@@ -1,12 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Disc3, Music2, Pause, Play, Search, Check, X, Volume2 } from 'lucide-react';
-import musicLibraryJson from '../../../music-library.json';
 import { supabase } from '../../supabaseClient';
 import {
   fetchOriginalSounds,
   MUSIC_BOX_SYNCED_EVENT,
   OriginalSoundRecord,
 } from '../../utils/originalSoundService';
+import {
+  LOCAL_SOUND_CATEGORIES,
+  LOCAL_SOUNDS_LIBRARY,
+  warmupLocalSoundsLibrary,
+} from '../../utils/localSoundsLibrary';
 import { parseAudioTrimBounds, stopTrack } from '../../lib/audiusPlayer';
 
 export interface MusicTrack {
@@ -33,9 +37,7 @@ interface MusicPickerSheetProps {
   onUseTrack: (track: MusicTrack) => void;
 }
 
-const ALL_TRACKS: MusicTrack[] = Array.isArray((musicLibraryJson as { tracks?: unknown }).tracks)
-  ? (musicLibraryJson as { tracks: MusicTrack[] }).tracks
-  : [];
+const ALL_TRACKS: MusicTrack[] = LOCAL_SOUNDS_LIBRARY;
 
 function mapOriginalSoundToTrack(r: OriginalSoundRecord): MusicTrack {
   const handleMatch = r.title.match(/@([a-zA-Z0-9_.-]+)/);
@@ -143,36 +145,25 @@ export default function MusicPickerSheet({
       stopAudio();
       return;
     }
-    let cancelled = false;
-    fetchOriginalSounds(supabase, 50)
-      .then((rows) => {
-        if (cancelled) return;
-        setOriginalSoundTracks(rows.map(mapOriginalSoundToTrack));
-      })
-      .catch(() => {});
+    warmupLocalSoundsLibrary(6);
     return () => {
-      cancelled = true;
       stopAudio();
     };
   }, [open]);
 
-  const categories = useMemo(() => {
-    const seen = new Set<string>(['Trending', 'Original Sounds']);
-    const list = ['All', 'Trending', 'Original Sounds'];
-    for (const t of ALL_TRACKS) {
-      if (t.category && !seen.has(t.category)) {
-        seen.add(t.category);
-        list.push(t.category);
-      }
-    }
-    return list;
-  }, []);
+  const categories = LOCAL_SOUND_CATEGORIES;
 
   const filteredTracks = useMemo(() => {
     const q = search.trim().toLowerCase();
     const combinedPool = [...originalSoundTracks, ...ALL_TRACKS];
     return combinedPool.filter((t) => {
-      const catOk = q ? true : activeCategory === 'All' || t.category === activeCategory;
+      const catOk = q
+        ? true
+        : activeCategory === 'All'
+          ? true
+          : activeCategory === 'Local Library'
+            ? !t.isOriginalSound
+            : t.category === activeCategory;
       if (!catOk) return false;
       if (!q) return true;
       return (

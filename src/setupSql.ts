@@ -219,6 +219,7 @@ CREATE TABLE IF NOT EXISTS moments (
   sound_id UUID,
   audio_url TEXT,
   visibility TEXT DEFAULT 'everyone' CHECK (visibility IN ('everyone', 'friends', 'only_me')),
+  is_draft BOOLEAN DEFAULT false,
   is_pinned BOOLEAN DEFAULT false,
   views_count INTEGER DEFAULT 0,
   likes_count INTEGER DEFAULT 0,
@@ -237,9 +238,19 @@ ALTER TABLE moments ADD COLUMN IF NOT EXISTS music_name TEXT DEFAULT 'Original S
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS sound_id UUID;
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS audio_url TEXT;
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS visibility TEXT DEFAULT 'everyone';
+ALTER TABLE moments ADD COLUMN IF NOT EXISTS is_draft BOOLEAN DEFAULT false;
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN DEFAULT false;
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS views_count INTEGER DEFAULT 0;
 ALTER TABLE moments ADD COLUMN IF NOT EXISTS likes_count INTEGER DEFAULT 0;
+ALTER TABLE moments DROP CONSTRAINT IF EXISTS moments_content_present;
+ALTER TABLE moments ADD CONSTRAINT moments_content_present CHECK (
+  COALESCE(is_draft, false) = true
+  OR COALESCE(TRIM(caption), '') <> ''
+  OR COALESCE(TRIM(text), '') <> ''
+  OR COALESCE(TRIM(media_url), '') <> ''
+  OR COALESCE(TRIM(video_url), '') <> ''
+  OR COALESCE(TRIM(image_url), '') <> ''
+);
 
 CREATE OR REPLACE FUNCTION sync_flow_moment_fields() RETURNS TRIGGER AS $$
 BEGIN
@@ -283,6 +294,25 @@ CREATE TABLE IF NOT EXISTS moment_saves (
 ALTER TABLE moment_saves ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "moment_saves_all" ON moment_saves;
 CREATE POLICY "moment_saves_all" ON moment_saves FOR ALL TO authenticated USING (true) WITH CHECK (true);
+
+CREATE TABLE IF NOT EXISTS comments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  moment_id UUID REFERENCES moments(id) ON DELETE CASCADE NOT NULL,
+  user_id UUID REFERENCES profiles(id) ON DELETE CASCADE NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  sticker_url TEXT,
+  voice_url TEXT,
+  duration INTEGER DEFAULT 0,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+ALTER TABLE comments ADD COLUMN IF NOT EXISTS content TEXT DEFAULT '';
+ALTER TABLE comments ADD COLUMN IF NOT EXISTS sticker_url TEXT;
+ALTER TABLE comments ADD COLUMN IF NOT EXISTS voice_url TEXT;
+ALTER TABLE comments ADD COLUMN IF NOT EXISTS duration INTEGER DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_comments_moment_id ON comments(moment_id, created_at);
+ALTER TABLE comments ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "comments_all" ON comments;
+CREATE POLICY "comments_all" ON comments FOR ALL TO authenticated USING (true) WITH CHECK (true);
 
 CREATE TABLE IF NOT EXISTS moment_comments (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -588,6 +618,7 @@ CREATE POLICY "notifications_all" ON notifications FOR ALL TO authenticated USIN
 DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE messages; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE friends; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE moments; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE comments; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE moment_comments; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE moment_likes; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE follows; EXCEPTION WHEN duplicate_object THEN NULL; END $$;

@@ -1153,6 +1153,20 @@ async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
     }
   });
 
+  app.get('/pwabuilder-sw.js', (_req: Request, res: Response) => {
+    const publicSw = path.resolve(process.cwd(), 'public', 'pwabuilder-sw.js');
+    const distSw = path.resolve(process.cwd(), 'dist', 'pwabuilder-sw.js');
+    const swPath = fs.existsSync(publicSw) ? publicSw : distSw;
+    if (!fs.existsSync(swPath)) {
+      res.status(404).type('application/javascript').send('// Service worker not found');
+      return;
+    }
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Service-Worker-Allowed', '/');
+    res.sendFile(swPath);
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

@@ -26,6 +26,12 @@ import {
   Pin,
   PinOff,
   Download,
+  ArrowLeft,
+  Newspaper,
+  Search,
+  User,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
@@ -40,7 +46,6 @@ import {
   getCachedProfile,
   getDisplayName,
   getUsernameHandle,
-  isProfileComplete,
   setCachedMoments,
   setCachedProfiles,
 } from '../../utils/appCache';
@@ -55,6 +60,12 @@ import NewsMomentsView from './NewsMomentsView';
 import MyMomentsView, { CreateMomentModal } from './MyMomentsView';
 import type { MusicTrack } from './MusicPickerSheet';
 import { parseAudioTrimBounds, stopTrack } from '../../lib/audiusPlayer';
+import {
+  createMomentReply,
+  deleteMomentReply,
+  fetchAllCommentCounts,
+  fetchCommentsByMoment,
+} from '../../utils/momentCommentsService';
 import {
   deriveFallbackAudioUrl,
   OriginalSoundRecord,
@@ -71,6 +82,7 @@ import {
 type MomentsSubTab = 'forYou' | 'search' | 'news';
 
 interface MomentsTabProps {
+  onBack?: () => void;
   onDetailViewChange?: (isDetail: boolean) => void;
 }
 
@@ -86,7 +98,7 @@ function formatCompactCount(num = 0): string {
   return String(num);
 }
 
-export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
+export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabProps) {
   const { profile } = useAuth();
   const { showToast } = useToast();
   const { openKeyboard } = useFlowKeyboard();
@@ -119,12 +131,13 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
   const feedAudioRef = useRef<HTMLAudioElement | null>(null);
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
 
-  // Comments Drawer
-  const [commentMoment, setCommentMoment] = useState<MomentItem | null>(null);
-  const [comments, setComments] = useState<MomentComment[]>([]);
-  const [commentsLoading, setCommentsLoading] = useState(false);
-  const [commentText, setCommentText] = useState('');
-  const [showStickerPicker, setShowStickerPicker] = useState(false);
+  // Inline Dedicated Post Comments (under video, never docked at bottom)
+  const [commentsByMomentId, setCommentsByMomentId] = useState<Record<string, MomentComment[]>>({});
+  const [commentsLoadingIds, setCommentsLoadingIds] = useState<Record<string, boolean>>({});
+  const [expandedCommentMomentId, setExpandedCommentMomentId] = useState<string | null>(null);
+  const [inlineCommentInputs, setInlineCommentInputs] = useState<Record<string, string>>({});
+  const [inlineStickerMomentId, setInlineStickerMomentId] = useState<string | null>(null);
+  const commentsFetchedRef = useRef<Set<string>>(new Set());
 
   // Share Sheet
   const [shareMoment, setShareMoment] = useState<MomentItem | null>(null);
@@ -148,7 +161,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
   const loadAllMomentsData = useCallback(async () => {
     if (!profile?.id) return;
     try {
-      const [momentsRes, likesRes, savesRes, followsRes, commentsRes, friendRes] =
+      const [momentsRes, likesRes, savesRes, followsRes, countsMap, friendRes] =
         await Promise.all([
           supabase
             .from('moments')
@@ -158,7 +171,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
           supabase.from('moment_likes').select('moment_id').eq('user_id', profile.id),
           supabase.from('moment_saves').select('moment_id').eq('user_id', profile.id),
           supabase.from('follows').select('following_id').eq('follower_id', profile.id),
-          supabase.from('moment_comments').select('moment_id'),
+          fetchAllCommentCounts(supabase),
           loadFriendshipsAndRequests(supabase, profile.id),
         ]);
 
@@ -254,13 +267,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
           )
         );
       }
-      if (commentsRes.data) {
-        const counts: Record<string, number> = {};
-        for (const row of commentsRes.data as Array<{ moment_id: string }>) {
-          counts[row.moment_id] = (counts[row.moment_id] || 0) + 1;
-        }
-        setCommentCounts(counts);
-      }
+      setCommentCounts(countsMap);
       setAcceptedFriendIds(friendRes.acceptedIds);
       setShareFriends(friendRes.acceptedFriends);
     } finally {
@@ -311,19 +318,42 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
         loadAllMomentsData();
       }, 400);
     };
+    const handleCommentRealtime = (payload: {
+      new?: { moment_id?: string } | null;
+      old?: { moment_id?: string } | null;
+    }) => {
+      scheduleReload();
+      const targetMomentId = payload.new?.moment_id || payload.old?.moment_id;
+      if (targetMomentId && commentsFetchedRef.current.has(targetMomentId)) {
+        commentsFetchedRef.current.delete(targetMomentId);
+        window.dispatchEvent(
+          new CustomEvent('flow:refresh-moment-comments', { detail: { momentId: targetMomentId } })
+        );
+      }
+    };
     const sub = supabase
       .channel(`moments-realtime-${profile.id}`)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'moments' }, scheduleReload)
       .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'moments' }, scheduleReload)
       .on(
         'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'comments' },
+        handleCommentRealtime
+      )
+      .on(
+        'postgres_changes',
+        { event: 'DELETE', schema: 'public', table: 'comments' },
+        handleCommentRealtime
+      )
+      .on(
+        'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'moment_comments' },
-        scheduleReload
+        handleCommentRealtime
       )
       .on(
         'postgres_changes',
         { event: 'DELETE', schema: 'public', table: 'moment_comments' },
-        scheduleReload
+        handleCommentRealtime
       )
       .subscribe();
     return () => {
@@ -369,7 +399,6 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
     showMyMoments ||
     showCreateModal ||
     Boolean(soundSheetMoment) ||
-    Boolean(commentMoment) ||
     Boolean(shareMoment) ||
     Boolean(reportTarget);
 
@@ -490,10 +519,6 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
     initialSound?: MusicTrack | null,
     mode: 'camera' | 'upload' = 'camera'
   ) => {
-    if (!isProfileComplete(profile)) {
-      showToast('Please set your Full Name and @username in Profile before posting Moments.', 'error');
-      return;
-    }
     setEditingDraft(draft || null);
     setCreateInitialSound(initialSound || null);
     setCreateInitialMode(draft?.mediaDataUrl ? 'upload' : mode);
@@ -724,133 +749,107 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
     }
   };
 
-  const openCommentsDrawer = async (m: MomentItem) => {
-    setCommentMoment(m);
-    setComments([]);
-    setCommentsLoading(true);
-    setShowStickerPicker(false);
+  const fetchCommentsForMoment = useCallback(async (momentId: string, force = false) => {
+    if (!momentId) return;
+    if (!force && commentsFetchedRef.current.has(momentId)) return;
+    commentsFetchedRef.current.add(momentId);
+    setCommentsLoadingIds((prev) => ({ ...prev, [momentId]: true }));
     try {
-      const { data } = await supabase
-        .from('moment_comments')
-        .select('*, user:profiles(*)')
-        .eq('moment_id', m.id)
-        .order('created_at', { ascending: true });
-      if (data) {
-        const rawComments = data as unknown as Array<
-          MomentComment & { user?: Record<string, unknown> | null }
-        >;
-        const missingIds = new Set<string>();
-        const mapped = rawComments.map((c) => {
-          const user = c.user
-            ? normalizeProfileRecord(c.user)
-            : getCachedProfile(c.user_id) || undefined;
-          if (!user && c.user_id) missingIds.add(c.user_id);
-          return { ...c, user };
-        });
-
-        if (missingIds.size > 0) {
-          const { data: missingUsers } = await supabase
-            .from('profiles')
-            .select('*')
-            .in('id', Array.from(missingIds));
-          if (missingUsers && missingUsers.length > 0) {
-            const uMap = new Map<string, Profile>();
-            const normUsers = (missingUsers as Record<string, unknown>[]).map((u) => {
-              const nu = normalizeProfileRecord(u);
-              uMap.set(nu.id, nu);
-              return nu;
-            });
-            setCachedProfiles(normUsers);
-            for (const c of mapped) {
-              if (!c.user && uMap.has(c.user_id)) c.user = uMap.get(c.user_id);
-            }
-          }
-        }
-        setComments(mapped);
-      }
+      const mapped = await fetchCommentsByMoment(supabase, momentId);
+      setCommentsByMomentId((prev) => ({ ...prev, [momentId]: mapped }));
+      setCommentCounts((prev) => ({ ...prev, [momentId]: mapped.length }));
+    } catch {
+      commentsFetchedRef.current.delete(momentId);
     } finally {
-      setCommentsLoading(false);
+      setCommentsLoadingIds((prev) => ({ ...prev, [momentId]: false }));
     }
-  };
+  }, []);
+
+  // Lazy-fetch comments for the active slide and next slide
+  useEffect(() => {
+    if (subTab !== 'forYou' || !visibleMoments.length) return;
+    const current = visibleMoments[activeSlideIndex];
+    const next = visibleMoments[activeSlideIndex + 1];
+    if (current?.id) fetchCommentsForMoment(current.id);
+    if (next?.id) fetchCommentsForMoment(next.id);
+  }, [subTab, activeSlideIndex, visibleMoments, fetchCommentsForMoment]);
+
+  useEffect(() => {
+    const onRefreshComments = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ momentId?: string }>).detail;
+      if (detail?.momentId) {
+        fetchCommentsForMoment(detail.momentId, true);
+      }
+    };
+    window.addEventListener('flow:refresh-moment-comments', onRefreshComments);
+    return () => window.removeEventListener('flow:refresh-moment-comments', onRefreshComments);
+  }, [fetchCommentsForMoment]);
 
   const submitMomentComment = async (
     textVal: string,
     stickerUrl?: string,
-    voiceData?: { url: string; duration: number }
+    voiceData?: { url: string; duration: number },
+    targetMoment?: MomentItem | null
   ) => {
-    if (!profile?.id || !commentMoment) return;
+    if (!profile?.id || !targetMoment) return;
     const clean = textVal.trim();
     if (!clean && !stickerUrl && !voiceData) return;
 
-    const payload: Record<string, unknown> = {
-      moment_id: commentMoment.id,
-      user_id: profile.id,
-      text: clean || (voiceData ? '[Voice comment]' : ''),
-      sticker_url: stickerUrl || null,
-    };
-    if (voiceData) {
-      payload.voice_url = voiceData.url;
-      payload.duration = voiceData.duration;
-    }
+    const { comment, error } = await createMomentReply(supabase, {
+      momentId: targetMoment.id,
+      userId: profile.id,
+      content: clean,
+      stickerUrl,
+      voiceUrl: voiceData?.url,
+      duration: voiceData?.duration,
+      authorProfile: profile,
+    });
 
-    let { data, error } = await supabase
-      .from('moment_comments')
-      .insert(payload)
-      .select('*, user:profiles(*)')
-      .single();
-
-    if (error && voiceData && (error.code === '42703' || error.code === 'PGRST204')) {
-      const retry = await supabase
-        .from('moment_comments')
-        .insert({
-          moment_id: commentMoment.id,
-          user_id: profile.id,
-          text: `${clean ? `${clean} ` : ''}🎙️ Voice Note (${formatDuration(voiceData.duration)}): ${voiceData.url}`,
-        })
-        .select('*, user:profiles(*)')
-        .single();
-      data = retry.data;
-      error = retry.error;
-    }
-
-    if (error) {
-      showToast(error.message || 'Could not post comment', 'error');
+    if (error || !comment) {
+      showToast(error || 'Could not post comment', 'error');
       return;
     }
-    if (data) {
-      const r = data as unknown as MomentComment & { user?: Record<string, unknown> };
-      const normalizedComment: MomentComment = {
-        ...r,
-        user: r.user ? normalizeProfileRecord(r.user) : profile,
-      };
-      setComments((prev) => [...prev, normalizedComment]);
-      setCommentCounts((prev) => ({
-        ...prev,
-        [commentMoment.id]: (prev[commentMoment.id] || 0) + 1,
-      }));
-    }
-    setCommentText('');
-    setShowStickerPicker(false);
+
+    setCommentsByMomentId((prev) => ({
+      ...prev,
+      [targetMoment.id]: [comment, ...(prev[targetMoment.id] || [])],
+    }));
+    setCommentCounts((prev) => ({
+      ...prev,
+      [targetMoment.id]: (prev[targetMoment.id] || 0) + 1,
+    }));
+    setInlineCommentInputs((prev) => ({ ...prev, [targetMoment.id]: '' }));
+    setInlineStickerMomentId((prev) => (prev === targetMoment.id ? null : prev));
   };
 
-  const handleVoiceCommentSend = async (file: File, durSec: number) => {
-    if (!profile?.id || !commentMoment) return;
+  const handleVoiceCommentSend = async (
+    file: File,
+    durSec: number,
+    targetMoment?: MomentItem | null
+  ) => {
+    if (!profile?.id || !targetMoment) return;
     try {
       const path = `voice-comments/${profile.id}/${Date.now()}.webm`;
       const url = await uploadWithProgress('letchat-media', path, file);
-      await submitMomentComment('', undefined, { url, duration: durSec });
+      await submitMomentComment('', undefined, { url, duration: durSec }, targetMoment);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Voice comment upload failed', 'error');
     }
   };
 
-  const deleteOwnComment = async (commentId: string) => {
-    if (!commentMoment) return;
-    await supabase.from('moment_comments').delete().eq('id', commentId);
-    setComments((prev) => prev.filter((c) => c.id !== commentId));
+  const deleteOwnComment = async (
+    commentId: string,
+    targetMoment?: MomentItem | null
+  ) => {
+    if (!targetMoment) return;
+    await deleteMomentReply(supabase, commentId, profile?.id);
+    setCommentsByMomentId((prev) => ({
+      ...prev,
+      [targetMoment.id]: (prev[targetMoment.id] || []).filter((c) => c.id !== commentId),
+    }));
     setCommentCounts((prev) => ({
       ...prev,
-      [commentMoment.id]: Math.max(0, (prev[commentMoment.id] || 1) - 1),
+      [targetMoment.id]: Math.max(0, (prev[targetMoment.id] || 1) - 1),
     }));
   };
 
@@ -948,69 +947,42 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
   };
 
   return (
-    <div className="relative h-full w-full bg-[#0A0A0A] text-white overflow-hidden">
-      <audio
-        ref={feedAudioRef}
-        preload="auto"
-        loop
-        onTimeUpdate={(e) => {
-          if (!activeAddedAudio || activeAddedAudio.endSec === null) return;
-          if (e.currentTarget.currentTime >= activeAddedAudio.endSec) {
-            e.currentTarget.currentTime = activeAddedAudio.startSec;
-          }
-        }}
-      />
-      {/* Top Overlay Header: [ For You ] [ Search ] [ News ] + My Moments + (+) */}
-      <div className="absolute top-0 inset-x-0 z-30 px-3 pt-2.5 pb-2 flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent pointer-events-none">
-        <div className="flex items-center gap-1 bg-black/45 backdrop-blur-md border border-white/10 rounded-full p-1 pointer-events-auto">
-          {(
-            [
-              { id: 'forYou', label: 'For You' },
-              { id: 'search', label: 'Search' },
-              { id: 'news', label: 'News' },
-            ] as { id: MomentsSubTab; label: string }[]
-          ).map((tab) => {
-            const active = subTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setSubTab(tab.id)}
-                className={`px-3 py-1.5 rounded-full text-xs font-extrabold transition ${
-                  active
-                    ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white shadow'
-                    : 'text-zinc-300 hover:text-white'
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
+    <div className="relative h-full w-full flex flex-col bg-[#0A0A0A] text-white overflow-hidden">
+      <div className="flex-1 min-h-0 relative overflow-hidden">
+        <audio
+          ref={feedAudioRef}
+          preload="auto"
+          loop
+          onTimeUpdate={(e) => {
+            if (!activeAddedAudio || activeAddedAudio.endSec === null) return;
+            if (e.currentTarget.currentTime >= activeAddedAudio.endSec) {
+              e.currentTarget.currentTime = activeAddedAudio.startSec;
+            }
+          }}
+        />
+
+        {/* Minimal Top Overlay: Little Back Arrow at top-left */}
+        <div className="absolute top-0 inset-x-0 z-30 px-3 pt-2.5 pb-2 flex items-center justify-between gap-2 pointer-events-none">
+          <div className="flex items-center gap-2 pointer-events-auto">
+            <button
+              type="button"
+              onClick={() => onBack?.()}
+              className="w-9 h-9 rounded-full bg-black/55 border border-white/20 flex items-center justify-center text-white hover:bg-black/80 active:scale-95 transition shadow-md"
+              aria-label="Back"
+              title="Back"
+            >
+              <ArrowLeft size={18} />
+            </button>
+            {subTab !== 'forYou' && (
+              <span className="text-sm font-extrabold tracking-tight text-white drop-shadow">
+                {subTab === 'news' ? 'News' : 'Search Moments'}
+              </span>
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-1.5 pointer-events-auto">
-          <button
-            type="button"
-            onClick={() => setShowMyMoments(true)}
-            className="px-2.5 py-1.5 rounded-full bg-black/55 backdrop-blur-md border border-white/15 hover:border-[#00E5FF]/50 text-white text-xs font-bold flex items-center gap-1.5"
-          >
-            <Film size={13} className="text-[#00E5FF]" />
-            <span className="hidden xs:inline">My Moments</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleOpenCreateModal(null, null, 'camera')}
-            className="w-9 h-9 rounded-full bg-gradient-to-br from-[#FEF08A] via-[#F59E0B] to-[#B45309] text-[#1C1003] flex items-center justify-center ring-2 ring-[#FDE047]/65 shadow-[0_0_18px_rgba(245,158,11,0.5)] hover:brightness-105 active:scale-95 transition"
-            aria-label="Open Camera & Editor to Create Moment"
-            title="Create Moment (Camera & Editor)"
-          >
-            <Plus size={19} strokeWidth={2.75} />
-          </button>
-        </div>
-      </div>
-
-      {/* Main Subview Content */}
-      {subTab === 'forYou' && (
+        {/* Main Subview Content */}
+        {subTab === 'forYou' && (
         <div
           ref={setFeedContainerEl}
           className="flow-immersive-dark h-full w-full overflow-y-scroll snap-y snap-mandatory no-scrollbar overscroll-y-contain bg-black"
@@ -1087,6 +1059,12 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                       (t) => t.slice(1)
                     );
 
+              const postComments = commentsByMomentId[m.id] || [];
+              const isCommentsLoading = Boolean(commentsLoadingIds[m.id]);
+              const isCommentsExpanded = expandedCommentMomentId === m.id;
+              const inlineInputVal = inlineCommentInputs[m.id] || '';
+              const isInlineStickerOpen = inlineStickerMomentId === m.id;
+
               return (
                 <section
                   key={m.id}
@@ -1095,10 +1073,28 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                     slideRefs.current[m.id] = el;
                     if (isVideo) registerItemRef(m.id)(el);
                   }}
-                  onClick={(e) => handleStageTap(m, e)}
                   style={{ contentVisibility: 'auto', containIntrinsicSize: '100% 100%' }}
-                  className="snap-start snap-always h-full w-full relative overflow-hidden bg-black select-none cursor-pointer [contain:layout_style_paint]"
+                  className="snap-start snap-always h-full w-full flex flex-col overflow-hidden bg-black select-none [contain:layout_style_paint]"
                 >
+                  {/* Upper Interactive Media Stage (Full-screen when comments collapsed, top 34% when open) */}
+                  <div
+                    onClick={(e) => handleStageTap(m, e)}
+                    className={`relative w-full overflow-hidden cursor-pointer transition-[height] duration-200 ${
+                      isCommentsExpanded ? 'h-[34%] min-h-[185px] shrink-0' : 'flex-1 min-h-0'
+                    }`}
+                  >
+                  {isCommentsExpanded && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setExpandedCommentMomentId(null);
+                      }}
+                      className="absolute top-2.5 right-3 z-30 px-2.5 py-1 rounded-full bg-black/70 border border-white/20 text-[11px] font-bold text-white flex items-center gap-1 hover:bg-black/90"
+                    >
+                      <ChevronDown size={13} /> Full video
+                    </button>
+                  )}
                   {/* Video / Photo / Text Background — Lazy load video only for active +/- 1 slide */}
                   {isVideo && mediaUrl ? (
                     isNearViewport ? (
@@ -1128,7 +1124,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                           poster={m.thumbnail_url || m.image_url || undefined}
                           loop
                           playsInline
-                          preload={idx === activeSlideIndex ? 'auto' : 'metadata'}
+                          preload={idx === activeSlideIndex ? 'auto' : 'none'}
                           className="relative z-[1] w-full h-full object-cover"
                         />
                       </div>
@@ -1186,12 +1182,46 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                   {/* Center Pause indicator when user paused video */}
                   {isVideo && isPaused && (
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20">
-                      <div className="w-16 h-16 rounded-full bg-black/55 backdrop-blur-md border border-white/20 flex items-center justify-center text-white">
+                      <div className="w-16 h-16 rounded-full bg-black/65 border border-white/20 flex items-center justify-center text-white">
                         <Play size={30} fill="white" />
                       </div>
                     </div>
                   )}
 
+                  {isCommentsExpanded ? (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute bottom-2.5 left-3 right-3 z-20 flex items-center justify-between gap-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
+                        className="inline-flex items-center gap-2 min-w-0 bg-black/55 px-2.5 py-1 rounded-full border border-white/10"
+                      >
+                        <ProfileAvatar
+                          profile={authorProfile}
+                          fallbackName={creatorLabel}
+                          sizeClass="w-6 h-6 text-[10px]"
+                          roundedClass="rounded-full"
+                          badgeSize={9}
+                        />
+                        <span className="text-xs font-bold text-white truncate">
+                          {creatorLabel}
+                        </span>
+                      </button>
+                      {(isVideo || hasAddedAudio) && (
+                        <button
+                          type="button"
+                          onClick={() => setMuted((prev) => !prev)}
+                          className="w-8 h-8 rounded-full bg-black/65 border border-white/15 flex items-center justify-center text-white shrink-0"
+                          aria-label={muted ? 'Unmute sound' : 'Mute sound'}
+                        >
+                          {muted ? <VolumeX size={15} /> : <Volume2 size={15} className="text-[#00E5FF]" />}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                  <>
                   {/* Right Action Rail (TikTok Style) */}
                   <div
                     onClick={(e) => e.stopPropagation()}
@@ -1237,8 +1267,8 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                       className="flex flex-col items-center gap-0.5 text-white"
                     >
                       <div
-                        className={`w-11 h-11 rounded-full bg-black/45 backdrop-blur-md flex items-center justify-center transition ${
-                          isLiked ? 'text-pink-500 scale-110' : 'text-white hover:bg-black/65'
+                        className={`w-11 h-11 rounded-full bg-black/55 flex items-center justify-center transition ${
+                          isLiked ? 'text-pink-500 scale-110' : 'text-white hover:bg-black/75'
                         }`}
                       >
                         <Heart size={24} className={isLiked ? 'fill-pink-500' : ''} />
@@ -1251,10 +1281,19 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                     {/* Comment */}
                     <button
                       type="button"
-                      onClick={() => openCommentsDrawer(m)}
+                      onClick={() => {
+                        fetchCommentsForMoment(m.id, true);
+                        setExpandedCommentMomentId((prev) => (prev === m.id ? null : m.id));
+                      }}
                       className="flex flex-col items-center gap-0.5 text-white"
                     >
-                      <div className="w-11 h-11 rounded-full bg-black/45 backdrop-blur-md hover:bg-black/65 flex items-center justify-center">
+                      <div
+                        className={`w-11 h-11 rounded-full flex items-center justify-center transition ${
+                          isCommentsExpanded
+                            ? 'bg-[#00E5FF] text-black'
+                            : 'bg-black/55 hover:bg-black/75 text-white'
+                        }`}
+                      >
                         <MessageCircle size={23} />
                       </div>
                       <span className="text-[11px] font-bold drop-shadow">
@@ -1269,8 +1308,8 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                       className="flex flex-col items-center gap-0.5 text-white"
                     >
                       <div
-                        className={`w-11 h-11 rounded-full bg-black/45 backdrop-blur-md flex items-center justify-center ${
-                          isSaved ? 'text-[#00E5FF]' : 'text-white hover:bg-black/65'
+                        className={`w-11 h-11 rounded-full bg-black/55 flex items-center justify-center ${
+                          isSaved ? 'text-[#00E5FF]' : 'text-white hover:bg-black/75'
                         }`}
                       >
                         <Bookmark size={22} className={isSaved ? 'fill-[#00E5FF]' : ''} />
@@ -1286,7 +1325,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                       onClick={() => openShareDrawer(m)}
                       className="flex flex-col items-center gap-0.5 text-white"
                     >
-                      <div className="w-11 h-11 rounded-full bg-black/45 backdrop-blur-md hover:bg-black/65 flex items-center justify-center">
+                      <div className="w-11 h-11 rounded-full bg-black/55 hover:bg-black/75 flex items-center justify-center">
                         <Share2 size={22} />
                       </div>
                       <span className="text-[10px] font-bold drop-shadow">Share</span>
@@ -1426,6 +1465,31 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                       </div>
                     )}
 
+                    {!isCommentsExpanded && (
+                      <div className="pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            fetchCommentsForMoment(m.id, true);
+                            setExpandedCommentMomentId(m.id);
+                          }}
+                          className="inline-flex items-center gap-1.5 text-[11px] font-bold text-white/95 hover:text-[#00E5FF] transition max-w-full"
+                        >
+                          <MessageCircle size={12} className="text-[#00E5FF] shrink-0" />
+                          <span className="shrink-0">
+                            {cCount > 0 ? `Comments · ${cCount}` : 'Add a comment'}
+                          </span>
+                          {postComments.length > 0 && (
+                            <span className="text-zinc-300 font-normal truncate">
+                              — {getDisplayName(postComments[0].user) || 'User'}:{' '}
+                              {postComments[0].content || postComments[0].text}
+                            </span>
+                          )}
+                          <ChevronUp size={12} className="text-zinc-400 shrink-0" />
+                        </button>
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-between gap-2 pt-0.5">
                       <button
                         type="button"
@@ -1457,6 +1521,221 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                       </button>
                     </div>
                   </div>
+                  </>
+                  )}
+                  </div>
+
+                  {/* Dedicated Comment Section Directly Under Active Video (composer sits right under video, not at screen bottom) */}
+                  {isCommentsExpanded && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      onTouchStart={(e) => e.stopPropagation()}
+                      onWheel={(e) => e.stopPropagation()}
+                      className="flex-1 min-h-0 w-full bg-[#0D0D14] border-t border-white/15 flex flex-col z-20"
+                    >
+                      <div className="px-3.5 py-2 flex items-center justify-between border-b border-white/[0.08] shrink-0">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <MessageCircle size={14} className="text-[#00E5FF] shrink-0" />
+                          <span className="text-xs font-extrabold text-white">Comments</span>
+                          <span className="text-[11px] font-bold text-zinc-400 tabular-nums">
+                            · {cCount}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedCommentMomentId(null)}
+                          className="w-7 h-7 rounded-lg bg-white/[0.06] hover:bg-white/15 flex items-center justify-center text-zinc-300 hover:text-white"
+                          aria-label="Close comments"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+
+                      {/* Reply Composer directly beneath the video (top of comment section, not at screen bottom) */}
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          submitMomentComment(inlineInputVal, undefined, undefined, m);
+                        }}
+                        className="px-3 py-2 border-b border-white/[0.08] bg-[#13131E] flex items-center gap-1.5 shrink-0"
+                      >
+                        <WeChatHoldToRecordButton
+                          compact
+                          iconColor="#00E5FF"
+                          onSendVoice={(file, durSec) =>
+                            handleVoiceCommentSend(file, durSec, m)
+                          }
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setInlineStickerMomentId((prev) => (prev === m.id ? null : m.id))
+                          }
+                          className="w-8 h-8 rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center text-[#00E5FF] shrink-0"
+                          aria-label="Sticker"
+                        >
+                          <Sticker size={15} />
+                        </button>
+                        <input
+                          type="text"
+                          value={inlineInputVal}
+                          onChange={(e) =>
+                            setInlineCommentInputs((prev) => ({
+                              ...prev,
+                              [m.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Write a comment..."
+                          className="flex-1 min-w-0 px-3 min-h-[38px] rounded-xl bg-white/[0.06] border border-white/10 text-xs text-white placeholder:text-zinc-500 outline-none focus:border-[#00E5FF]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openKeyboard({
+                              id: `moment-inline-comment-${m.id}`,
+                              label: 'Comment on Moment',
+                              placeholder: 'Write a comment...',
+                              text: inlineInputVal,
+                              sendLabel: 'Post',
+                              allowEmptySubmit: false,
+                              onChange: (nextVal) =>
+                                setInlineCommentInputs((prev) => ({
+                                  ...prev,
+                                  [m.id]: nextVal,
+                                })),
+                              onSubmit: (finalText) =>
+                                submitMomentComment(finalText, undefined, undefined, m),
+                            })
+                          }
+                          className="w-8 h-8 rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center text-zinc-300 shrink-0"
+                          title="FLOW Keyboard"
+                          aria-label="FLOW Keyboard"
+                        >
+                          <Keyboard size={15} />
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={!inlineInputVal.trim()}
+                          className="w-9 h-9 rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white flex items-center justify-center disabled:opacity-45 shrink-0"
+                          aria-label="Post comment"
+                        >
+                          <Send size={14} />
+                        </button>
+                      </form>
+
+                      {isInlineStickerOpen && (
+                        <div className="border-b border-white/10 max-h-44 overflow-y-auto overscroll-contain shrink-0">
+                          <StickerPicker
+                            onClose={() => setInlineStickerMomentId(null)}
+                            onSelectSticker={(url) =>
+                              submitMomentComment('', url, undefined, m)
+                            }
+                          />
+                        </div>
+                      )}
+
+                      {/* Scrollable Replies for this moment_id */}
+                      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3.5 py-2.5 space-y-2.5">
+                        {isCommentsLoading && postComments.length === 0 ? (
+                          <p className="text-xs text-zinc-500 text-center py-6">
+                            Loading comments...
+                          </p>
+                        ) : postComments.length === 0 ? (
+                          <p className="text-xs text-zinc-500 text-center py-6">
+                            No comments yet. Be the first to reply!
+                          </p>
+                        ) : (
+                          postComments.map((c) => {
+                            const commentUserName =
+                              getDisplayName(c.user) ||
+                              (c.user_id === profile?.id
+                                ? getDisplayName(profile) || 'You'
+                                : 'User');
+                            const replyBody = c.content || c.text;
+                            return (
+                              <div key={c.id} className="flex items-start gap-2.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openUserProfile(c.user || { id: c.user_id }, 'moments')
+                                  }
+                                  className="shrink-0 rounded-full hover:opacity-90 cursor-pointer"
+                                  aria-label={`View ${commentUserName} profile`}
+                                >
+                                  <ProfileAvatar
+                                    profile={c.user}
+                                    fallbackName={commentUserName}
+                                    sizeClass="w-7 h-7 text-[10px]"
+                                    roundedClass="rounded-full"
+                                    badgeSize={10}
+                                  />
+                                </button>
+                                <div className="flex-1 min-w-0 bg-white/[0.04] border border-white/10 rounded-2xl px-3 py-2">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        openUserProfile(c.user || { id: c.user_id }, 'moments')
+                                      }
+                                      className="inline-flex items-center gap-1 text-xs font-bold text-[#00E5FF] hover:underline truncate cursor-pointer"
+                                    >
+                                      <span>{commentUserName}</span>
+                                      <VerifiedNameBadge
+                                        isVerified={c.user?.is_verified}
+                                        username={c.user?.username}
+                                        size={11}
+                                      />
+                                    </button>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                      <span className="text-[10px] text-zinc-500">
+                                        {new Date(c.created_at).toLocaleTimeString([], {
+                                          hour: 'numeric',
+                                          minute: '2-digit',
+                                        })}
+                                      </span>
+                                      {c.user_id === profile?.id && (
+                                        <button
+                                          type="button"
+                                          onClick={() => deleteOwnComment(c.id, m)}
+                                          className="text-zinc-500 hover:text-red-400 p-0.5"
+                                          aria-label="Delete comment"
+                                        >
+                                          <Trash2 size={12} />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {c.sticker_url && (
+                                    <img
+                                      src={c.sticker_url}
+                                      alt="Sticker"
+                                      className="w-16 h-16 object-contain mt-1 rounded-xl"
+                                    />
+                                  )}
+                                  {c.voice_url ? (
+                                    <div className="mt-1.5">
+                                      <VoiceNotePlayer
+                                        url={c.voice_url}
+                                        duration={c.duration}
+                                        isMine={c.user_id === profile?.id}
+                                        compact
+                                      />
+                                    </div>
+                                  ) : (
+                                    replyBody && (
+                                      <p className="text-xs text-zinc-200 mt-0.5 break-words">
+                                        {replyBody}
+                                      </p>
+                                    )
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </section>
               );
             })
@@ -1475,6 +1754,75 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
       )}
 
       {subTab === 'news' && <NewsMomentsView />}
+      </div>
+
+      {/* Moments Bottom Navigation Bar: Moments | Search | Gold + | News | My Posts */}
+      <nav className="h-16 shrink-0 border-t border-white/10 bg-[#0A0A0A]/95 grid grid-cols-5 items-center px-1 z-30">
+        <button
+          type="button"
+          onClick={() => setSubTab('forYou')}
+          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] text-[10px] sm:text-[11px] font-bold whitespace-nowrap transition relative ${
+            subTab === 'forYou' ? 'text-[#00E5FF]' : 'text-zinc-400 hover:text-white'
+          }`}
+        >
+          {subTab === 'forYou' && (
+            <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF]" />
+          )}
+          <Film size={19} strokeWidth={subTab === 'forYou' ? 2.4 : 1.8} />
+          <span>Moments</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSubTab('search')}
+          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] text-[10px] sm:text-[11px] font-bold whitespace-nowrap transition relative ${
+            subTab === 'search' ? 'text-[#00E5FF]' : 'text-zinc-400 hover:text-white'
+          }`}
+        >
+          {subTab === 'search' && (
+            <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF]" />
+          )}
+          <Search size={19} strokeWidth={subTab === 'search' ? 2.4 : 1.8} />
+          <span>Search</span>
+        </button>
+
+        <div className="flex items-center justify-center">
+          <button
+            type="button"
+            onClick={() => handleOpenCreateModal(null, null, 'camera')}
+            className="w-12 h-10 rounded-2xl bg-gradient-to-br from-[#FEF08A] via-[#F59E0B] to-[#B45309] text-[#1C1003] flex items-center justify-center ring-2 ring-[#FDE047]/65 shadow-[0_0_18px_rgba(245,158,11,0.5)] hover:brightness-105 active:scale-95 transition"
+            aria-label="Open Camera & Editor to Create Moment"
+            title="Create Moment (Camera & Editor)"
+          >
+            <Plus size={22} strokeWidth={2.75} />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setSubTab('news')}
+          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] text-[10px] sm:text-[11px] font-bold whitespace-nowrap transition relative ${
+            subTab === 'news' ? 'text-[#00E5FF]' : 'text-zinc-400 hover:text-white'
+          }`}
+        >
+          {subTab === 'news' && (
+            <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF]" />
+          )}
+          <Newspaper size={19} strokeWidth={subTab === 'news' ? 2.4 : 1.8} />
+          <span>News</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setShowMyMoments(true)}
+          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] text-[10px] sm:text-[11px] font-bold whitespace-nowrap transition ${
+            showMyMoments ? 'text-[#00E5FF]' : 'text-zinc-400 hover:text-white'
+          }`}
+        >
+          <User size={19} strokeWidth={showMyMoments ? 2.4 : 1.8} />
+          <span>My Posts</span>
+        </button>
+      </nav>
 
       {/* My Moments Space */}
       {showMyMoments && (
@@ -1684,189 +2032,7 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
         </div>
       )}
 
-      {/* Moment Comments Drawer */}
-      {commentMoment && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center"
-          onClick={() => setCommentMoment(null)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-lg max-h-[80vh] bg-[#12121A] border border-white/10 rounded-t-3xl sm:rounded-3xl flex flex-col overflow-hidden"
-          >
-            <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
-              <p className="font-extrabold text-sm">
-                Comments ({commentCounts[commentMoment.id] || comments.length})
-              </p>
-              <button
-                type="button"
-                onClick={() => setCommentMoment(null)}
-                className="w-8 h-8 rounded-xl bg-white/5 flex items-center justify-center text-zinc-400 hover:text-white"
-              >
-                <X size={16} />
-              </button>
-            </div>
 
-            <div className="flex-1 overflow-y-auto p-4 space-y-3">
-              {commentsLoading ? (
-                <p className="text-xs text-zinc-400 text-center py-6">Loading comments...</p>
-              ) : comments.length === 0 ? (
-                <p className="text-xs text-zinc-500 text-center py-8">
-                  No comments yet. Say something nice!
-                </p>
-              ) : (
-                comments.map((c) => {
-                  const commentUserName = getDisplayName(c.user);
-                  return (
-                    <div key={c.id} className="flex items-start gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCommentMoment(null);
-                          openUserProfile(c.user || { id: c.user_id }, 'moments');
-                        }}
-                        className="shrink-0"
-                        aria-label={`View ${commentUserName} profile`}
-                      >
-                        <ProfileAvatar
-                          profile={c.user}
-                          fallbackName={commentUserName}
-                          sizeClass="w-8 h-8 text-xs"
-                          roundedClass="rounded-full"
-                          badgeSize={11}
-                        />
-                      </button>
-                      <div className="flex-1 bg-white/[0.04] border border-white/10 rounded-2xl px-3 py-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCommentMoment(null);
-                              openUserProfile(c.user || { id: c.user_id }, 'moments');
-                            }}
-                            className="text-xs font-bold text-[#00E5FF] inline-flex items-center gap-1 hover:underline text-left"
-                          >
-                            <span>{commentUserName}</span>
-                            <VerifiedNameBadge
-                              isVerified={c.user?.is_verified}
-                              username={c.user?.username}
-                              size={11}
-                            />
-                          </button>
-                          <div className="flex items-center gap-2">
-                            <span className="text-[10px] text-zinc-500">
-                              {new Date(c.created_at).toLocaleTimeString([], {
-                                hour: 'numeric',
-                                minute: '2-digit',
-                              })}
-                            </span>
-                            {c.user_id === profile?.id && (
-                              <button
-                                type="button"
-                                onClick={() => deleteOwnComment(c.id)}
-                                className="text-zinc-500 hover:text-red-400"
-                                aria-label="Delete comment"
-                              >
-                                <Trash2 size={12} />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                        {c.sticker_url && (
-                          <img
-                            src={c.sticker_url}
-                            alt="Sticker"
-                            className="w-20 h-20 object-contain mt-1 rounded-xl"
-                          />
-                        )}
-                        {c.voice_url ? (
-                          <div className="mt-1.5">
-                            <VoiceNotePlayer
-                              url={c.voice_url}
-                              duration={c.duration}
-                              isMine={c.user_id === profile?.id}
-                              compact
-                            />
-                          </div>
-                        ) : (
-                          c.text && (
-                            <p className="text-xs text-zinc-200 mt-1 break-words">{c.text}</p>
-                          )
-                        )}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
-            {showStickerPicker && (
-              <div className="border-t border-white/10 max-h-60 overflow-y-auto">
-                <StickerPicker
-                  onClose={() => setShowStickerPicker(false)}
-                  onSelectSticker={(url) => submitMomentComment('', url)}
-                />
-              </div>
-            )}
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                submitMomentComment(commentText);
-              }}
-              className="p-3 border-t border-white/10 bg-[#0A0A0A] flex items-center gap-1.5"
-            >
-              <WeChatHoldToRecordButton
-                compact
-                iconColor="#00E5FF"
-                onSendVoice={handleVoiceCommentSend}
-              />
-              <button
-                type="button"
-                onClick={() => setShowStickerPicker((s) => !s)}
-                className="w-9 h-9 rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center text-[#00E5FF] shrink-0"
-                aria-label="Sticker"
-              >
-                <Sticker size={17} />
-              </button>
-              <input
-                type="text"
-                value={commentText}
-                onChange={(e) => setCommentText(e.target.value)}
-                placeholder="Write a comment..."
-                className="flex-1 min-w-0 px-3 min-h-[40px] rounded-2xl bg-white/[0.06] border border-white/10 text-xs text-white outline-none focus:border-[#00E5FF]"
-              />
-              <button
-                type="button"
-                onClick={() =>
-                  openKeyboard({
-                    id: 'moment-comment',
-                    label: 'Moment Comment',
-                    placeholder: 'Write a comment...',
-                    text: commentText,
-                    sendLabel: 'Post',
-                    allowEmptySubmit: false,
-                    onChange: setCommentText,
-                    onSubmit: (finalText) => submitMomentComment(finalText),
-                  })
-                }
-                className="w-9 h-9 rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center text-zinc-300 shrink-0"
-                title="FLOW Keyboard"
-                aria-label="FLOW Keyboard"
-              >
-                <Keyboard size={16} />
-              </button>
-              <button
-                type="submit"
-                disabled={!commentText.trim()}
-                className="w-10 h-10 rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white flex items-center justify-center disabled:opacity-50 shrink-0"
-              >
-                <Send size={15} />
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
 
       {/* Share Moment Sheet */}
       {shareMoment && (
@@ -1915,16 +2081,33 @@ export default function MomentsTab({ onDetailViewChange }: MomentsTabProps) {
                       const media =
                         shareMoment.video_url || shareMoment.media_url || shareMoment.image_url;
                       if (!media) return;
-                      const ext = shareMoment.video_url ? 'mp4' : 'jpg';
-                      showToast('Saving...', 'info');
-                      await fastSaveMedia(media, `letchat-moment-${shareMoment.id.slice(0, 8)}.${ext}`);
-                      showToast('Saved to device!', 'success');
+                      const isVid = Boolean(
+                        shareMoment.video_url || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(media)
+                      );
+                      const ext = isVid ? 'mp4' : 'jpg';
+                      showToast(
+                        isVid ? 'Attaching LetChat FLOW logo & saving...' : 'Saving...',
+                        'info'
+                      );
+                      const creatorHandle =
+                        getUsernameHandle(shareMoment.author) ||
+                        getDisplayName(shareMoment.author);
+                      await fastSaveMedia(media, `letchat-moment-${shareMoment.id.slice(0, 8)}.${ext}`, {
+                        brandVideo: isVid,
+                        creatorHandle,
+                      });
+                      showToast(
+                        isVid ? 'Video saved with LetChat FLOW logo!' : 'Saved to device!',
+                        'success'
+                      );
                       setShareMoment(null);
                     }}
                     className="p-3 rounded-2xl bg-[#00E5FF]/15 hover:bg-[#00E5FF]/25 border border-[#00E5FF]/30 flex items-center justify-center gap-2 text-xs font-bold text-[#00E5FF]"
                   >
                     <Download size={15} />
-                    <span>Save Media</span>
+                    <span>
+                      {shareMoment.video_url ? 'Save Video (LetChat Logo)' : 'Save Media'}
+                    </span>
                   </button>
                 )}
               </div>

@@ -95,6 +95,7 @@ export interface MomentItem {
   sound_id?: string | null;
   audio_url?: string | null;
   visibility?: MomentVisibility;
+  is_draft?: boolean;
   is_pinned?: boolean;
   views_count?: number;
   likes_count: number;
@@ -122,6 +123,7 @@ export interface MomentComment {
   id: string;
   moment_id: string;
   user_id: string;
+  content?: string;
   text: string;
   sticker_url?: string | null;
   voice_url?: string | null;

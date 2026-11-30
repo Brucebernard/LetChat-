@@ -90,7 +90,25 @@ export async function uploadWithProgress(
     xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
     xhr.setRequestHeader('x-upsert', 'true');
     xhr.setRequestHeader('cache-control', '31536000');
-    if (file.type) xhr.setRequestHeader('Content-Type', file.type);
+    const inferredContentType =
+      file.type && file.type !== 'application/octet-stream'
+        ? file.type
+        : /\.mp4$/i.test(path)
+          ? 'video/mp4'
+          : /\.mov$/i.test(path)
+            ? 'video/quicktime'
+            : /\.webm$/i.test(path)
+              ? 'video/webm'
+              : /\.png$/i.test(path)
+                ? 'image/png'
+                : /\.webp$/i.test(path)
+                  ? 'image/webp'
+                  : /\.gif$/i.test(path)
+                    ? 'image/gif'
+                    : /\.(mp3|m4a)$/i.test(path)
+                      ? 'audio/mpeg'
+                      : 'image/jpeg';
+    xhr.setRequestHeader('Content-Type', inferredContentType);
 
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) {

@@ -27,6 +27,7 @@ import {
   setCachedProfiles,
 } from './utils/appCache';
 import { fetchNewsByCategory } from './utils/momentsNewsFetcher';
+import { warmupLocalSoundsLibrary } from './utils/localSoundsLibrary';
 import { KeyboardProvider } from './context/KeyboardContext';
 import { UserProfileProvider, useUserProfile } from './context/UserProfileContext';
 import UserProfileModal from './components/Profile/UserProfileModal';
@@ -56,6 +57,7 @@ export default function App() {
 
   const groupIdsRef = useRef<Set<string>>(new Set());
   const senderNameCacheRef = useRef<Record<string, string>>({});
+  const previousTabRef = useRef<BottomTab>('Chats');
 
   useEffect(() => {
     preloadMessageSounds();
@@ -175,8 +177,6 @@ export default function App() {
             setCachedProfiles(orderedNormalized.map((m) => m.author).filter((a): a is Profile => Boolean(a)));
             setCachedMoments(orderedNormalized);
           })(),
-          fetchNewsByCategory('All', session?.access_token),
-          fetchNewsByCategory('Football', session?.access_token),
         ]);
       } catch {
         // Silent background warmup
@@ -184,8 +184,16 @@ export default function App() {
     };
 
     preloadAppData();
+    const idleTimer = setTimeout(() => {
+      if (cancelled) return;
+      warmupLocalSoundsLibrary(4);
+      fetchNewsByCategory('All', session?.access_token).catch(() => {});
+      fetchNewsByCategory('Football', session?.access_token).catch(() => {});
+    }, 2000);
+
     return () => {
       cancelled = true;
+      clearTimeout(idleTimer);
     };
   }, [profile?.id, session?.access_token]);
 
@@ -624,7 +632,14 @@ export default function App() {
               />
             )}
             {activeTab === 'Moments' && (
-              <MomentsTab onDetailViewChange={(isDetail) => setShowBottomTabs(!isDetail)} />
+              <MomentsTab
+                onBack={() => {
+                  setActiveTab(previousTabRef.current || 'Chats');
+                  setIsDetailOpen(false);
+                  setShowBottomTabs(true);
+                }}
+                onDetailViewChange={(isDetail) => setShowBottomTabs(!isDetail)}
+              />
             )}
             {activeTab === 'Chatroom' && (
               <ChatroomTab
@@ -639,6 +654,7 @@ export default function App() {
               <ProfileTab
                 onOpenAdmin={openAdmin}
                 onOpenMoments={() => {
+                  previousTabRef.current = 'Profile';
                   setActiveTab('Moments');
                   setIsDetailOpen(false);
                   setShowBottomTabs(true);
@@ -648,8 +664,8 @@ export default function App() {
             )}
           </main>
 
-          {/* Bottom Navigation — Exact 5 FLOW tabs */}
-          {showBottomTabs && !activeCall && !incomingGroupCall && (
+          {/* Bottom Navigation — Hidden when Moments is open full-screen */}
+          {showBottomTabs && activeTab !== 'Moments' && !activeCall && !incomingGroupCall && (
             <nav className="h-16 border-t border-white/10 bg-[#0A0A0A]/95 backdrop-blur-xl grid grid-cols-5 shrink-0">
               {navItems.map((item) => {
                 const Icon = item.icon;
@@ -659,6 +675,11 @@ export default function App() {
                     key={item.id}
                     type="button"
                     onClick={() => {
+                      if (item.id !== 'Moments') {
+                        previousTabRef.current = item.id;
+                      } else {
+                        previousTabRef.current = activeTab;
+                      }
                       setActiveTab(item.id);
                       setIsDetailOpen(false);
                       setShowBottomTabs(true);
