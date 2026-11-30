@@ -1,6 +1,8 @@
 import {
+  createOfflineAudioStreamForMedia,
   getSupportedVideoMimeType,
   mimeTypeToExtension,
+  OfflineAudioStreamHandle,
   renderBrandedImageDownload,
   renderBrandedVideoDownload,
 } from './videoBranding';
@@ -208,6 +210,7 @@ export interface FastSaveOptions {
   brandVideo?: boolean;
   brandImage?: boolean;
   creatorHandle?: string;
+  externalAudioUrl?: string | null;
   onProgress?: (pct: number) => void;
 }
 
@@ -244,15 +247,27 @@ export async function fastSaveMedia(
           .catch(() => {});
       }
     } catch {
-      // Fallback for non-CORS endpoints: direct anchor download
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      a.rel = 'noreferrer';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      return;
+      // Try same-origin stream proxy for Supabase/external media before falling back to direct anchor
+      if (/^https?:\/\//i.test(url)) {
+        try {
+          const proxyRes = await fetch(`/api/stream?url=${encodeURIComponent(url)}`);
+          if (proxyRes.ok) {
+            blob = await proxyRes.blob();
+          }
+        } catch {
+          // ignore proxy error
+        }
+      }
+      if (!blob) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.rel = 'noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        return;
+      }
     }
   }
 
@@ -268,6 +283,7 @@ export async function fastSaveMedia(
     try {
       const branded = await renderBrandedVideoDownload(blob, {
         creatorHandle: options?.creatorHandle,
+        externalAudioUrl: options?.externalAudioUrl,
         onProgress: options?.onProgress,
       });
       if (branded) {
@@ -506,9 +522,13 @@ async function transcodeVideoWithRange(
     video.muted = true;
     video.playsInline = true;
 
-    const cleanup = () => URL.revokeObjectURL(objUrl);
+    let audioHelper: OfflineAudioStreamHandle | null = null;
+    const cleanup = () => {
+      audioHelper?.dispose();
+      URL.revokeObjectURL(objUrl);
+    };
 
-    video.onloadedmetadata = () => {
+    video.onloadedmetadata = async () => {
       const totalDuration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
       const safeStart = Math.max(0, Math.min(startSec, Math.max(0, totalDuration - 0.5)));
       const rawEnd =
@@ -546,18 +566,29 @@ async function transcodeVideoWithRange(
       const dynamicBps = Math.floor(budgetBits / Math.max(1, segDuration)) - audioBps;
       const videoBitsPerSecond = Math.max(180_000, Math.min(1_200_000, dynamicBps));
 
+      audioHelper = await createOfflineAudioStreamForMedia(file, {
+        startOffsetSec: safeStart,
+      });
+
       const stream = canvas.captureStream(24);
-      try {
-        const capVideo = video as HTMLVideoElement & {
-          captureStream?: () => MediaStream;
-          mozCaptureStream?: () => MediaStream;
-        };
-        const videoStream = capVideo.captureStream?.() || capVideo.mozCaptureStream?.();
-        if (videoStream) {
-          videoStream.getAudioTracks().forEach((t) => stream.addTrack(t));
+      if (audioHelper.hasDecodedAudio) {
+        audioHelper.audioTracks.forEach((t) => stream.addTrack(t));
+        video.muted = true;
+      } else {
+        try {
+          const capVideo = video as HTMLVideoElement & {
+            captureStream?: () => MediaStream;
+            mozCaptureStream?: () => MediaStream;
+          };
+          const videoStream = capVideo.captureStream?.() || capVideo.mozCaptureStream?.();
+          if (videoStream) {
+            const capAudioTracks = videoStream.getAudioTracks();
+            capAudioTracks.forEach((t) => stream.addTrack(t));
+            video.muted = capAudioTracks.length === 0;
+          }
+        } catch {
+          // continue without audio track if blocked
         }
-      } catch {
-        // continue without audio track if blocked
       }
 
       const mimeType = getSupportedVideoMimeType();
@@ -594,6 +625,7 @@ async function transcodeVideoWithRange(
         if (stopped) return;
         stopped = true;
         cancelAnimationFrame(animId);
+        audioHelper?.stop();
         video.pause();
         if (recorder.state !== 'inactive') {
           try {
@@ -683,12 +715,18 @@ async function transcodeVideoWithRange(
 
       const startPlayback = () => {
         video.onplay = () => {
+          audioHelper?.start(0);
           recorder.start(250);
           draw();
         };
         video.onended = () => finishStop();
         video.play().catch(() => {
-          safeResolve(file);
+          if (!video.muted) {
+            video.muted = true;
+            video.play().catch(() => safeResolve(file));
+          } else {
+            safeResolve(file);
+          }
         });
       };
 

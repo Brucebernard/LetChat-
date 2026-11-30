@@ -345,7 +345,11 @@ export function useViewportVideoFeed({
         if (nextPaused) {
           vid.pause();
         } else {
-          playVideoWithCompatibility(vid, mutedRef.current, onFallbackMuteRef.current);
+          playVideoWithCompatibility(
+            vid,
+            mutedRef.current || vid.dataset.muteVideo === '1',
+            onFallbackMuteRef.current
+          );
         }
       }
       return { ...prev, [id]: nextPaused };

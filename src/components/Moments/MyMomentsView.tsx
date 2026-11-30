@@ -56,6 +56,7 @@ import { VerifiedNameBadge } from '../Common/VerifiedBadge';
 import { MomentDraft, MomentItem, MomentVisibility } from '../../types';
 import {
   createOriginalSound,
+  deriveFallbackAudioUrl,
   detectVideoHasAudio,
   useOriginalSound,
 } from '../../utils/originalSoundService';
@@ -851,31 +852,42 @@ export function CreateMomentModal({
       const creatorTag =
         getUsernameHandle(profile) || (profile?.name ? `@${profile.name.replace(/\s+/g, '')}` : '');
 
-      // Automatically strip external app watermarks (TikTok, Reels, CapCut, Shorts, etc.)
-      // and replace with the LetChat FLOW app sign when uploading external videos
+      // Automatically strip external app watermarks on ANY uploaded video regardless of source,
+      // replace with LetChat FLOW sign, and mux selected sound/music directly WITH the video file.
       let activeAnalysis = watermarkAnalysis;
       if (fileToUpload && mediaType === 'video' && mediaOriginRef.current === 'upload' && !activeAnalysis) {
         activeAnalysis = await analyzeExternalAppVideo(fileToUpload).catch(() => null);
       }
 
-      const shouldStripAndRebrand = Boolean(
+      const isUploadOrigin = mediaOriginRef.current === 'upload';
+      const hasSelectedAudio = Boolean(selectedTrack?.previewUrl);
+      const shouldProcessBrandingOrAudio = Boolean(
         fileToUpload &&
           mediaType === 'video' &&
-          mediaOriginRef.current === 'upload' &&
-          (activeAnalysis?.hasExternalWatermark || (mediaDuration > 0 && mediaDuration <= 65))
+          (isUploadOrigin || hasSelectedAudio)
       );
 
-      if (fileToUpload && mediaType === 'video' && shouldStripAndRebrand) {
+      if (fileToUpload && mediaType === 'video' && shouldProcessBrandingOrAudio) {
         try {
           setCompressStageText(
-            activeAnalysis?.hasExternalWatermark
-              ? `Removing ${activeAnalysis.matchedSourceName || 'external'} sign & adding LetChat FLOW sign...`
-              : 'Adding LetChat FLOW sign...'
+            isUploadOrigin && hasSelectedAudio
+              ? 'Removing external logo & saving sound with video...'
+              : isUploadOrigin
+                ? activeAnalysis?.matchedSourceName
+                  ? `Removing ${activeAnalysis.matchedSourceName} logo & adding LetChat FLOW sign...`
+                  : 'Removing external logo & adding LetChat FLOW sign...'
+                : 'Saving sound with video...'
           );
           setCompressPct(1);
           fileToUpload = await processUploadedVideoBranding(fileToUpload, {
             creatorHandle: creatorTag,
             analysis: activeAnalysis,
+            stripExternalLogo: isUploadOrigin,
+            attachLetChatSign: isUploadOrigin,
+            externalAudioUrl: selectedTrack?.previewUrl || null,
+            audioTrimStart,
+            audioTrimEnd,
+            mixOriginalAudio: mixVideoOriginalAudio,
             maxHeight: lowDataMode || isSlowNetwork ? 480 : 720,
             filterCss: activeFilterCss,
             overlayText: activeOverlayPayload,
@@ -945,6 +957,12 @@ export function CreateMomentModal({
         : uploadedUrl && mediaType === 'video' && isTrimmedAudio
           ? `${uploadedUrl}#t=${Math.floor(audioTrimStart)},${Math.ceil(audioTrimEnd)}`
           : null;
+      const fallbackOriginalAudioUrl =
+        mediaType === 'video' && uploadedUrl
+          ? deriveFallbackAudioUrl(uploadedUrl) || uploadedUrl
+          : null;
+      const resolvedInitialAudioUrl =
+        trimmedAudioUrl || selectedTrack?.previewUrl || fallbackOriginalAudioUrl || null;
 
       const tags = parseHashtags(hashtagsText);
       const cleanCaption = caption.trim();
@@ -979,7 +997,7 @@ export function CreateMomentModal({
         hashtags: tags,
         music_name: resolvedMusicName,
         sound_id: validSoundUuid,
-        audio_url: trimmedAudioUrl || selectedTrack?.previewUrl || null,
+        audio_url: resolvedInitialAudioUrl,
         visibility,
         duration: safeDuration,
         likes_count: 0,
@@ -1026,7 +1044,7 @@ export function CreateMomentModal({
           image_url: mediaType === 'image' ? uploadedUrl : null,
           category,
           music_name: resolvedMusicName,
-          audio_url: trimmedAudioUrl || selectedTrack?.previewUrl || null,
+          audio_url: resolvedInitialAudioUrl,
           visibility,
           duration: safeDuration,
           likes_count: 0,
@@ -1076,7 +1094,7 @@ export function CreateMomentModal({
 
       const publishedRow = data as unknown as MomentItem;
       let createdSoundId = publishedRow.sound_id || validSoundUuid || null;
-      let createdAudioUrl = publishedRow.audio_url || trimmedAudioUrl || selectedTrack?.previewUrl || null;
+      let createdAudioUrl = publishedRow.audio_url || resolvedInitialAudioUrl;
       let finalMusicName = publishedRow.music_name || resolvedMusicName;
 
       if (validSoundUuid) {
@@ -1751,13 +1769,13 @@ export function CreateMomentModal({
             onChange={handleFilePick}
           />
 
-          {mediaType === 'video' && mediaOriginRef.current === 'upload' && watermarkAnalysis?.hasExternalWatermark && (
+          {mediaType === 'video' && mediaOriginRef.current === 'upload' && (
             <div className="px-3.5 py-2.5 rounded-2xl bg-[#7C3AED]/15 border border-[#00E5FF]/35 flex items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-zinc-100">
-                {watermarkAnalysis.matchedSourceName
-                  ? `${watermarkAnalysis.matchedSourceName} watermark detected`
-                  : 'External app watermark detected'}{' '}
-                — automatically stripped &amp; replaced with LetChat FLOW sign on post.
+                {watermarkAnalysis?.matchedSourceName
+                  ? `${watermarkAnalysis.matchedSourceName} logo detected`
+                  : 'Uploaded video'}{' '}
+                — any external app logo is automatically removed &amp; replaced with LetChat FLOW sign on post.
               </span>
             </div>
           )}

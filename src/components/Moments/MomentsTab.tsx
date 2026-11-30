@@ -145,10 +145,12 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   const [shareGroups, setShareGroups] = useState<GroupItem[]>([]);
   const [sendingShareTo, setSendingShareTo] = useState<string | null>(null);
 
-  // TikTok feed playback & tap gestures
+  // TikTok feed playback & tap gestures (open unmuted by default like TikTok)
   const [feedContainerEl, setFeedContainerEl] = useState<HTMLDivElement | null>(null);
   const [currentSlideIndex, setCurrentSlideIndex] = useState<number>(0);
-  const [muted, setMuted] = useState<boolean>(true);
+  const [muted, setMuted] = useState<boolean>(false);
+  const [needsTapForAudio, setNeedsTapForAudio] = useState<boolean>(false);
+  const [failedAudioIds, setFailedAudioIds] = useState<Record<string, boolean>>({});
   const [heartBursts, setHeartBursts] = useState<Record<string, HeartBurst[]>>({});
 
   const tapTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -427,7 +429,10 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     minRatio: 0.6,
     disabled: feedDisabled,
     muted,
-    onFallbackMute: () => setMuted(true),
+    onFallbackMute: () => {
+      setMuted(true);
+      setNeedsTapForAudio(true);
+    },
     feedKey: 'moments-for-you',
   });
 
@@ -478,17 +483,24 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   }, [activeVideoId, currentSlideIndex, visibleMoments]);
 
   const activeSlideMoment = visibleMoments[activeSlideIndex] || null;
+  const hasSeparateAudioUrl = useCallback(
+    (m: MomentItem | null | undefined) => {
+      if (!m?.audio_url || failedAudioIds[m.id]) return false;
+      if (m.audio_url.includes('vc_auto,ac_aac')) return false;
+      const audioBase = parseAudioTrimBounds(m.audio_url).baseUrl;
+      const videoBase = m.video_url ? parseAudioTrimBounds(m.video_url).baseUrl : '';
+      if (!audioBase) return false;
+      if (videoBase && audioBase === videoBase) return false;
+      return true;
+    },
+    [failedAudioIds]
+  );
+
   const activeAddedAudio = useMemo(() => {
-    if (!activeSlideMoment?.audio_url) return null;
-    if (activeSlideMoment.video_url && activeSlideMoment.audio_url === activeSlideMoment.video_url) {
-      return null;
-    }
-    if (activeSlideMoment.audio_url.includes('vc_auto,ac_aac')) {
-      return null;
-    }
+    if (!hasSeparateAudioUrl(activeSlideMoment) || !activeSlideMoment?.audio_url) return null;
     const parsed = parseAudioTrimBounds(activeSlideMoment.audio_url);
     return parsed.baseUrl ? { momentId: activeSlideMoment.id, ...parsed } : null;
-  }, [activeSlideMoment]);
+  }, [activeSlideMoment, hasSeparateAudioUrl]);
 
   useEffect(() => {
     const audio = feedAudioRef.current;
@@ -511,7 +523,15 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
       }
     }
     audio.muted = false;
-    audio.play().catch(() => {});
+    audio.play().catch((err: unknown) => {
+      const errName = (err as { name?: string } | null)?.name || '';
+      if (errName === 'NotAllowedError') {
+        setMuted(true);
+        setNeedsTapForAudio(true);
+      } else {
+        setFailedAudioIds((prev) => ({ ...prev, [activeAddedAudio.momentId]: true }));
+      }
+    });
   }, [activeAddedAudio, feedDisabled, muted, pausedMap]);
 
   const handleOpenCreateModal = (
@@ -728,6 +748,39 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     const lastTap = lastTapTimeRef.current[moment.id] || 0;
     const rect = e.currentTarget.getBoundingClientRect();
 
+    // TikTok behavior: if sound is muted (e.g., browser blocked initial autoplay), tapping turns sound ON immediately
+    if (muted && (moment.video_url || hasSeparateAudioUrl(moment))) {
+      if (tapTimersRef.current[moment.id]) {
+        clearTimeout(tapTimersRef.current[moment.id]);
+        delete tapTimersRef.current[moment.id];
+      }
+      setMuted(false);
+      setNeedsTapForAudio(false);
+
+      const stageVid = e.currentTarget.querySelector('video');
+      if (stageVid) {
+        const forceVidMute = stageVid.dataset.muteVideo === '1';
+        stageVid.muted = forceVidMute;
+        if (!forceVidMute) {
+          stageVid.play().catch(() => {});
+        }
+      }
+      const feedAudio = feedAudioRef.current;
+      if (feedAudio && hasSeparateAudioUrl(moment)) {
+        feedAudio.muted = false;
+        feedAudio.play().catch(() => {});
+      }
+
+      if (now - lastTap < 270) {
+        lastTapTimeRef.current[moment.id] = 0;
+        triggerHeartBurst(moment.id, e.clientX, e.clientY, rect);
+        toggleLike(moment.id, true);
+      } else {
+        lastTapTimeRef.current[moment.id] = now;
+      }
+      return;
+    }
+
     if (now - lastTap < 270) {
       // Double tap -> Like + Heart burst
       if (tapTimersRef.current[moment.id]) {
@@ -747,6 +800,25 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
         delete tapTimersRef.current[moment.id];
       }, 240);
     }
+  };
+
+  const handleDownloadMoment = async (target: MomentItem) => {
+    const media = target.video_url || target.media_url || target.image_url;
+    if (!media) return;
+    const isVid = Boolean(target.video_url || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(media));
+    const ext = isVid ? 'mp4' : 'jpg';
+    showToast(isVid ? 'Attaching LetChat FLOW logo & saving...' : 'Saving...', 'info');
+    const authorProfile =
+      target.author ||
+      (target.user_id === profile?.id && profile ? profile : getCachedProfile(target.user_id) || undefined);
+    const creatorHandle = getUsernameHandle(authorProfile) || getDisplayName(authorProfile);
+    await fastSaveMedia(media, `letchat-moment-${target.id.slice(0, 8)}.${ext}`, {
+      brandVideo: isVid,
+      brandImage: !isVid,
+      creatorHandle,
+      externalAudioUrl: isVid && hasSeparateAudioUrl(target) ? target.audio_url : null,
+    });
+    showToast(isVid ? 'Video saved with LetChat FLOW logo!' : 'Saved to device!', 'success');
   };
 
   const fetchCommentsForMoment = useCallback(async (momentId: string, force = false) => {
@@ -953,6 +1025,11 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
           ref={feedAudioRef}
           preload="auto"
           loop
+          onError={() => {
+            if (activeAddedAudio?.momentId) {
+              setFailedAudioIds((prev) => ({ ...prev, [activeAddedAudio.momentId]: true }));
+            }
+          }}
           onTimeUpdate={(e) => {
             if (!activeAddedAudio || activeAddedAudio.endSec === null) return;
             if (e.currentTarget.currentTime >= activeAddedAudio.endSec) {
@@ -1034,11 +1111,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
           ) : (
             visibleMoments.map((m, idx) => {
               const isVideo = Boolean(m.video_url);
-              const hasAddedAudio = Boolean(
-                m.audio_url &&
-                  m.audio_url !== m.video_url &&
-                  !m.audio_url.includes('vc_auto,ac_aac')
-              );
+              const hasAddedAudio = hasSeparateAudioUrl(m);
               const mediaUrl = m.video_url || m.media_url || m.image_url;
               const isNearViewport = Math.abs(idx - activeSlideIndex) <= 1;
               const isLiked = likedIds.has(m.id);
@@ -1179,6 +1252,16 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                     </div>
                   ))}
 
+                  {/* Tap for sound hint when browser blocked unmuted autoplay before gesture */}
+                  {(isVideo || hasAddedAudio) && muted && needsTapForAudio && !isPaused && (
+                    <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
+                      <div className="px-3 py-1 rounded-full bg-black/70 border border-[#00E5FF]/40 text-[11px] font-bold text-white flex items-center gap-1.5 shadow-lg">
+                        <VolumeX size={13} className="text-[#00E5FF]" />
+                        <span>Tap video for sound</span>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Center Pause indicator when user paused video */}
                   {isVideo && isPaused && (
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20">
@@ -1212,7 +1295,13 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                       {(isVideo || hasAddedAudio) && (
                         <button
                           type="button"
-                          onClick={() => setMuted((prev) => !prev)}
+                          onClick={() => {
+                            setMuted((prev) => {
+                              const next = !prev;
+                              if (!next) setNeedsTapForAudio(false);
+                              return next;
+                            });
+                          }}
                           className="w-8 h-8 rounded-full bg-black/65 border border-white/15 flex items-center justify-center text-white shrink-0"
                           aria-label={muted ? 'Unmute sound' : 'Mute sound'}
                         >
@@ -1331,11 +1420,32 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                       <span className="text-[10px] font-bold drop-shadow">Share</span>
                     </button>
 
+                    {/* Quick Branded Download */}
+                    {mediaUrl && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadMoment(m)}
+                        className="flex flex-col items-center gap-0.5 text-white"
+                        aria-label={isVideo ? 'Download video with LetChat logo' : 'Download media'}
+                      >
+                        <div className="w-10 h-10 rounded-full bg-black/55 hover:bg-black/75 flex items-center justify-center text-[#00E5FF]">
+                          <Download size={19} />
+                        </div>
+                        <span className="text-[10px] font-bold drop-shadow">Download</span>
+                      </button>
+                    )}
+
                     {/* Sound Mute / Unmute */}
                     {(isVideo || hasAddedAudio) && (
                       <button
                         type="button"
-                        onClick={() => setMuted((prev) => !prev)}
+                        onClick={() => {
+                          setMuted((prev) => {
+                            const next = !prev;
+                            if (!next) setNeedsTapForAudio(false);
+                            return next;
+                          });
+                        }}
                         className="w-10 h-10 rounded-full bg-black/55 border border-white/15 flex items-center justify-center text-white"
                         aria-label={muted ? 'Unmute sound' : 'Mute sound'}
                       >
@@ -2078,29 +2188,9 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                   <button
                     type="button"
                     onClick={async () => {
-                      const media =
-                        shareMoment.video_url || shareMoment.media_url || shareMoment.image_url;
-                      if (!media) return;
-                      const isVid = Boolean(
-                        shareMoment.video_url || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(media)
-                      );
-                      const ext = isVid ? 'mp4' : 'jpg';
-                      showToast(
-                        isVid ? 'Attaching LetChat FLOW logo & saving...' : 'Saving...',
-                        'info'
-                      );
-                      const creatorHandle =
-                        getUsernameHandle(shareMoment.author) ||
-                        getDisplayName(shareMoment.author);
-                      await fastSaveMedia(media, `letchat-moment-${shareMoment.id.slice(0, 8)}.${ext}`, {
-                        brandVideo: isVid,
-                        creatorHandle,
-                      });
-                      showToast(
-                        isVid ? 'Video saved with LetChat FLOW logo!' : 'Saved to device!',
-                        'success'
-                      );
+                      const target = shareMoment;
                       setShareMoment(null);
+                      await handleDownloadMoment(target);
                     }}
                     className="p-3 rounded-2xl bg-[#00E5FF]/15 hover:bg-[#00E5FF]/25 border border-[#00E5FF]/30 flex items-center justify-center gap-2 text-xs font-bold text-[#00E5FF]"
                   >

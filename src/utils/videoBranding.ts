@@ -53,43 +53,218 @@ export function mimeTypeToExtension(mimeType = ''): string {
   return mimeType.toLowerCase().includes('mp4') ? 'mp4' : 'webm';
 }
 
-function createSilentVideoAudioStream(video: HTMLVideoElement): {
+export interface OfflineAudioMuxOptions {
+  externalAudioUrl?: string | null;
+  audioTrimStart?: number;
+  audioTrimEnd?: number | null;
+  mixOriginalAudio?: boolean;
+  startOffsetSec?: number;
+}
+
+export interface OfflineAudioStreamHandle {
   audioTracks: MediaStreamTrack[];
+  hasDecodedAudio: boolean;
+  start: (offsetSec?: number) => void;
+  stop: () => void;
   dispose: () => void;
+}
+
+function parseUrlTrimSuffix(rawUrl: string): {
+  baseUrl: string;
+  startSec: number;
+  endSec: number | null;
 } {
+  const trimmed = rawUrl.trim();
+  const [basePart, hashPart = ''] = trimmed.split('#');
+  const match = hashPart.match(/t=(\d+(?:\.\d+)?)(?:,(\d+(?:\.\d+)?))?/i);
+  if (!match) {
+    return { baseUrl: basePart || trimmed, startSec: 0, endSec: null };
+  }
+  const startSec = Math.max(0, Number(match[1]) || 0);
+  const endSec = match[2] !== undefined ? Math.max(startSec + 0.5, Number(match[2]) || 0) : null;
+  return { baseUrl: basePart || trimmed, startSec, endSec };
+}
+
+async function fetchAudioBufferArray(rawUrl: string): Promise<ArrayBuffer | null> {
+  const { baseUrl } = parseUrlTrimSuffix(rawUrl);
+  if (!baseUrl) return null;
+  try {
+    const res = await fetch(baseUrl);
+    if (res.ok) return await res.arrayBuffer();
+  } catch {
+    // try proxy fallback below for external CORS hosts
+  }
+  if (/^https?:\/\//i.test(baseUrl)) {
+    try {
+      const proxyRes = await fetch(`/api/stream?url=${encodeURIComponent(baseUrl)}`);
+      if (proxyRes.ok) return await proxyRes.arrayBuffer();
+    } catch {
+      // ignore proxy failure
+    }
+  }
+  return null;
+}
+
+/**
+ * Decodes original video audio and/or selected music tracks offline into a
+ * MediaStreamAudioDestinationNode so exported videos NEVER lose sound even when
+ * the hidden <video> element is muted to guarantee autoplay during canvas rendering.
+ */
+export async function createOfflineAudioStreamForMedia(
+  sourceBlob: Blob,
+  options: OfflineAudioMuxOptions = {}
+): Promise<OfflineAudioStreamHandle> {
+  const emptyHandle: OfflineAudioStreamHandle = {
+    audioTracks: [],
+    hasDecodedAudio: false,
+    start: () => {},
+    stop: () => {},
+    dispose: () => {},
+  };
+
+  if (typeof window === 'undefined') return emptyHandle;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return emptyHandle;
+
   let audioCtx: AudioContext | null = null;
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (AudioCtx) {
-      audioCtx = new AudioCtx();
-      const source = audioCtx.createMediaElementSource(video);
-      const dest = audioCtx.createMediaStreamDestination();
-      source.connect(dest);
-      // Intentionally do NOT connect to audioCtx.destination so speakers stay quiet during export
-      audioCtx.resume().catch(() => {});
-      const tracks = dest.stream.getAudioTracks();
-      if (tracks.length > 0) {
-        return {
-          audioTracks: tracks,
-          dispose: () => {
-            try {
-              source.disconnect();
-            } catch {
-              // ignore
-            }
-            audioCtx?.close().catch(() => {});
-          },
-        };
+    audioCtx = new AudioCtx();
+    audioCtx.resume().catch(() => {});
+
+    let extBuffer: AudioBuffer | null = null;
+    let parsedTrimStart = options.audioTrimStart;
+    let parsedTrimEnd = options.audioTrimEnd;
+
+    if (options.externalAudioUrl) {
+      const urlBounds = parseUrlTrimSuffix(options.externalAudioUrl);
+      if (parsedTrimStart === undefined) parsedTrimStart = urlBounds.startSec;
+      if (parsedTrimEnd === undefined) parsedTrimEnd = urlBounds.endSec;
+
+      const extBytes = await fetchAudioBufferArray(options.externalAudioUrl);
+      if (extBytes && extBytes.byteLength > 0) {
+        try {
+          extBuffer = await audioCtx.decodeAudioData(extBytes.slice(0));
+        } catch {
+          extBuffer = null;
+        }
       }
-      audioCtx.close().catch(() => {});
-      audioCtx = null;
     }
+
+    let origBuffer: AudioBuffer | null = null;
+    const needOrig = !extBuffer || Boolean(options.mixOriginalAudio);
+    if (needOrig && sourceBlob.size > 0 && sourceBlob.size <= 45 * 1024 * 1024) {
+      try {
+        const origBytes = await sourceBlob.arrayBuffer();
+        if (origBytes.byteLength > 0) {
+          origBuffer = await audioCtx.decodeAudioData(origBytes.slice(0));
+        }
+      } catch {
+        origBuffer = null;
+      }
+    }
+
+    if (!extBuffer && !origBuffer) {
+      audioCtx.close().catch(() => {});
+      return emptyHandle;
+    }
+
+    const dest = audioCtx.createMediaStreamDestination();
+    const activeNodes: AudioBufferSourceNode[] = [];
+    let started = false;
+
+    const start = (offsetSec = 0) => {
+      if (!audioCtx || started) return;
+      started = true;
+      audioCtx.resume().catch(() => {});
+
+      if (origBuffer && (!extBuffer || options.mixOriginalAudio)) {
+        try {
+          const origSrc = audioCtx.createBufferSource();
+          origSrc.buffer = origBuffer;
+          const origGain = audioCtx.createGain();
+          origGain.gain.value = extBuffer ? 0.55 : 1.0;
+          origSrc.connect(origGain);
+          origGain.connect(dest);
+          const origStart = Math.max(
+            0,
+            Math.min(Math.max(0, origBuffer.duration - 0.05), (options.startOffsetSec || 0) + offsetSec)
+          );
+          origSrc.start(0, origStart);
+          activeNodes.push(origSrc);
+        } catch {
+          // ignore invalid offset
+        }
+      }
+
+      if (extBuffer) {
+        try {
+          const extSrc = audioCtx.createBufferSource();
+          extSrc.buffer = extBuffer;
+          const trimS = Math.max(0, Math.min(Math.max(0, extBuffer.duration - 0.5), parsedTrimStart || 0));
+          const trimE =
+            parsedTrimEnd && parsedTrimEnd > trimS + 0.4
+              ? Math.min(extBuffer.duration, parsedTrimEnd)
+              : extBuffer.duration;
+          extSrc.loop = true;
+          extSrc.loopStart = trimS;
+          extSrc.loopEnd = trimE;
+          const extGain = audioCtx.createGain();
+          extGain.gain.value = origBuffer && options.mixOriginalAudio ? 0.85 : 1.0;
+          extSrc.connect(extGain);
+          extGain.connect(dest);
+          extSrc.start(0, trimS);
+          activeNodes.push(extSrc);
+        } catch {
+          // ignore invalid loop bounds
+        }
+      }
+    };
+
+    const stop = () => {
+      for (const node of activeNodes) {
+        try {
+          node.stop();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const dispose = () => {
+      stop();
+      for (const node of activeNodes) {
+        try {
+          node.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      audioCtx?.close().catch(() => {});
+      audioCtx = null;
+    };
+
+    const tracks = dest.stream.getAudioTracks();
+    if (tracks.length === 0) {
+      dispose();
+      return emptyHandle;
+    }
+
+    return {
+      audioTracks: tracks,
+      hasDecodedAudio: true,
+      start,
+      stop,
+      dispose,
+    };
   } catch {
     audioCtx?.close().catch(() => {});
+    return emptyHandle;
   }
+}
 
+function captureFallbackVideoAudioTracks(video: HTMLVideoElement): MediaStreamTrack[] {
   try {
     const capVideo = video as HTMLVideoElement & {
       captureStream?: () => MediaStream;
@@ -97,16 +272,12 @@ function createSilentVideoAudioStream(video: HTMLVideoElement): {
     };
     const fallbackStream = capVideo.captureStream?.() || capVideo.mozCaptureStream?.();
     if (fallbackStream) {
-      return {
-        audioTracks: fallbackStream.getAudioTracks(),
-        dispose: () => {},
-      };
+      return fallbackStream.getAudioTracks();
     }
   } catch {
     // ignore
   }
-
-  return { audioTracks: [], dispose: () => {} };
+  return [];
 }
 
 /**
@@ -460,11 +631,11 @@ function patchWatermarkCornerZone(
   dstH: number,
   corner: 'topLeft' | 'topRight' | 'bottomLeft' | 'bottomRight'
 ): void {
-  const bw = Math.round(dstW * 0.32);
-  const bh = Math.round(dstH * 0.11);
-  const sw = Math.round(srcW * 0.32);
-  const sh = Math.round(srcH * 0.11);
-  const shiftY = Math.round(srcH * 0.12);
+  const bw = Math.round(dstW * 0.27);
+  const bh = Math.round(dstH * 0.085);
+  const sw = Math.round(srcW * 0.27);
+  const sh = Math.round(srcH * 0.085);
+  const shiftY = Math.round(srcH * 0.11);
 
   let dx = 0;
   let dy = 0;
@@ -497,22 +668,28 @@ function patchWatermarkCornerZone(
   ctx.beginPath();
   ctx.rect(dx, dy, bw, bh);
   ctx.clip();
-  ctx.filter = 'blur(7px)';
+  ctx.filter = 'blur(6px)';
   ctx.drawImage(video, sx, sy, sw, sh, dx - 6, dy - 6, bw + 12, bh + 12);
   ctx.filter = 'none';
   ctx.restore();
 }
 
 /**
- * Automatically strips external app watermark signs (TikTok, Reels, CapCut, Shorts, etc.)
- * via smart edge overscan + corner logo cleanup + outro trim, and replaces them with
- * the LetChat FLOW app sign before upload.
+ * Automatically strips external app watermark signs (TikTok, Reels, CapCut, Shorts, Likee, etc.)
+ * via smart edge overscan + corner logo cleanup + outro trim, replaces them with
+ * the LetChat FLOW app sign, and preserves/muxes selected music or original sound.
  */
 export async function processUploadedVideoBranding(
   file: File,
   options: {
     creatorHandle?: string;
     analysis?: ExternalWatermarkAnalysis | null;
+    stripExternalLogo?: boolean;
+    attachLetChatSign?: boolean;
+    externalAudioUrl?: string | null;
+    audioTrimStart?: number;
+    audioTrimEnd?: number | null;
+    mixOriginalAudio?: boolean;
     maxHeight?: number;
     filterCss?: string;
     overlayText?: MediaOverlayText | null;
@@ -525,6 +702,8 @@ export async function processUploadedVideoBranding(
   }
 
   const analysis = options.analysis ?? (await analyzeExternalAppVideo(file));
+  const shouldStrip = options.stripExternalLogo ?? analysis.hasExternalWatermark;
+  const shouldAttachSign = options.attachLetChatSign ?? shouldStrip;
   const mimeType = getSupportedVideoMimeType();
   const maxHeight = options.maxHeight ?? 720;
   const hasFilter = Boolean(options.filterCss && options.filterCss !== 'none');
@@ -534,11 +713,11 @@ export async function processUploadedVideoBranding(
     const video = document.createElement('video');
     const objUrl = URL.createObjectURL(file);
     video.src = objUrl;
-    video.muted = false;
+    video.muted = true;
     video.playsInline = true;
 
     let resolved = false;
-    let audioHelper: { audioTracks: MediaStreamTrack[]; dispose: () => void } | null = null;
+    let audioHelper: OfflineAudioStreamHandle | null = null;
     const cleanup = () => {
       audioHelper?.dispose();
       URL.revokeObjectURL(objUrl);
@@ -553,16 +732,16 @@ export async function processUploadedVideoBranding(
 
     video.onerror = () => safeResolve(file);
 
-    video.onloadedmetadata = () => {
+    video.onloadedmetadata = async () => {
       const totalDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-      // Guard mobile phones from freezing on ultra-long (> 70s) clips
-      if (totalDur <= 0 || totalDur > 70) {
+      // Guard mobile phones from freezing on ultra-long (> 180s) clips
+      if (totalDur <= 0 || totalDur > 180) {
         safeResolve(file);
         return;
       }
 
       const clampedEnd =
-        analysis.trimEndSec && analysis.trimEndSec < totalDur
+        shouldStrip && analysis.trimEndSec && analysis.trimEndSec < totalDur
           ? Math.max(1.2, analysis.trimEndSec)
           : totalDur;
 
@@ -586,9 +765,22 @@ export async function processUploadedVideoBranding(
         return;
       }
 
+      audioHelper = await createOfflineAudioStreamForMedia(file, {
+        externalAudioUrl: options.externalAudioUrl,
+        audioTrimStart: options.audioTrimStart,
+        audioTrimEnd: options.audioTrimEnd,
+        mixOriginalAudio: options.mixOriginalAudio,
+      });
+
       const stream = canvas.captureStream(24);
-      audioHelper = createSilentVideoAudioStream(video);
-      audioHelper.audioTracks.forEach((t) => stream.addTrack(t));
+      if (audioHelper.hasDecodedAudio) {
+        audioHelper.audioTracks.forEach((t) => stream.addTrack(t));
+        video.muted = true;
+      } else {
+        const fallbackTracks = captureFallbackVideoAudioTracks(video);
+        fallbackTracks.forEach((t) => stream.addTrack(t));
+        video.muted = fallbackTracks.length === 0;
+      }
 
       let recorder: MediaRecorder;
       try {
@@ -607,11 +799,18 @@ export async function processUploadedVideoBranding(
       const chunks: Blob[] = [];
       let stopped = false;
       let animId = 0;
+      let tickId: ReturnType<typeof setInterval> | null = null;
+      let lastDrawAt = 0;
 
       const finishStop = () => {
         if (stopped) return;
         stopped = true;
         cancelAnimationFrame(animId);
+        if (tickId) {
+          clearInterval(tickId);
+          tickId = null;
+        }
+        audioHelper?.stop();
         video.pause();
         if (recorder.state !== 'inactive') {
           try {
@@ -625,7 +824,7 @@ export async function processUploadedVideoBranding(
       const watchdog = setTimeout(() => {
         finishStop();
         setTimeout(() => safeResolve(file), 600);
-      }, Math.min(75_000, Math.max(10_000, clampedEnd * 1600 + 6_000)));
+      }, Math.min(200_000, Math.max(12_000, clampedEnd * 1500 + 6_000)));
 
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunks.push(e.data);
@@ -647,15 +846,18 @@ export async function processUploadedVideoBranding(
         }
       };
 
-      // Slight 4.5% edge overscan crop strips border watermarks cleanly
-      const cropInsetRatio = analysis.hasExternalWatermark ? 0.045 : 0;
+      // 5% edge overscan crop strips border watermarks cleanly across any app source
+      const cropInsetRatio = shouldStrip ? 0.05 : 0;
       const cropX = Math.round(srcW * cropInsetRatio);
       const cropY = Math.round(srcH * cropInsetRatio);
       const cropW = Math.max(2, srcW - cropX * 2);
       const cropH = Math.max(2, srcH - cropY * 2);
 
-      const drawFrame = () => {
-        if (stopped || video.paused || video.ended) return;
+      const renderCurrentFrame = () => {
+        if (stopped || video.ended) return;
+        const now = performance.now();
+        if (now - lastDrawAt < 22) return;
+        lastDrawAt = now;
 
         if (hasFilter && 'filter' in ctx && options.filterCss) {
           ctx.filter = options.filterCss;
@@ -663,20 +865,12 @@ export async function processUploadedVideoBranding(
         ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, targetWidth, evenHeight);
         ctx.filter = 'none';
 
-        // Clean detected external watermark corner zones if any
-        if (analysis.hasExternalWatermark) {
-          if (analysis.corners.topLeft) {
-            patchWatermarkCornerZone(ctx, video, srcW, srcH, targetWidth, evenHeight, 'topLeft');
-          }
-          if (analysis.corners.topRight) {
-            patchWatermarkCornerZone(ctx, video, srcW, srcH, targetWidth, evenHeight, 'topRight');
-          }
-          if (analysis.corners.bottomLeft) {
-            patchWatermarkCornerZone(ctx, video, srcW, srcH, targetWidth, evenHeight, 'bottomLeft');
-          }
-          if (analysis.corners.bottomRight) {
-            patchWatermarkCornerZone(ctx, video, srcW, srcH, targetWidth, evenHeight, 'bottomRight');
-          }
+        // Clean external watermark corner zones regardless of app source
+        if (shouldStrip) {
+          patchWatermarkCornerZone(ctx, video, srcW, srcH, targetWidth, evenHeight, 'topLeft');
+          patchWatermarkCornerZone(ctx, video, srcW, srcH, targetWidth, evenHeight, 'topRight');
+          patchWatermarkCornerZone(ctx, video, srcW, srcH, targetWidth, evenHeight, 'bottomLeft');
+          patchWatermarkCornerZone(ctx, video, srcW, srcH, targetWidth, evenHeight, 'bottomRight');
         }
 
         // Preserve any user stickers/text overlays
@@ -713,29 +907,49 @@ export async function processUploadedVideoBranding(
           ctx.fillText(label, targetWidth / 2, yPos, targetWidth * 0.84);
         }
 
-        // Replace external sign with LetChat FLOW sign
-        drawLetChatFlowSign(ctx, targetWidth, evenHeight, video.currentTime, {
-          creatorHandle: options.creatorHandle,
-          bounceCorners: true,
-        });
+        if (shouldAttachSign) {
+          drawLetChatFlowSign(ctx, targetWidth, evenHeight, video.currentTime, {
+            creatorHandle: options.creatorHandle,
+            bounceCorners: true,
+          });
+        }
 
         options.onProgress?.(Math.min(99, Math.round((video.currentTime / clampedEnd) * 100)));
 
         if (video.currentTime >= clampedEnd) {
           finishStop();
-          return;
         }
-        animId = requestAnimationFrame(drawFrame);
+      };
+
+      const drawLoop = () => {
+        if (stopped || video.paused || video.ended) return;
+        renderCurrentFrame();
+        animId = requestAnimationFrame(drawLoop);
       };
 
       video.onplay = () => {
-        recorder.start(250);
-        drawFrame();
+        audioHelper?.start(video.currentTime);
+        if (recorder.state === 'inactive') {
+          recorder.start(250);
+        }
+        renderCurrentFrame();
+        animId = requestAnimationFrame(drawLoop);
+        if (!tickId) {
+          tickId = setInterval(renderCurrentFrame, 42);
+        }
       };
       video.onended = () => finishStop();
       video.play().catch(() => {
-        clearTimeout(watchdog);
-        safeResolve(file);
+        if (!video.muted) {
+          video.muted = true;
+          video.play().catch(() => {
+            clearTimeout(watchdog);
+            safeResolve(file);
+          });
+        } else {
+          clearTimeout(watchdog);
+          safeResolve(file);
+        }
       });
     };
   });
@@ -743,13 +957,13 @@ export async function processUploadedVideoBranding(
 
 /**
  * Renders a downloaded Moment video with the official LetChat FLOW app logo
- * attached like TikTok (alternating corners + creator handle).
- * Returns null cleanly on unsupported browsers/long clips so caller can fall back.
+ * attached like TikTok (alternating corners + creator handle) while preserving full audio.
  */
 export async function renderBrandedVideoDownload(
   sourceBlob: Blob,
   options: {
     creatorHandle?: string;
+    externalAudioUrl?: string | null;
     onProgress?: (pct: number) => void;
   } = {}
 ): Promise<{ blob: Blob; ext: string } | null> {
@@ -762,11 +976,11 @@ export async function renderBrandedVideoDownload(
     const video = document.createElement('video');
     const objUrl = URL.createObjectURL(sourceBlob);
     video.src = objUrl;
-    video.muted = false;
+    video.muted = true;
     video.playsInline = true;
 
     let resolved = false;
-    let audioHelper: { audioTracks: MediaStreamTrack[]; dispose: () => void } | null = null;
+    let audioHelper: OfflineAudioStreamHandle | null = null;
     const finish = (out: { blob: Blob; ext: string } | null) => {
       if (resolved) return;
       resolved = true;
@@ -777,9 +991,9 @@ export async function renderBrandedVideoDownload(
 
     video.onerror = () => finish(null);
 
-    video.onloadedmetadata = () => {
+    video.onloadedmetadata = async () => {
       const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-      if (dur <= 0 || dur > 75) {
+      if (dur <= 0 || dur > 180) {
         finish(null);
         return;
       }
@@ -804,9 +1018,19 @@ export async function renderBrandedVideoDownload(
         return;
       }
 
+      audioHelper = await createOfflineAudioStreamForMedia(sourceBlob, {
+        externalAudioUrl: options.externalAudioUrl,
+        mixOriginalAudio: true,
+      });
       const stream = canvas.captureStream(24);
-      audioHelper = createSilentVideoAudioStream(video);
-      audioHelper.audioTracks.forEach((t) => stream.addTrack(t));
+      if (audioHelper.hasDecodedAudio) {
+        audioHelper.audioTracks.forEach((t) => stream.addTrack(t));
+        video.muted = true;
+      } else {
+        const fallbackTracks = captureFallbackVideoAudioTracks(video);
+        fallbackTracks.forEach((t) => stream.addTrack(t));
+        video.muted = fallbackTracks.length === 0;
+      }
 
       let recorder: MediaRecorder;
       try {
@@ -825,11 +1049,18 @@ export async function renderBrandedVideoDownload(
       const chunks: Blob[] = [];
       let stopped = false;
       let animId = 0;
+      let tickId: ReturnType<typeof setInterval> | null = null;
+      let lastDrawAt = 0;
 
       const finishStop = () => {
         if (stopped) return;
         stopped = true;
         cancelAnimationFrame(animId);
+        if (tickId) {
+          clearInterval(tickId);
+          tickId = null;
+        }
+        audioHelper?.stop();
         video.pause();
         if (recorder.state !== 'inactive') {
           try {
@@ -843,7 +1074,7 @@ export async function renderBrandedVideoDownload(
       const watchdog = setTimeout(() => {
         finishStop();
         setTimeout(() => finish(null), 600);
-      }, Math.min(80_000, Math.max(10_000, dur * 1600 + 6_000)));
+      }, Math.min(200_000, Math.max(12_000, dur * 1500 + 6_000)));
 
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunks.push(e.data);
@@ -860,8 +1091,11 @@ export async function renderBrandedVideoDownload(
         }
       };
 
-      const draw = () => {
-        if (stopped || video.paused || video.ended) return;
+      const renderFrame = () => {
+        if (stopped || video.ended) return;
+        const now = performance.now();
+        if (now - lastDrawAt < 22) return;
+        lastDrawAt = now;
         ctx.drawImage(video, 0, 0, targetWidth, evenHeight);
         drawLetChatFlowSign(ctx, targetWidth, evenHeight, video.currentTime, {
           creatorHandle: options.creatorHandle,
@@ -870,19 +1104,38 @@ export async function renderBrandedVideoDownload(
         options.onProgress?.(Math.min(99, Math.round((video.currentTime / dur) * 100)));
         if (video.currentTime >= dur) {
           finishStop();
-          return;
         }
-        animId = requestAnimationFrame(draw);
+      };
+
+      const drawLoop = () => {
+        if (stopped || video.paused || video.ended) return;
+        renderFrame();
+        animId = requestAnimationFrame(drawLoop);
       };
 
       video.onplay = () => {
-        recorder.start(250);
-        draw();
+        audioHelper?.start(video.currentTime);
+        if (recorder.state === 'inactive') {
+          recorder.start(250);
+        }
+        renderFrame();
+        animId = requestAnimationFrame(drawLoop);
+        if (!tickId) {
+          tickId = setInterval(renderFrame, 42);
+        }
       };
       video.onended = () => finishStop();
       video.play().catch(() => {
-        clearTimeout(watchdog);
-        finish(null);
+        if (!video.muted) {
+          video.muted = true;
+          video.play().catch(() => {
+            clearTimeout(watchdog);
+            finish(null);
+          });
+        } else {
+          clearTimeout(watchdog);
+          finish(null);
+        }
       });
     };
   });
