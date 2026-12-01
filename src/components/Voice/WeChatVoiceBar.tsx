@@ -255,12 +255,12 @@ export function WeChatHoldToRecordButton({
 
       {/* Centered WeChat-style Floating Voice Recorder Bubble */}
       {recording && (
-        <div className="flow-immersive-dark fixed inset-0 z-[80] flex items-center justify-center pointer-events-none px-6 bg-black/25 backdrop-blur-[2px]">
+        <div className="flow-immersive-dark fixed inset-0 z-[80] flex items-center justify-center pointer-events-none px-6 bg-black/25">
           <div
-            className={`w-60 rounded-3xl px-5 py-5 shadow-2xl border backdrop-blur-xl flex flex-col items-center gap-3 text-center transition-colors duration-150 ${
+            className={`w-60 rounded-3xl px-5 py-5 shadow-2xl border backdrop-blur-[10px] flex flex-col items-center gap-3 text-center transition-colors duration-150 ${
               gestureState === 'delete' || gestureState === 'cancel'
                 ? 'bg-red-600/95 border-red-300 text-white'
-                : 'bg-[#12121A]/95 border-emerald-400/50 text-white'
+                : 'bg-[#0F151C]/92 border-emerald-400/50 text-white'
             }`}
           >
             {/* Center Icon: Green Mic when recording, Trash when cancelling */}
@@ -444,14 +444,12 @@ export function VoiceNotePlayer({
       }}
       title="Tap to play · Hold to change speed (1x / 1.5x / 2x)"
       aria-label={`${playing ? 'Pause' : 'Play'} voice message (${formatDuration(totalSec)})`}
-      className={`inline-flex items-center gap-2 select-none cursor-pointer transition active:scale-[0.98] shadow-sm ${
+      className={`inline-flex items-center gap-2 select-none cursor-pointer transition active:scale-[0.98] ${
         compact
-          ? 'px-2.5 py-1.5 rounded-xl min-w-[148px]'
-          : 'px-3 py-2 rounded-2xl min-w-[164px] max-w-[240px]'
+          ? 'px-2.5 py-1.5 min-w-[148px]'
+          : 'px-3 py-2 min-w-[164px] max-w-[240px]'
       } ${
-        isMine
-          ? 'bg-[#95EC69] text-[#111827] rounded-tr-sm'
-          : 'bg-white text-[#111827] border border-black/10 rounded-tl-sm'
+        isMine ? 'letchat-bubble-mine' : 'letchat-bubble-theirs'
       }`}
     >
       <audio
@@ -495,7 +493,13 @@ export function VoiceNotePlayer({
       />
 
       {/* Left: Play triangle / Pause / Streaming spinner */}
-      <span className="shrink-0 w-6 h-6 rounded-full bg-black/10 flex items-center justify-center text-[#111827]">
+      <span
+        className={`shrink-0 w-6 h-6 rounded-full flex items-center justify-center ${
+          isMine
+            ? 'bg-white/20 text-white'
+            : 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/35'
+        }`}
+      >
         {buffering && playing ? (
           <Loader2 size={13} className="animate-spin" />
         ) : playing ? (
@@ -514,7 +518,15 @@ export function VoiceNotePlayer({
               key={i}
               className={`flex-1 rounded-full transition-all duration-150 ${
                 playing ? 'animate-pulse' : ''
-              } ${filled || playing ? 'bg-[#111827]' : 'bg-[#111827]/35'}`}
+              } ${
+                isMine
+                  ? filled || playing
+                    ? 'bg-white'
+                    : 'bg-white/45'
+                  : filled || playing
+                    ? 'bg-emerald-400'
+                    : 'bg-emerald-400/35'
+              }`}
               style={{
                 height: `${Math.round(h * 100)}%`,
                 animationDelay: playing ? `${(i % 5) * 90}ms` : undefined,
@@ -525,7 +537,7 @@ export function VoiceNotePlayer({
       </div>
 
       {/* Right: Duration ("0:12") + optional active speed */}
-      <span className="text-[11px] font-bold tabular-nums text-[#111827]/90 shrink-0 flex items-center gap-1">
+      <span className="text-[11px] font-bold tabular-nums opacity-95 shrink-0 flex items-center gap-1">
         <span>{formatDuration(playing ? currentSec : totalSec)}</span>
         {speed !== 1 && (
           <button
@@ -534,7 +546,7 @@ export function VoiceNotePlayer({
               e.stopPropagation();
               cycleSpeed();
             }}
-            className="px-1 py-0.5 rounded bg-black/15 text-[9px] font-extrabold leading-none"
+            className="px-1 py-0.5 rounded bg-white/15 text-[9px] font-extrabold leading-none"
           >
             {speed}x
           </button>

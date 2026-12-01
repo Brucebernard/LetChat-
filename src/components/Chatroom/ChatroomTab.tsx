@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
+import { useTheme } from '../../context/ThemeContext';
 import { useSettings } from '../../context/SettingsContext';
 import { useToast } from '../../context/ToastContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
@@ -74,6 +75,7 @@ function formatTimeShort(iso?: string | null): string {
 
 export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
   const { profile } = useAuth();
+  const { theme } = useTheme();
   const { lowDataMode } = useSettings();
   const { showToast } = useToast();
   const { openKeyboard, syncFieldText } = useFlowKeyboard();
@@ -479,12 +481,16 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
   }
 
   return (
-    <div className="h-full flex flex-col bg-[#0A0A0A] text-white overflow-hidden">
-      {/* Top Bar: Search groups + Create Group (+) */}
-      <div className="px-4 py-3 border-b border-white/10 bg-[#0A0A0A]/90 backdrop-blur-xl shrink-0">
+    <div
+      className={`h-full flex flex-col text-white overflow-hidden ${
+        theme === 'light' ? 'liquid-glass-backdrop-light' : 'liquid-glass-backdrop-dark'
+      }`}
+    >
+      {/* Top Bar: Floating Glass Search + Emerald Create */}
+      <div className="px-3.5 pt-2.5 pb-1.5 shrink-0">
         <div className="flex items-center gap-2.5 max-w-2xl mx-auto">
-          <div className="flex-1 flex items-center gap-2 px-3 min-h-[42px] rounded-2xl bg-white/[0.06] border border-white/10 focus-within:border-[#00E5FF] transition">
-            <Search size={16} className="text-zinc-400 shrink-0" />
+          <div className="flex-1 flex items-center gap-2 px-3.5 min-h-[42px] rounded-full liquid-glass-control focus-within:border-emerald-400/70 transition">
+            <Search size={16} className="text-white/70 liquid-glass-meta shrink-0" />
             <input
               type="text"
               value={search}
@@ -493,7 +499,7 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                 syncFieldText('chatroom-search', e.target.value);
               }}
               placeholder="Search groups..."
-              className="flex-1 bg-transparent text-sm text-white placeholder-zinc-500 outline-none"
+              className="flex-1 bg-transparent text-sm liquid-glass-input outline-none"
             />
             {search && (
               <button
@@ -518,7 +524,7 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                   onSubmit: setSearch,
                 })
               }
-              className="text-zinc-400 hover:text-[#00E5FF] p-0.5 shrink-0"
+              className="text-white/70 hover:text-emerald-400 p-0.5 shrink-0"
               title="Open FLOW Keyboard"
               aria-label="Open FLOW Keyboard"
             >
@@ -528,7 +534,7 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
           <button
             type="button"
             onClick={() => setShowCreateModal(true)}
-            className="min-h-[42px] px-3.5 rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-bold text-xs flex items-center gap-1.5 shadow-lg shadow-[#7C3AED]/25 hover:opacity-95 transition whitespace-nowrap"
+            className="min-h-[42px] px-4 rounded-full bg-gradient-to-b from-emerald-500/90 to-emerald-700/95 border border-white/25 text-white font-bold text-xs flex items-center gap-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.42),0_8px_20px_-6px_rgba(16,185,129,0.5)] hover:brightness-110 transition whitespace-nowrap"
           >
             <Plus size={16} />
             <span>Create</span>
@@ -579,15 +585,15 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                 </div>
 
                 {filteredMyGroups.length === 0 ? (
-                  <div className="rounded-3xl border border-white/10 bg-[#121218] p-7 text-center space-y-3">
-                    <div className="w-14 h-14 rounded-2xl mx-auto bg-gradient-to-br from-[#7C3AED]/25 to-[#00E5FF]/20 border border-white/10 flex items-center justify-center text-[#00E5FF]">
+                  <div className="liquid-glass-card p-7 text-center space-y-3">
+                    <div className="w-14 h-14 rounded-2xl mx-auto bg-gradient-to-br from-emerald-500/25 to-teal-500/20 border border-emerald-400/30 flex items-center justify-center text-emerald-400">
                       <MessageSquarePlus size={24} />
                     </div>
                     <div className="space-y-1">
-                      <p className="font-bold text-sm">
+                      <p className="font-bold text-sm liquid-glass-title">
                         {search.trim() ? 'No matching groups' : 'No group chats yet'}
                       </p>
-                      <p className="text-xs text-zinc-400">
+                      <p className="text-xs text-zinc-400 liquid-glass-meta">
                         Create a group with your friends or join a public Chatroom below.
                       </p>
                     </div>
@@ -595,7 +601,7 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                       <button
                         type="button"
                         onClick={() => setShowCreateModal(true)}
-                        className="px-4 min-h-[40px] rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-bold text-xs inline-flex items-center gap-1.5"
+                        className="px-4 min-h-[40px] rounded-2xl bg-gradient-to-b from-emerald-500 to-emerald-700 text-white font-bold text-xs inline-flex items-center gap-1.5 shadow-lg shadow-emerald-500/25"
                       >
                         <Plus size={15} />
                         Create Group
@@ -605,8 +611,8 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                 ) : (
                   <div className="space-y-4">
                     {pinnedMyGroups.length > 0 && (
-                      <div className="space-y-2">
-                        <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#00E5FF] px-1">
+                      <div className="space-y-2.5">
+                        <p className="text-[11px] font-extrabold uppercase tracking-wider liquid-glass-accent px-1">
                           📌 Pinned ({pinnedMyGroups.length})
                         </p>
                         {pinnedMyGroups.map((group) => (
@@ -631,36 +637,34 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                               clearLongPress();
                               setMenuGroup(group);
                             }}
-                            className="w-full p-3.5 rounded-3xl bg-[#121218] hover:bg-white/[0.07] border border-[#7C3AED]/40 transition flex items-center gap-3.5 text-left select-none"
+                            className="liquid-glass-card liquid-glass-card-active w-full p-3.5 flex items-center gap-3.5 text-left select-none"
                           >
-                            <div className="w-13 h-13 rounded-2xl bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] p-[2px] shrink-0">
-                              <div className="w-full h-full rounded-[14px] bg-[#0A0A0A] overflow-hidden flex items-center justify-center font-extrabold text-base">
-                                {group.photo_url ? (
-                                  <img
-                                    src={group.photo_url}
-                                    alt={group.name}
-                                    className="w-full h-full object-cover"
-                                  />
-                                ) : (
-                                  (group.name?.[0] || 'G').toUpperCase()
-                                )}
-                              </div>
+                            <div className="w-12 h-12 rounded-[18px] letchat-avatar-emerald-ring bg-[#0A1118] overflow-hidden flex items-center justify-center font-extrabold text-base shrink-0">
+                              {group.photo_url ? (
+                                <img
+                                  src={group.photo_url}
+                                  alt={group.name}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                (group.name?.[0] || 'G').toUpperCase()
+                              )}
                             </div>
 
                             <div className="flex-1 min-w-0">
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex items-center gap-1.5 min-w-0">
-                                  <span className="font-bold text-sm text-white truncate">
+                                  <span className="font-bold text-sm text-white liquid-glass-title truncate">
                                     {group.name}
                                   </span>
                                   <span className="text-[11px] shrink-0">📌</span>
                                   {group.is_public ? (
-                                    <Globe size={12} className="text-[#00E5FF] shrink-0" />
+                                    <Globe size={12} className="text-emerald-400 shrink-0" />
                                   ) : (
-                                    <Lock size={12} className="text-zinc-500 shrink-0" />
+                                    <Lock size={12} className="text-zinc-400 shrink-0" />
                                   )}
                                 </div>
-                                <span className="text-[11px] text-zinc-500 shrink-0">
+                                <span className="text-[11px] text-white/70 liquid-glass-meta shrink-0">
                                   {formatTimeShort(
                                     group.last_message?.created_at || group.created_at
                                   )}
@@ -668,16 +672,16 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                               </div>
 
                               <div className="flex items-center justify-between gap-2 mt-1">
-                                <p className="text-xs text-zinc-400 truncate">
+                                <p className="text-xs text-white/80 liquid-glass-preview truncate">
                                   {formatGroupMsgPreview(group.last_message)}
                                 </p>
                                 <div className="flex items-center gap-2 shrink-0">
-                                  <span className="text-[11px] text-zinc-500 flex items-center gap-1">
+                                  <span className="text-[11px] text-white/65 liquid-glass-meta flex items-center gap-1">
                                     <Users size={11} />
                                     {group.member_count || 1}
                                   </span>
                                   {(group.unread_count || 0) > 0 && (
-                                    <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-[10px] font-extrabold flex items-center justify-center">
+                                    <span className="min-w-[22px] h-[22px] px-2 rounded-full liquid-glass-badge-green text-[11px] font-extrabold flex items-center justify-center">
                                       {group.unread_count}
                                     </span>
                                   )}
@@ -689,7 +693,7 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                       </div>
                     )}
 
-                    <div className="space-y-2">
+                    <div className="space-y-3">
                       {regularMyGroups.map((group) => (
                         <button
                           key={group.id}
@@ -712,35 +716,33 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                             clearLongPress();
                             setMenuGroup(group);
                           }}
-                          className="w-full p-3.5 rounded-3xl bg-[#121218] hover:bg-white/[0.07] border border-white/10 transition flex items-center gap-3.5 text-left select-none"
+                          className="liquid-glass-card w-full p-3.5 flex items-center gap-3.5 text-left select-none"
                         >
-                          <div className="w-13 h-13 rounded-2xl bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] p-[2px] shrink-0">
-                            <div className="w-full h-full rounded-[14px] bg-[#0A0A0A] overflow-hidden flex items-center justify-center font-extrabold text-base">
-                              {group.photo_url ? (
-                                <img
-                                  src={group.photo_url}
-                                  alt={group.name}
-                                  className="w-full h-full object-cover"
-                                />
-                              ) : (
-                                (group.name?.[0] || 'G').toUpperCase()
-                              )}
-                            </div>
+                          <div className="w-12 h-12 rounded-[18px] letchat-avatar-emerald-ring bg-[#0A1118] overflow-hidden flex items-center justify-center font-extrabold text-base shrink-0">
+                            {group.photo_url ? (
+                              <img
+                                src={group.photo_url}
+                                alt={group.name}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              (group.name?.[0] || 'G').toUpperCase()
+                            )}
                           </div>
 
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-1.5 min-w-0">
-                                <span className="font-bold text-sm text-white truncate">
+                                <span className="font-bold text-sm text-white liquid-glass-title truncate">
                                   {group.name}
                                 </span>
                                 {group.is_public ? (
-                                  <Globe size={12} className="text-[#00E5FF] shrink-0" />
+                                  <Globe size={12} className="text-emerald-400 shrink-0" />
                                 ) : (
-                                  <Lock size={12} className="text-zinc-500 shrink-0" />
+                                  <Lock size={12} className="text-zinc-400 shrink-0" />
                                 )}
                               </div>
-                              <span className="text-[11px] text-zinc-500 shrink-0">
+                              <span className="text-[11px] text-white/70 liquid-glass-meta shrink-0">
                                 {formatTimeShort(
                                   group.last_message?.created_at || group.created_at
                                 )}
@@ -748,16 +750,16 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                             </div>
 
                             <div className="flex items-center justify-between gap-2 mt-1">
-                              <p className="text-xs text-zinc-400 truncate">
+                              <p className="text-xs text-white/80 liquid-glass-preview truncate">
                                 {formatGroupMsgPreview(group.last_message)}
                               </p>
                               <div className="flex items-center gap-2 shrink-0">
-                                <span className="text-[11px] text-zinc-500 flex items-center gap-1">
+                                <span className="text-[11px] text-white/65 liquid-glass-meta flex items-center gap-1">
                                   <Users size={11} />
                                   {group.member_count || 1}
                                 </span>
                                 {(group.unread_count || 0) > 0 && (
-                                  <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-[10px] font-extrabold flex items-center justify-center">
+                                  <span className="min-w-[22px] h-[22px] px-2 rounded-full liquid-glass-badge-green text-[11px] font-extrabold flex items-center justify-center">
                                     {group.unread_count}
                                   </span>
                                 )}
@@ -775,41 +777,39 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
               {filteredPublicGroups.length > 0 && (
                 <section className="space-y-2.5 pt-1">
                   <div className="flex items-center gap-1.5 px-1">
-                    <Sparkles size={13} className="text-[#00E5FF]" />
+                    <Sparkles size={13} className="text-emerald-400" />
                     <h2 className="text-xs font-extrabold uppercase tracking-wider text-zinc-400">
                       Discover Public Chatrooms
                     </h2>
                   </div>
 
-                  <div className="space-y-2">
+                  <div className="space-y-3">
                     {filteredPublicGroups.map((group) => (
                       <div
                         key={group.id}
-                        className="p-3.5 rounded-3xl bg-[#121218] border border-white/10 flex items-center gap-3.5"
+                        className="liquid-glass-card p-3.5 flex items-center gap-3.5"
                       >
-                        <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] p-[2px] shrink-0">
-                          <div className="w-full h-full rounded-[14px] bg-[#0A0A0A] overflow-hidden flex items-center justify-center font-extrabold text-sm">
-                            {group.photo_url ? (
-                              <img
-                                src={group.photo_url}
-                                alt={group.name}
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              (group.name?.[0] || 'G').toUpperCase()
-                            )}
-                          </div>
+                        <div className="w-12 h-12 rounded-[18px] letchat-avatar-emerald-ring bg-[#0A1118] overflow-hidden flex items-center justify-center font-extrabold text-sm shrink-0">
+                          {group.photo_url ? (
+                            <img
+                              src={group.photo_url}
+                              alt={group.name}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            (group.name?.[0] || 'G').toUpperCase()
+                          )}
                         </div>
 
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <p className="font-bold text-sm truncate">{group.name}</p>
-                            <Globe size={12} className="text-[#00E5FF] shrink-0" />
+                            <p className="font-bold text-sm text-white liquid-glass-title truncate">{group.name}</p>
+                            <Globe size={12} className="text-emerald-400 shrink-0" />
                           </div>
-                          <p className="text-xs text-zinc-400 truncate mt-0.5">
+                          <p className="text-xs text-white/80 liquid-glass-preview truncate mt-0.5">
                             {group.description || 'Public LetChat FLOW Chatroom'}
                           </p>
-                          <p className="text-[11px] text-zinc-500 mt-0.5 flex items-center gap-1">
+                          <p className="text-[11px] text-white/65 liquid-glass-meta mt-0.5 flex items-center gap-1">
                             <Users size={11} />
                             {group.member_count || 1} members
                           </p>
@@ -819,7 +819,7 @@ export default function ChatroomTab({ onDetailViewChange }: ChatroomTabProps) {
                           type="button"
                           disabled={joiningId === group.id}
                           onClick={() => handleJoinPublicGroup(group)}
-                          className="px-3.5 min-h-[36px] rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-xs font-bold hover:opacity-95 disabled:opacity-50 shrink-0"
+                          className="px-3.5 min-h-[36px] rounded-full bg-gradient-to-b from-emerald-500 to-emerald-700 border border-white/25 text-white text-xs font-bold shadow-md shadow-emerald-500/25 hover:brightness-110 disabled:opacity-50 shrink-0"
                         >
                           {joiningId === group.id ? 'Joining...' : 'Join'}
                         </button>

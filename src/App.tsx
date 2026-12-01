@@ -43,7 +43,7 @@ interface IncomingGroupCallState {
 
 export default function App() {
   const { session, profile, loading, needsProfileSetup, isPasswordRecovery } = useAuth();
-  const { theme, isGlassy } = useTheme();
+  const { theme } = useTheme();
   const { showToast } = useToast();
   const [activeTab, setActiveTab] = useState<BottomTab>('Chats');
   const [showBottomTabs, setShowBottomTabs] = useState<boolean>(true);
@@ -528,35 +528,28 @@ export default function App() {
   ];
 
   const hideTopHeader = isDetailOpen || activeTab === 'Moments';
-  const useGlassShell = isGlassy || activeTab === 'Chats';
 
   return (
     <KeyboardProvider>
       <UserProfileProvider>
         <div
           className={`flow-theme-shell h-[100dvh] w-full flex flex-col text-white overflow-hidden ${
-            useGlassShell
-              ? theme === 'light'
-                ? 'liquid-glass-backdrop-light'
-                : 'liquid-glass-backdrop-dark'
-              : 'bg-[#0A0A0A]'
+            theme === 'light'
+              ? 'liquid-glass-backdrop-light'
+              : 'liquid-glass-backdrop-dark'
           }`}
         >
-          {/* Top Bar — hidden inside open chats/groups and full-bleed Moments */}
+          {/* Top Bar — Floating Glass Capsule, hidden inside open chats/groups and full-bleed Chronicles */}
           {!hideTopHeader && (
-            <header
-              className={`h-14 px-4 border-b flex items-center justify-between gap-4 shrink-0 ${
-                useGlassShell
-                  ? 'liquid-glass-bar border-white/15'
-                  : 'border-white/10 bg-[#0A0A0A]/90 backdrop-blur-xl'
-              }`}
-            >
+            <header className="letchat-glass-capsule mx-3 mt-2 mb-1 h-12 px-4 flex items-center justify-between gap-4 shrink-0">
               <div className="flex items-center gap-2.5">
-                <LetChatLogo size={32} />
-                <span className="font-extrabold text-lg tracking-tight text-white whitespace-nowrap">
+                <div className="rounded-full p-[1.5px] letchat-avatar-emerald-ring">
+                  <LetChatLogo size={28} />
+                </div>
+                <span className="font-extrabold text-[17px] tracking-tight text-white whitespace-nowrap">
                   LetChat
                 </span>
-                <span className="text-[10px] font-extrabold uppercase tracking-widest px-2 py-0.5 rounded-full bg-white/[0.06] border border-[#00E5FF]/30 text-[#00E5FF]">
+                <span className="text-[10px] font-extrabold uppercase tracking-widest px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-300">
                   FLOW
                 </span>
               </div>
@@ -577,11 +570,7 @@ export default function App() {
                     }
                   }
                 }}
-                className={`relative w-9 h-9 rounded-full flex items-center justify-center transition ${
-                  useGlassShell
-                    ? 'liquid-glass-control text-white hover:brightness-110'
-                    : 'bg-white/[0.06] hover:bg-white/10 border border-white/10 text-zinc-200'
-                }`}
+                className="relative w-8 h-8 rounded-full flex items-center justify-center transition liquid-glass-control text-white hover:brightness-110"
                 aria-label="Notifications"
                 title="Notifications"
               >
@@ -691,13 +680,7 @@ export default function App() {
 
           {/* Bottom Navigation — Hidden when Moments is open full-screen */}
           {showBottomTabs && activeTab !== 'Moments' && !activeCall && !incomingGroupCall && (
-            <nav
-              className={`h-16 border-t grid grid-cols-5 shrink-0 ${
-                useGlassShell
-                  ? 'liquid-glass-bar border-white/15'
-                  : 'border-white/10 bg-[#0A0A0A]/95 backdrop-blur-xl'
-              }`}
-            >
+            <nav className="h-16 border-t grid grid-cols-5 shrink-0 liquid-glass-bar border-white/15">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
@@ -716,11 +699,11 @@ export default function App() {
                       setShowBottomTabs(true);
                     }}
                     className={`flex flex-col items-center justify-center gap-1 text-[10px] sm:text-[11px] font-bold transition relative ${
-                      active ? 'text-[#00E5FF]' : 'text-zinc-400 hover:text-white'
+                      active ? 'text-emerald-400' : 'text-zinc-400 hover:text-white'
                     }`}
                   >
                     {active && (
-                      <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF]" />
+                      <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-emerald-400 to-teal-300 shadow-[0_0_8px_rgba(16,185,129,0.75)]" />
                     )}
                     <Icon size={19} strokeWidth={active ? 2.4 : 1.8} />
                     <span>{item.label}</span>

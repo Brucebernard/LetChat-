@@ -5,7 +5,6 @@ import {
   Video,
   Users,
   Plus,
-  Send,
   Image as ImageIcon,
   Film,
   FileText,
@@ -33,10 +32,12 @@ import {
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
+import { useTheme } from '../../context/ThemeContext';
 import { useSettings } from '../../context/SettingsContext';
 import { useToast } from '../../context/ToastContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useUserProfile } from '../../context/UserProfileContext';
+import LeafSendIcon from '../Common/LeafSendIcon';
 import {
   compressImage,
   compressVideoForNetwork,
@@ -92,6 +93,7 @@ export default function GroupChatRoom({
   onGroupDeleted,
 }: GroupChatRoomProps) {
   const { profile } = useAuth();
+  const { theme } = useTheme();
   const { lowDataMode, isSlowNetwork } = useSettings();
   const { showToast } = useToast();
   const { openKeyboard, syncFieldText } = useFlowKeyboard();
@@ -838,41 +840,45 @@ export default function GroupChatRoom({
   );
 
   return (
-    <div className="w-full max-w-full h-full min-h-0 flex flex-col bg-[#0A0A0A] text-white relative overflow-hidden">
-      {/* Header */}
-      <header className="h-14 px-2 border-b border-white/10 bg-[#12121A]/95 backdrop-blur-xl flex items-center justify-between gap-1.5 shrink-0 w-full">
+    <div
+      className={`w-full max-w-full h-full min-h-0 flex flex-col text-white relative overflow-hidden ${
+        theme === 'light' ? 'liquid-glass-backdrop-light' : 'liquid-glass-backdrop-dark'
+      }`}
+    >
+      {/* Header — Floating Glass Capsule with Emerald Ring */}
+      <header className="letchat-glass-capsule mx-2.5 mt-2 mb-1 min-h-[50px] px-2.5 py-1.5 flex items-center justify-between gap-1.5 shrink-0">
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <button
             type="button"
             onClick={onBack}
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full hover:bg-white/10 shrink-0 transition"
             aria-label="Back to Chatroom"
           >
-            <ArrowLeft size={20} />
+            <ArrowLeft size={19} />
           </button>
 
           <button
             type="button"
             onClick={() => setShowMembersSheet(true)}
-            className="flex items-center gap-2.5 min-w-0 flex-1 text-left rounded-xl py-1 px-1 hover:bg-white/5 transition"
+            className="flex items-center gap-2.5 min-w-0 flex-1 text-left rounded-full py-0.5 px-1 hover:bg-white/5 transition"
           >
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#7C3AED] to-[#00E5FF] flex items-center justify-center font-bold text-sm shrink-0 overflow-hidden">
+            <div className="w-8 h-8 rounded-full letchat-avatar-emerald-ring bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center font-bold text-sm shrink-0 overflow-hidden">
               {group.photo_url ? (
                 <img src={group.photo_url} alt={group.name} className="w-full h-full object-cover" />
               ) : (
-                <Users size={18} />
+                <Users size={16} />
               )}
             </div>
             <div className="min-w-0">
               <p className="font-bold text-sm truncate flex items-center gap-1">
                 <span className="truncate">{group.name}</span>
                 {group.is_public ? (
-                  <Globe size={11} className="text-[#00E5FF] shrink-0" />
+                  <Globe size={11} className="text-emerald-400 shrink-0" />
                 ) : (
                   <Lock size={11} className="text-zinc-400 shrink-0" />
                 )}
               </p>
-              <p className="text-[11px] text-zinc-400 truncate">
+              <p className="text-[11px] text-zinc-300/80 truncate">
                 {members.length} {members.length === 1 ? 'member' : 'members'} · Tap for info
               </p>
             </div>
@@ -886,10 +892,10 @@ export default function GroupChatRoom({
               profile &&
               setGroupCall({ group, callType: 'voice', initiatorId: profile.id })
             }
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-white/[0.06] hover:bg-[#00E5FF] hover:text-black transition"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full hover:bg-white/10 text-white transition"
             title="Group Voice Call"
           >
-            <Phone size={18} />
+            <Phone size={17} />
           </button>
           <button
             type="button"
@@ -897,10 +903,10 @@ export default function GroupChatRoom({
               profile &&
               setGroupCall({ group, callType: 'video', initiatorId: profile.id })
             }
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white hover:opacity-90 transition"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full hover:bg-emerald-500/15 text-emerald-400 transition"
             title="Group Video Call"
           >
-            <Video size={18} />
+            <Video size={17} />
           </button>
         </div>
       </header>
@@ -1086,86 +1092,88 @@ export default function GroupChatRoom({
       />
       <input ref={fileInputRef} type="file" className="hidden" onChange={handleFileUpload} />
 
-      {/* Composer */}
-      <form
-        onSubmit={handleSendText}
-        className="px-2 py-1 max-h-[48px] min-h-[44px] border-t border-white/10 bg-[#12121A] flex items-center gap-1.5 shrink-0 w-full"
-      >
-        <WeChatHoldToRecordButton
-          compact
-          activeBg="#7C3AED"
-          activeText="#FFFFFF"
-          iconColor="#00E5FF"
-          onRecordingChange={setRecordingVoice}
-          onSendVoice={handleGroupWeChatVoice}
-        />
-
-        {recordingVoice ? (
-          <div className="flex-1 flex items-center justify-between gap-2 px-3 min-h-[34px] rounded-xl bg-[#7C3AED]/20 border border-[#00E5FF]/40 text-xs">
-            <span className="flex items-center gap-2 font-bold truncate">
-              <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
-              <span className="text-zinc-200 truncate">Recording...</span>
-            </span>
-            <span className="text-[10px] text-[#00E5FF] font-semibold shrink-0">Release to send</span>
-          </div>
-        ) : (
-          <div className="flex-1 flex items-center gap-1 min-w-0 px-2.5 min-h-[34px] max-h-[38px] rounded-xl bg-white/[0.06] border border-white/10 focus-within:border-[#00E5FF]">
-            <input
-              value={text}
-              onChange={(e) => {
-                setText(e.target.value);
-                syncFieldText(`group-${group.id}`, e.target.value);
-                setTyping(e.target.value.trim().length > 0);
-              }}
-              placeholder={`Message ${group.name}...`}
-              className="flex-1 min-w-0 bg-transparent text-[14px] text-white placeholder:text-zinc-500 outline-none"
-            />
-            <button
-              type="button"
-              onClick={() =>
-                openKeyboard({
-                  id: `group-${group.id}`,
-                  label: `Message ${group.name}`,
-                  placeholder: `Message ${group.name}...`,
-                  text,
-                  sendLabel: 'Send',
-                  onChange: (val) => {
-                    setText(val);
-                    setTyping(val.trim().length > 0);
-                  },
-                  onSubmit: (finalText) => sendGroupPlainText(finalText),
-                })
-              }
-              className="text-zinc-400 hover:text-[#00E5FF] shrink-0"
-              title="Open FLOW Keyboard"
-              aria-label="Open FLOW Keyboard"
-            >
-              <Keyboard size={15} />
-            </button>
-          </div>
-        )}
-
-        <button
-          type="button"
-          onClick={() => {
-            setShowStickers(false);
-            setShowAttach((s) => !s);
-          }}
-          className="h-8 w-8 flex items-center justify-center rounded-xl bg-white/[0.06] text-zinc-300 hover:text-white shrink-0"
-          aria-label="Attach media"
+      {/* Composer — Floating Glass Pill + Green Glass Leaf Send */}
+      <div className="px-2.5 pb-2 pt-1 shrink-0 w-full">
+        <form
+          onSubmit={handleSendText}
+          className="letchat-input-pill px-2 py-1 min-h-[46px] max-h-[50px] flex items-center gap-1.5 w-full"
         >
-          <Plus size={17} />
-        </button>
+          <WeChatHoldToRecordButton
+            compact
+            activeBg="#059669"
+            activeText="#FFFFFF"
+            iconColor="#34D399"
+            onRecordingChange={setRecordingVoice}
+            onSendVoice={handleGroupWeChatVoice}
+          />
 
-        <button
-          type="submit"
-          disabled={!text.trim()}
-          className="h-8 w-8 flex items-center justify-center rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white shrink-0 disabled:opacity-40"
-          aria-label={editingMsg ? 'Save edit' : 'Send message'}
-        >
-          {editingMsg ? <Check size={15} /> : <Send size={15} />}
-        </button>
-      </form>
+          {recordingVoice ? (
+            <div className="flex-1 flex items-center justify-between gap-2 px-3 min-h-[34px] rounded-full bg-emerald-500/20 border border-emerald-400/50 text-xs">
+              <span className="flex items-center gap-2 font-bold truncate">
+                <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
+                <span className="text-zinc-200 truncate">Recording...</span>
+              </span>
+              <span className="text-[10px] text-emerald-300 font-semibold shrink-0">Release to send</span>
+            </div>
+          ) : (
+            <div className="flex-1 flex items-center gap-1 min-w-0 px-2.5 min-h-[34px] max-h-[38px] rounded-full bg-white/[0.06] border border-white/10 focus-within:border-emerald-400/70">
+              <input
+                value={text}
+                onChange={(e) => {
+                  setText(e.target.value);
+                  syncFieldText(`group-${group.id}`, e.target.value);
+                  setTyping(e.target.value.trim().length > 0);
+                }}
+                placeholder={`Message ${group.name}...`}
+                className="flex-1 min-w-0 bg-transparent text-[14px] liquid-glass-input outline-none"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  openKeyboard({
+                    id: `group-${group.id}`,
+                    label: `Message ${group.name}`,
+                    placeholder: `Message ${group.name}...`,
+                    text,
+                    sendLabel: 'Send',
+                    onChange: (val) => {
+                      setText(val);
+                      setTyping(val.trim().length > 0);
+                    },
+                    onSubmit: (finalText) => sendGroupPlainText(finalText),
+                  })
+                }
+                className="text-zinc-400 hover:text-emerald-400 shrink-0"
+                title="Open FLOW Keyboard"
+                aria-label="Open FLOW Keyboard"
+              >
+                <Keyboard size={15} />
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowStickers(false);
+              setShowAttach((s) => !s);
+            }}
+            className="h-8 w-8 flex items-center justify-center rounded-full hover:bg-white/10 text-zinc-200 shrink-0 transition"
+            aria-label="Attach media"
+          >
+            <Plus size={17} />
+          </button>
+
+          <button
+            type="submit"
+            disabled={!text.trim()}
+            className="letchat-leaf-send h-9 w-9 flex items-center justify-center text-white shrink-0 transition active:scale-95 disabled:opacity-45"
+            aria-label={editingMsg ? 'Save edit' : 'Send message'}
+          >
+            {editingMsg ? <Check size={15} /> : <LeafSendIcon size={16} />}
+          </button>
+        </form>
+      </div>
 
       {/* Group Members & Admin Info Sheet */}
       {showMembersSheet && (
@@ -1621,6 +1629,7 @@ const GroupMessageRow = React.memo(function GroupMessageRow({
             fallbackName={senderName}
             sizeClass="w-5 h-5 text-[10px]"
             roundedClass="rounded-full"
+            ringClass="letchat-avatar-emerald-ring"
             badgeSize={10}
           />
           <span className="text-[11px] font-bold text-zinc-300 flex items-center gap-1">
@@ -1649,10 +1658,8 @@ const GroupMessageRow = React.memo(function GroupMessageRow({
         ) : (
           <div
             onClick={() => onToggleMenu(msg)}
-            className={`max-w-[80%] sm:max-w-[68%] rounded-2xl px-3.5 py-2.5 text-sm border cursor-pointer transition ${
-              isMine
-                ? 'bg-gradient-to-br from-[#7C3AED] to-[#6D28D9] text-white border-[#7C3AED]/40 rounded-tr-sm'
-                : 'bg-[#12121A] text-white border-white/10 rounded-tl-sm'
+            className={`max-w-[80%] sm:max-w-[68%] px-3.5 py-2.5 text-sm cursor-pointer transition ${
+              isMine ? 'letchat-bubble-mine' : 'letchat-bubble-theirs'
             }`}
           >
             {parentMsg && !msg.deleted_for_everyone && (

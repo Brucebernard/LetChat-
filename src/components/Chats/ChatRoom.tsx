@@ -26,15 +26,16 @@ import {
   Pencil,
   Copy,
   Ban,
-  Send,
 } from 'lucide-react';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
+import { useTheme } from '../../context/ThemeContext';
 import { useSettings } from '../../context/SettingsContext';
 import { useToast } from '../../context/ToastContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useUserProfile } from '../../context/UserProfileContext';
+import LeafSendIcon from '../Common/LeafSendIcon';
 import {
   compressImage,
   compressVideoForNetwork,
@@ -135,6 +136,7 @@ export default function ChatRoom({
   friendsList,
 }: ChatRoomProps) {
   const { profile, refreshProfile } = useAuth();
+  const { theme } = useTheme();
   const {
     lowDataMode,
     isSlowNetwork,
@@ -1819,24 +1821,17 @@ export default function ChatRoom({
 
   return (
     <div
-      className="w-full max-w-full flex flex-col h-full min-h-0 overflow-hidden"
-      style={{ backgroundColor: activeTheme.surfaceBg, color: activeTheme.topBarText }}
+      className={`w-full max-w-full flex flex-col h-full min-h-0 overflow-hidden text-white ${
+        theme === 'light' ? 'liquid-glass-backdrop-light' : 'liquid-glass-backdrop-dark'
+      }`}
     >
-      {/* Top Bar */}
-      <div
-        className="flex items-center justify-between px-2 py-1.5 min-h-[52px] border-b shrink-0 w-full gap-1"
-        style={{
-          backgroundColor: activeTheme.topBarBg,
-          borderColor: activeTheme.topBarBorder,
-          color: activeTheme.topBarText,
-        }}
-      >
+      {/* Top Bar — Floating Glass Capsule with Emerald Ring Avatar */}
+      <div className="letchat-glass-capsule mx-2.5 mt-2 mb-1 flex items-center justify-between px-2.5 py-1.5 min-h-[50px] shrink-0 gap-1">
         <div className="flex items-center gap-1.5 min-w-0 flex-1">
           <button
             type="button"
             onClick={onBack}
-            className="min-h-[36px] min-w-[32px] flex items-center justify-center rounded-lg hover:opacity-75 shrink-0"
-            style={{ color: activeTheme.topBarText }}
+            className="min-h-[34px] min-w-[32px] flex items-center justify-center rounded-full hover:bg-white/10 text-white shrink-0 transition"
             aria-label="Back"
           >
             <ArrowLeft size={19} strokeWidth={2.2} />
@@ -1848,7 +1843,7 @@ export default function ChatRoom({
               const target = peerProfile || chat.peer;
               if (!chat.isGroup && target?.id) openUserProfile(target, 'details');
             }}
-            className="flex items-center gap-1.5 min-w-0 flex-1 text-left disabled:cursor-default"
+            className="flex items-center gap-2 min-w-0 flex-1 text-left disabled:cursor-default"
           >
             <ProfileAvatar
               profile={
@@ -1858,14 +1853,12 @@ export default function ChatRoom({
               }
               fallbackName={chat.title}
               sizeClass="w-8 h-8 text-xs"
-              roundedClass="rounded-xl"
+              roundedClass="rounded-full"
+              ringClass="letchat-avatar-emerald-ring"
               badgeSize={11}
             />
             <div className="min-w-0 flex-1">
-              <p
-                className="font-bold text-[15px] leading-tight truncate flex items-center gap-1"
-                style={{ color: activeTheme.topBarText }}
-              >
+              <p className="font-bold text-[15px] leading-tight truncate flex items-center gap-1 text-white">
                 <span className="truncate">{chat.title}</span>
                 {!chat.isGroup && (
                   <VerifiedNameBadge
@@ -1892,14 +1885,10 @@ export default function ChatRoom({
                 return (
                   <p
                     className={`text-[11px] leading-tight truncate mt-0.5 ${
-                      isSomeoneTyping ? 'font-semibold' : peerOnline ? 'font-medium' : ''
+                      isSomeoneTyping || peerOnline
+                        ? 'font-semibold text-emerald-400'
+                        : 'text-zinc-300/80'
                     }`}
-                    style={{
-                      color:
-                        isSomeoneTyping || peerOnline
-                          ? activeTheme.accentColor
-                          : activeTheme.topBarSubtext,
-                    }}
                   >
                     {statusText}
                   </p>
@@ -1915,8 +1904,7 @@ export default function ChatRoom({
               <button
                 type="button"
                 onClick={() => onStartCall(peerProfile, 'voice')}
-                className="w-8 h-8 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
-                style={{ color: activeTheme.topBarText }}
+                className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-white/10 text-white shrink-0 transition"
                 aria-label="Voice Call"
                 title="Voice Call"
               >
@@ -1925,8 +1913,7 @@ export default function ChatRoom({
               <button
                 type="button"
                 onClick={() => onStartCall(peerProfile, 'video')}
-                className="w-8 h-8 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
-                style={{ color: '#00E5FF' }}
+                className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-emerald-500/15 text-emerald-400 shrink-0 transition"
                 aria-label="Video Call"
                 title="Video Call"
               >
@@ -1944,8 +1931,9 @@ export default function ChatRoom({
               });
               setMsgSearchQuery('');
             }}
-            className="w-8 h-8 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
-            style={{ color: showMsgSearch ? '#00E5FF' : activeTheme.topBarText }}
+            className={`w-8 h-8 flex items-center justify-center rounded-full hover:bg-white/10 shrink-0 transition ${
+              showMsgSearch ? 'text-emerald-400' : 'text-white'
+            }`}
             aria-label="Search messages"
             title="Search messages"
           >
@@ -1954,8 +1942,7 @@ export default function ChatRoom({
           <button
             type="button"
             onClick={() => setShowMenu(!showMenu)}
-            className="w-8 h-8 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
-            style={{ color: activeTheme.topBarText }}
+            className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-white/10 text-white shrink-0 transition"
             aria-label="Chat options"
           >
             <MoreHorizontal size={18} />
@@ -2046,7 +2033,10 @@ export default function ChatRoom({
       )}
 
       {/* Messages Feed — windowed + memoized rows for zero-lag scrolling & typing */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3" style={surfaceStyle}>
+      <div
+        className="flex-1 min-h-0 overflow-y-auto px-3.5 py-3 space-y-3"
+        style={activeWallpaperId === 'default' ? undefined : surfaceStyle}
+      >
         {loadingMessages ? (
           <div
             className={`h-full flex items-center justify-center text-center text-xs ${
@@ -2082,10 +2072,7 @@ export default function ChatRoom({
 
         {typingUsers.length > 0 && (
           <div className="flex items-start gap-2.5">
-            <div
-              className="w-10 h-10 rounded-[6px] text-white flex items-center justify-center font-bold text-sm shrink-0 overflow-hidden"
-              style={{ backgroundColor: activeTheme.accentColor }}
-            >
+            <div className="w-9 h-9 rounded-full letchat-avatar-emerald-ring bg-emerald-600/80 text-white flex items-center justify-center font-bold text-sm shrink-0 overflow-hidden">
               {peerProfile?.avatar_url || chat.avatar ? (
                 <img
                   src={(peerProfile?.avatar_url || chat.avatar) || ''}
@@ -2096,31 +2083,11 @@ export default function ChatRoom({
                 getAvatarInitial(peerProfile || chat.peer, typingUsers[0])
               )}
             </div>
-            <div
-              className="relative inline-flex items-center gap-2 rounded-[6px] px-3 py-2 text-xs"
-              style={{
-                backgroundColor: activeTheme.peerBubbleBg,
-                color: activeTheme.peerBubbleText,
-              }}
-            >
-              <span
-                aria-hidden="true"
-                className="absolute top-3 -left-[6px] w-0 h-0 border-y-[6px] border-y-transparent border-r-[7px]"
-                style={{ borderRightColor: activeTheme.peerBubbleBg }}
-              />
+            <div className="letchat-bubble-theirs inline-flex items-center gap-2 px-3.5 py-2 text-xs">
               <span className="flex items-center gap-1" aria-hidden="true">
-                <span
-                  className="w-1.5 h-1.5 rounded-full animate-bounce [animation-delay:0ms]"
-                  style={{ backgroundColor: activeTheme.accentColor }}
-                />
-                <span
-                  className="w-1.5 h-1.5 rounded-full animate-bounce [animation-delay:150ms]"
-                  style={{ backgroundColor: activeTheme.accentColor }}
-                />
-                <span
-                  className="w-1.5 h-1.5 rounded-full animate-bounce [animation-delay:300ms]"
-                  style={{ backgroundColor: activeTheme.accentColor }}
-                />
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-bounce [animation-delay:0ms]" />
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-bounce [animation-delay:150ms]" />
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-bounce [animation-delay:300ms]" />
               </span>
               <span className="font-medium">
                 {typingUsers.length === 1
@@ -2466,136 +2433,121 @@ export default function ChatRoom({
         </div>
       )}
 
-      {/* Bottom Input Bar — Compact max 48px, always-visible Send arrow above keyboard */}
-      <form
-        onSubmit={handleSendText}
-        className="px-2 py-1 max-h-[48px] min-h-[44px] border-t flex items-center gap-1.5 shrink-0 w-full"
-        style={{
-          backgroundColor: activeTheme.inputBarBg,
-          borderColor: activeTheme.inputBarBorder,
-        }}
-      >
-        <WeChatHoldToRecordButton
-          compact
-          activeBg={activeTheme.myBubbleBg}
-          activeText={activeTheme.myBubbleText}
-          iconColor={activeTheme.inputIconColor}
-          onRecordingChange={setRecordingVoice}
-          onSendVoice={handleWeChatVoiceSend}
-        />
+      {/* Bottom Input Bar — Floating Glass Pill + Green Glass Leaf Send */}
+      <div className="px-2.5 pb-2 pt-1 shrink-0 w-full">
+        <form
+          onSubmit={handleSendText}
+          className="letchat-input-pill px-2 py-1 min-h-[46px] max-h-[50px] flex items-center gap-1.5 w-full"
+        >
+          <WeChatHoldToRecordButton
+            compact
+            activeBg="#059669"
+            activeText="#FFFFFF"
+            iconColor="#34D399"
+            onRecordingChange={setRecordingVoice}
+            onSendVoice={handleWeChatVoiceSend}
+          />
 
-        {recordingVoice ? (
-          <div className="flex-1 flex items-center justify-between gap-2 px-3 min-h-[34px] rounded-xl text-xs font-semibold select-none border bg-[#7C3AED]/20 border-[#00E5FF]/50 text-white">
-            <span className="flex items-center gap-1.5 truncate">
-              <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
-              <span className="truncate">Recording...</span>
-            </span>
-            <span className="text-[10px] text-[#00E5FF] shrink-0">Release to send</span>
-          </div>
-        ) : (
-          <div
-            role="textbox"
-            tabIndex={0}
-            aria-label="Type message..."
-            onClick={() => {
-              closeKeyboard();
-              setShowAttach(false);
-              setShowEmoji(false);
-              setShowStickers(false);
-              setShowKeyboard(true);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !showKeyboard) {
+          {recordingVoice ? (
+            <div className="flex-1 flex items-center justify-between gap-2 px-3 min-h-[34px] rounded-full text-xs font-semibold select-none border bg-emerald-500/20 border-emerald-400/50 text-white">
+              <span className="flex items-center gap-1.5 truncate">
+                <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
+                <span className="truncate">Recording...</span>
+              </span>
+              <span className="text-[10px] text-emerald-300 shrink-0">Release to send</span>
+            </div>
+          ) : (
+            <div
+              role="textbox"
+              tabIndex={0}
+              aria-label="Type message..."
+              onClick={() => {
                 closeKeyboard();
+                setShowAttach(false);
+                setShowEmoji(false);
+                setShowStickers(false);
                 setShowKeyboard(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !showKeyboard) {
+                  closeKeyboard();
+                  setShowKeyboard(true);
+                }
+              }}
+              className={`flex-1 min-w-0 px-2.5 py-1 min-h-[34px] max-h-[38px] overflow-y-auto rounded-full bg-white/[0.06] border text-[14px] leading-tight cursor-text select-none flex items-center transition ${
+                showKeyboard ? 'border-emerald-400/70' : 'border-white/10'
+              }`}
+            >
+              {text.length === 0 ? (
+                <span className="flex items-center truncate text-white/60 liquid-glass-meta">
+                  {showKeyboard && (
+                    <span
+                      aria-hidden="true"
+                      className="inline-block w-[2px] h-[16px] mr-0.5 shrink-0 bg-emerald-400"
+                    />
+                  )}
+                  <span className="truncate">Message...</span>
+                </span>
+              ) : (
+                <span className="whitespace-pre-wrap break-words w-full liquid-glass-input">
+                  <span>{text.slice(0, cursorPos)}</span>
+                  {showKeyboard && (
+                    <span
+                      aria-hidden="true"
+                      className="inline-block w-[2px] h-[16px] align-text-bottom mx-[0.5px] bg-emerald-400"
+                    />
+                  )}
+                  <span>{text.slice(cursorPos)}</span>
+                </span>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              if (showKeyboard) {
+                setShowKeyboard(false);
+                setShowEmoji(true);
+              } else {
+                setShowEmoji(!showEmoji);
               }
+              setShowStickers(false);
+              setShowAttach(false);
             }}
-            style={{
-              backgroundColor: activeTheme.inputBoxBg,
-              borderColor: showKeyboard ? activeTheme.accentColor : activeTheme.inputBoxBorder,
-              color: activeTheme.inputBoxText,
-            }}
-            className="flex-1 min-w-0 px-2.5 py-1 min-h-[34px] max-h-[38px] overflow-y-auto rounded-lg border text-[14px] leading-tight cursor-text select-none flex items-center"
+            className="h-8 w-8 flex items-center justify-center rounded-full hover:bg-white/10 text-zinc-200 shrink-0 transition"
+            title="Emoji"
+            aria-label="Emoji"
           >
-            {text.length === 0 ? (
-              <span className="flex items-center truncate" style={{ color: activeTheme.inputPlaceholder }}>
-                {showKeyboard && (
-                  <span
-                    aria-hidden="true"
-                    className="inline-block w-[2px] h-[16px] mr-0.5 shrink-0"
-                    style={{ backgroundColor: activeTheme.accentColor }}
-                  />
-                )}
-                <span className="truncate">Message...</span>
-              </span>
-            ) : (
-              <span
-                className="whitespace-pre-wrap break-words w-full"
-                style={{ color: activeTheme.inputBoxText }}
-              >
-                <span>{text.slice(0, cursorPos)}</span>
-                {showKeyboard && (
-                  <span
-                    aria-hidden="true"
-                    className="inline-block w-[2px] h-[16px] align-text-bottom mx-[0.5px]"
-                    style={{ backgroundColor: activeTheme.accentColor }}
-                  />
-                )}
-                <span>{text.slice(cursorPos)}</span>
-              </span>
-            )}
-          </div>
-        )}
+            <Smile size={18} />
+          </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            if (showKeyboard) {
+          <button
+            type="button"
+            onClick={() => {
               setShowKeyboard(false);
-              setShowEmoji(true);
-            } else {
-              setShowEmoji(!showEmoji);
-            }
-            setShowStickers(false);
-            setShowAttach(false);
-          }}
-          className="h-8 w-8 flex items-center justify-center rounded-full hover:opacity-75 shrink-0"
-          style={{ color: activeTheme.inputIconColor }}
-          title="Emoji"
-          aria-label="Emoji"
-        >
-          <Smile size={19} />
-        </button>
+              setShowAttach(!showAttach);
+              setShowStickers(false);
+              setShowEmoji(false);
+            }}
+            className="h-8 w-8 flex items-center justify-center rounded-full hover:bg-white/10 text-zinc-200 shrink-0 transition"
+            title="More"
+            aria-label="Attachments"
+          >
+            <Plus size={18} />
+          </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            setShowKeyboard(false);
-            setShowAttach(!showAttach);
-            setShowStickers(false);
-            setShowEmoji(false);
-          }}
-          className="h-8 w-8 flex items-center justify-center rounded-full hover:opacity-75 shrink-0"
-          style={{ color: activeTheme.inputIconColor }}
-          title="More"
-          aria-label="Attachments"
-        >
-          <Plus size={19} />
-        </button>
-
-        <button
-          type="submit"
-          disabled={!text.trim()}
-          className="h-8 w-8 flex items-center justify-center rounded-lg text-white shrink-0 transition active:scale-95 disabled:opacity-40"
-          style={{
-            backgroundColor: text.trim() ? activeTheme.accentColor : 'rgba(124,58,237,0.45)',
-          }}
-          aria-label={editingMsg ? 'Save edited message' : 'Send message'}
-          title={editingMsg ? 'Save edit' : 'Send'}
-        >
-          {editingMsg ? <Check size={16} /> : <Send size={15} />}
-        </button>
-      </form>
+          <button
+            type="submit"
+            disabled={!text.trim()}
+            className="letchat-leaf-send h-9 w-9 flex items-center justify-center text-white shrink-0 transition active:scale-95 disabled:opacity-45"
+            aria-label={editingMsg ? 'Save edited message' : 'Send message'}
+            title={editingMsg ? 'Save edit' : 'Send'}
+          >
+            {editingMsg ? <Check size={16} /> : <LeafSendIcon size={16} />}
+          </button>
+        </form>
+      </div>
 
       {/* Personalized Custom In-App LetChat Keyboard (No system phone keyboard) */}
       <LetChatKeyboard
@@ -3220,18 +3172,10 @@ const ChatMessageRow = React.memo(function ChatMessageRow({
                 className={`relative text-[15px] leading-snug ${
                   isMediaOnlyBubble
                     ? 'bg-transparent p-0'
-                    : 'rounded-2xl px-3.5 py-2 border border-white/10 shadow-sm'
+                    : isMine
+                      ? 'letchat-bubble-mine px-3.5 py-2'
+                      : 'letchat-bubble-theirs px-3.5 py-2'
                 }`}
-                style={
-                  isMediaOnlyBubble
-                    ? undefined
-                    : {
-                        backgroundColor: isMine
-                          ? activeTheme.myBubbleBg
-                          : activeTheme.peerBubbleBg,
-                        color: isMine ? activeTheme.myBubbleText : activeTheme.peerBubbleText,
-                      }
-                }
               >
                 {msg.forwarded && !msg.deleted_for_everyone && (
                   <p className="text-[11px] italic opacity-75 mb-1">Forwarded</p>

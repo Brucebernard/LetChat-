@@ -51,7 +51,7 @@ export default function ProfileTab({
   onDetailViewChange,
 }: ProfileTabProps) {
   const { profile, refreshProfile, signOut, deleteAccount } = useAuth();
-  const { themeMode, setThemeMode } = useTheme();
+  const { theme, themeMode, setThemeMode } = useTheme();
   const { openKeyboard, syncFieldText } = useFlowKeyboard();
   const { showToast } = useToast();
 
@@ -244,11 +244,16 @@ export default function ProfileTab({
   const profileBio = (profile.about || profile.bio || profile.status_text || '').trim();
 
   return (
-    <div className="h-full overflow-y-auto p-4 space-y-5 max-w-2xl mx-auto pb-8 bg-[#0A0A0A] text-white">
+    <div
+      className={`h-full overflow-y-auto text-white ${
+        theme === 'light' ? 'liquid-glass-backdrop-light' : 'liquid-glass-backdrop-dark'
+      }`}
+    >
+      <div className="p-4 space-y-5 max-w-2xl mx-auto pb-8">
       {/* Simple My Profile Card: Photo + Name ✓ + @username + Bio */}
       <form
         onSubmit={saveProfile}
-        className="rounded-3xl border border-white/10 p-5 space-y-4 bg-[#12121A]/90 backdrop-blur-xl shadow-xl"
+        className="liquid-glass-card p-5 space-y-4"
       >
         <div className="flex items-start gap-4">
           <label className="relative cursor-pointer shrink-0">
@@ -257,15 +262,15 @@ export default function ProfileTab({
               sizeClass="w-20 h-20 text-2xl"
               roundedClass="rounded-full"
               badgeSize={17}
-              ringClass="ring-2 ring-[#7C3AED]/60 shadow-lg shadow-[#7C3AED]/25"
+              ringClass="letchat-avatar-emerald-ring"
             />
-            <div className="absolute -bottom-0.5 -left-0.5 w-7 h-7 rounded-full bg-[#7C3AED] border-2 border-[#12121A] flex items-center justify-center text-white shadow">
+            <div className="absolute -bottom-0.5 -left-0.5 w-7 h-7 rounded-full bg-emerald-600 border-2 border-[#0A1118] flex items-center justify-center text-white shadow">
               <Camera size={13} />
             </div>
             <input type="file" accept="image/*" className="hidden" onChange={handleAvatarChange} />
           </label>
           <div className="min-w-0 flex-1 space-y-1">
-            <h2 className="font-extrabold text-lg text-white flex items-center gap-1.5">
+            <h2 className="font-extrabold text-lg text-white liquid-glass-title flex items-center gap-1.5">
               <span className="truncate">{displayName}</span>
               <VerifiedNameBadge
                 isVerified={isAccountVerified}
@@ -274,7 +279,7 @@ export default function ProfileTab({
               />
             </h2>
             {getUsernameHandle(profile) && (
-              <p className="text-xs text-[#00E5FF] font-semibold">
+              <p className="text-xs liquid-glass-accent font-semibold">
                 {getUsernameHandle(profile)}
               </p>
             )}
@@ -391,14 +396,14 @@ export default function ProfileTab({
       </form>
 
       {/* Settings List */}
-      <div className="rounded-3xl border border-white/10 divide-y divide-white/10 bg-[#12121A]/90 backdrop-blur-xl text-sm overflow-hidden">
+      <div className="liquid-glass-card divide-y divide-white/10 text-sm overflow-hidden">
         {/* Appearance Mode Switcher */}
         <div className="p-4 space-y-2.5">
           <div className="flex items-center gap-3">
-            <Sparkles size={18} className="text-[#00E5FF]" />
+            <Sparkles size={18} className="text-emerald-400" />
             <div>
-              <p className="font-bold">Appearance Mode</p>
-              <p className="text-[11px] text-zinc-400">
+              <p className="font-bold liquid-glass-title">Appearance Mode</p>
+              <p className="text-[11px] text-zinc-400 liquid-glass-meta">
                 Choose Glassy Dark, Light Glassy, Dark, Light, or System
               </p>
             </div>
@@ -421,8 +426,8 @@ export default function ProfileTab({
                   onClick={() => setThemeMode(id)}
                   className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition whitespace-nowrap ${
                     active
-                      ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] border-transparent text-white shadow-md shadow-[#7C3AED]/25'
-                      : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08]'
+                      ? 'bg-gradient-to-b from-emerald-500 to-emerald-700 border-white/25 text-white shadow-md shadow-emerald-500/25'
+                      : 'border-white/15 bg-white/[0.05] text-zinc-200 hover:bg-white/[0.1]'
                   }`}
                 >
                   <Icon size={13} />
@@ -699,6 +704,7 @@ export default function ProfileTab({
           }}
         />
       )}
+      </div>
     </div>
   );
 }

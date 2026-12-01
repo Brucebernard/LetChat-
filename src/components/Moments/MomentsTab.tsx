@@ -12,7 +12,6 @@ import {
   Pause,
   Play,
   Film,
-  Send,
   X,
   Copy,
   Users,
@@ -38,9 +37,11 @@ import {
 } from 'lucide-react';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
+import { useTheme } from '../../context/ThemeContext';
 import { useToast } from '../../context/ToastContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useUserProfile } from '../../context/UserProfileContext';
+import LeafSendIcon from '../Common/LeafSendIcon';
 import { useViewportVideoFeed } from '../../hooks/useViewportVideoFeed';
 import { loadFriendshipsAndRequests, normalizeProfileRecord } from '../../utils/friendService';
 import { copyToClipboard, fastSaveMedia, formatDuration } from '../../utils/mediaUtils';
@@ -154,6 +155,7 @@ function formatVisibilityLabel(vis?: string): string {
 
 export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }: MomentsTabProps) {
   const { profile } = useAuth();
+  const { theme } = useTheme();
   const { showToast } = useToast();
   const { openKeyboard } = useFlowKeyboard();
   const { openUserProfile } = useUserProfile();
@@ -1078,7 +1080,9 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
 
   return (
     <div
-      className="relative h-full w-full flex flex-col bg-[#09090D] text-white overflow-hidden"
+      className={`relative h-full w-full flex flex-col text-white overflow-hidden ${
+        theme === 'light' ? 'liquid-glass-backdrop-light' : 'liquid-glass-backdrop-dark'
+      }`}
       onPointerDown={unlockAudioIfNeeded}
     >
       <audio
@@ -1098,17 +1102,17 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
         }}
       />
 
-      {/* Sticky Chronicles Top Bar */}
-      <header className="min-h-[56px] px-3 sm:px-4 border-b border-white/10 bg-[#0D0D14]/95 backdrop-blur-xl flex items-center justify-between gap-2 shrink-0 z-30">
+      {/* Sticky Chronicles Top Bar — Floating Glass Capsule */}
+      <header className="letchat-glass-capsule mx-2.5 mt-2 mb-1 min-h-[52px] px-3 sm:px-4 flex items-center justify-between gap-2 shrink-0 z-30">
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={() => onBack?.()}
-            className="w-11 h-11 rounded-2xl bg-white/[0.06] border border-white/10 flex items-center justify-center text-white hover:bg-white/10 active:scale-95 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] shrink-0"
+            className="w-9 h-9 rounded-full liquid-glass-control flex items-center justify-center text-white hover:brightness-110 active:scale-95 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 shrink-0"
             aria-label="Back to main app"
             title="Back"
           >
-            <ArrowLeft size={19} />
+            <ArrowLeft size={18} />
           </button>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
@@ -1119,9 +1123,9 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
                     ? 'Search Chronicles'
                     : 'Chronicles'}
               </h1>
-              <span className="text-[11px] font-bold text-zinc-400">· 18+</span>
+              <span className="text-[11px] font-bold text-emerald-400">· 18+</span>
             </div>
-            <p className="text-[11px] text-zinc-400 truncate hidden sm:block">
+            <p className="text-[11px] text-zinc-300/80 truncate hidden sm:block">
               Photos, original videos &amp; conversations with your circle
             </p>
           </div>
@@ -1131,19 +1135,19 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
           <button
             type="button"
             onClick={() => setShowPrivacy(true)}
-            className="min-h-[44px] px-3 rounded-2xl bg-white/[0.05] hover:bg-white/10 border border-white/10 text-xs font-bold text-zinc-200 flex items-center gap-1.5 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+            className="min-h-[38px] px-3 rounded-full liquid-glass-control text-xs font-bold text-zinc-100 flex items-center gap-1.5 hover:brightness-110 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
             aria-label="Privacy Policy and 18+ Safety"
             title="Privacy Policy & 18+ Safety"
           >
-            <ShieldCheck size={16} className="text-[#00E5FF]" />
+            <ShieldCheck size={15} className="text-emerald-400" />
             <span className="hidden xs:inline">Privacy</span>
           </button>
           <button
             type="button"
             onClick={() => handleOpenCreateModal(null, null, 'upload')}
-            className="min-h-[44px] px-3.5 rounded-2xl bg-gradient-to-r from-[#FEF08A] via-[#F59E0B] to-[#D97706] text-[#1C1003] font-extrabold text-xs flex items-center gap-1.5 shadow-lg shadow-amber-500/20 hover:brightness-105 active:scale-95 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FDE047]"
+            className="min-h-[38px] px-3.5 rounded-full bg-gradient-to-b from-emerald-500 to-emerald-700 border border-white/25 text-white font-extrabold text-xs flex items-center gap-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_6px_16px_-4px_rgba(16,185,129,0.5)] hover:brightness-110 active:scale-95 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
           >
-            <Plus size={16} strokeWidth={2.75} />
+            <Plus size={15} strokeWidth={2.75} />
             <span>Post</span>
           </button>
         </div>
@@ -1154,29 +1158,29 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
         {subTab === 'forYou' && (
           <div
             ref={setFeedContainerEl}
-            className="h-full w-full overflow-y-auto overscroll-y-contain bg-[#09090D]"
+            className="h-full w-full overflow-y-auto overscroll-y-contain bg-transparent"
           >
-            <div className="max-w-2xl mx-auto px-3 sm:px-4 py-4 space-y-5 pb-10">
+            <div className="max-w-2xl mx-auto px-3 sm:px-4 py-3 space-y-4 pb-10">
               {/* Quick Share Bar: Photos (up to 9) or Video / Camera */}
               <section
                 aria-label="Quick share composer"
-                className="rounded-3xl border border-white/10 bg-gradient-to-br from-[#161326] via-[#101018] to-[#0B1720] overflow-hidden shadow-xl"
+                className="liquid-glass-card overflow-hidden"
               >
-                <div className="p-3 sm:p-4 bg-[#0D0D14]/70 flex flex-wrap items-center gap-2.5">
+                <div className="p-3 sm:p-4 flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
                     onClick={() => handleOpenCreateModal(null, null, 'upload')}
-                    className="flex-1 min-w-[140px] min-h-[44px] px-3.5 rounded-2xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-left text-xs font-semibold text-zinc-300 flex items-center gap-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                    className="flex-1 min-w-[140px] min-h-[44px] px-3.5 rounded-2xl bg-white/[0.06] hover:bg-white/[0.11] border border-white/15 text-left text-xs font-semibold text-white liquid-glass-title flex items-center gap-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                   >
-                    <ImageIcon size={17} className="text-[#00E5FF] shrink-0" />
+                    <ImageIcon size={17} className="text-emerald-400 shrink-0" />
                     <span>Share Photos (up to 9)</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => handleOpenCreateModal(null, null, 'camera')}
-                    className="flex-1 min-w-[140px] min-h-[44px] px-3.5 rounded-2xl bg-gradient-to-r from-[#7C3AED]/25 to-[#00E5FF]/20 hover:from-[#7C3AED]/35 hover:to-[#00E5FF]/30 border border-[#00E5FF]/30 text-xs font-bold text-white flex items-center justify-center gap-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                    className="flex-1 min-w-[140px] min-h-[44px] px-3.5 rounded-2xl bg-gradient-to-b from-emerald-500/25 to-emerald-800/35 hover:from-emerald-500/35 hover:to-emerald-800/45 border border-emerald-400/40 text-xs font-bold text-white flex items-center justify-center gap-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                   >
-                    <Video size={17} className="text-[#00E5FF] shrink-0" />
+                    <Video size={17} className="text-emerald-400 shrink-0" />
                     <span>Record / Upload Video</span>
                   </button>
                 </div>
@@ -1188,7 +1192,7 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
                   {[1, 2, 3].map((n) => (
                     <div
                       key={n}
-                      className="rounded-3xl bg-[#12121A] border border-white/10 p-4 space-y-3 animate-pulse"
+                      className="liquid-glass-card p-4 space-y-3 animate-pulse"
                     >
                       <div className="flex items-center gap-3">
                         <div className="w-11 h-11 rounded-2xl bg-white/10" />
@@ -1202,8 +1206,8 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
                   ))}
                 </div>
               ) : visibleMoments.length === 0 ? (
-                <div className="rounded-3xl border border-white/10 bg-[#12121A] p-8 text-center space-y-4">
-                  <div className="w-16 h-16 mx-auto rounded-3xl bg-gradient-to-br from-[#7C3AED]/25 to-[#00E5FF]/20 border border-white/10 flex items-center justify-center text-[#00E5FF]">
+                <div className="liquid-glass-card p-8 text-center space-y-4">
+                  <div className="w-16 h-16 mx-auto rounded-3xl bg-gradient-to-br from-emerald-500/25 to-teal-500/20 border border-emerald-400/30 flex items-center justify-center text-emerald-400">
                     <Compass size={28} />
                   </div>
                   <div className="space-y-1.5">
@@ -1275,7 +1279,7 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
                         cardRefs.current[m.id] = el;
                         if (isVideo) registerItemRef(m.id)(el);
                       }}
-                      className="rounded-3xl border border-white/10 bg-[#12121A] p-4 sm:p-5 space-y-3.5 shadow-lg"
+                      className="liquid-glass-card p-4 sm:p-5 space-y-3.5"
                     >
                       {/* Card Header: Avatar + Name + Unboxed Metadata + Safety/Follow Actions */}
                       <div className="flex items-start justify-between gap-2.5">
@@ -1287,7 +1291,7 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
                                 ? onOpenProfile?.()
                                 : openUserProfile(authorProfile || { id: m.user_id }, 'moments')
                             }
-                            className="shrink-0 rounded-2xl min-w-[44px] min-h-[44px] flex items-center justify-center hover:opacity-90 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                            className="shrink-0 rounded-2xl min-w-[44px] min-h-[44px] flex items-center justify-center hover:opacity-90 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                             aria-label={`View ${creatorName} profile`}
                           >
                             <ProfileAvatar
@@ -1295,7 +1299,7 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
                               fallbackName={creatorName}
                               sizeClass="w-11 h-11 text-sm"
                               roundedClass="rounded-2xl"
-                              ringClass="ring-1 ring-white/15"
+                              ringClass="letchat-avatar-emerald-ring"
                               badgeSize={13}
                             />
                           </button>
@@ -1671,11 +1675,13 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
                                   e.preventDefault();
                                   submitMomentComment(inlineInputVal, undefined, undefined, m);
                                 }}
-                                className="flex items-center gap-1.5"
+                                className="letchat-input-pill px-2 py-1 flex items-center gap-1.5"
                               >
                                 <WeChatHoldToRecordButton
                                   compact
-                                  iconColor="#00E5FF"
+                                  activeBg="#059669"
+                                  activeText="#FFFFFF"
+                                  iconColor="#34D399"
                                   onSendVoice={(file, durSec) =>
                                     handleVoiceCommentSend(file, durSec, m)
                                   }
@@ -1685,7 +1691,7 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
                                   onClick={() =>
                                     setInlineStickerMomentId((prev) => (prev === m.id ? null : m.id))
                                   }
-                                  className="w-10 h-10 rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center text-[#00E5FF] shrink-0"
+                                  className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-emerald-400 shrink-0 transition"
                                   aria-label="Sticker"
                                 >
                                   <Sticker size={16} />
@@ -1700,7 +1706,7 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
                                     }))
                                   }
                                   placeholder="Write a comment..."
-                                  className="flex-1 min-w-0 px-3 min-h-[42px] rounded-xl bg-white/[0.06] border border-white/10 text-xs text-white placeholder:text-zinc-500 outline-none focus:border-[#00E5FF]"
+                                  className="flex-1 min-w-0 px-2.5 min-h-[34px] rounded-full bg-white/[0.06] border border-white/10 text-xs liquid-glass-input outline-none focus:border-emerald-400/70"
                                 />
                                 <button
                                   type="button"
@@ -1721,19 +1727,19 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
                                         submitMomentComment(finalText, undefined, undefined, m),
                                     })
                                   }
-                                  className="w-10 h-10 rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center text-zinc-300 shrink-0"
+                                  className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-300 shrink-0 transition"
                                   title="FLOW Keyboard"
                                   aria-label="FLOW Keyboard"
                                 >
-                                  <Keyboard size={16} />
+                                  <Keyboard size={15} />
                                 </button>
                                 <button
                                   type="submit"
                                   disabled={!inlineInputVal.trim()}
-                                  className="w-10 h-10 rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white flex items-center justify-center disabled:opacity-45 shrink-0"
+                                  className="letchat-leaf-send w-9 h-9 text-white flex items-center justify-center disabled:opacity-45 shrink-0 transition active:scale-95"
                                   aria-label="Post comment"
                                 >
-                                  <Send size={15} />
+                                  <LeafSendIcon size={15} />
                                 </button>
                               </form>
 
@@ -1900,17 +1906,17 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
         {subTab === 'news' && <NewsMomentsView />}
       </div>
 
-      {/* Chronicles Bottom Navigation Bar: Chronicles | Search | Gold + | News | My Posts */}
-      <nav className="h-16 shrink-0 border-t border-white/10 bg-[#0A0A0A]/95 grid grid-cols-5 items-center px-1 z-30">
+      {/* Chronicles Bottom Navigation Bar: Chronicles | Search | + | News | Profile */}
+      <nav className="h-16 shrink-0 border-t border-white/15 liquid-glass-bar grid grid-cols-5 items-center px-1 z-30">
         <button
           type="button"
           onClick={() => setSubTab('forYou')}
           className={`flex flex-col items-center justify-center gap-1 min-h-[44px] text-[10px] sm:text-[11px] font-bold whitespace-nowrap transition relative ${
-            subTab === 'forYou' ? 'text-[#00E5FF]' : 'text-zinc-400 hover:text-white'
+            subTab === 'forYou' ? 'text-emerald-400' : 'text-zinc-400 hover:text-white'
           }`}
         >
           {subTab === 'forYou' && (
-            <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF]" />
+            <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-emerald-400 to-teal-300 shadow-[0_0_8px_rgba(16,185,129,0.75)]" />
           )}
           <Compass size={19} strokeWidth={subTab === 'forYou' ? 2.4 : 1.8} />
           <span>Chronicles</span>
@@ -1920,11 +1926,11 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
           type="button"
           onClick={() => setSubTab('search')}
           className={`flex flex-col items-center justify-center gap-1 min-h-[44px] text-[10px] sm:text-[11px] font-bold whitespace-nowrap transition relative ${
-            subTab === 'search' ? 'text-[#00E5FF]' : 'text-zinc-400 hover:text-white'
+            subTab === 'search' ? 'text-emerald-400' : 'text-zinc-400 hover:text-white'
           }`}
         >
           {subTab === 'search' && (
-            <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF]" />
+            <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-emerald-400 to-teal-300 shadow-[0_0_8px_rgba(16,185,129,0.75)]" />
           )}
           <Search size={19} strokeWidth={subTab === 'search' ? 2.4 : 1.8} />
           <span>Search</span>
@@ -1934,7 +1940,7 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
           <button
             type="button"
             onClick={() => handleOpenCreateModal(null, null, 'camera')}
-            className="w-12 h-11 rounded-2xl bg-gradient-to-br from-[#FEF08A] via-[#F59E0B] to-[#B45309] text-[#1C1003] flex items-center justify-center ring-2 ring-[#FDE047]/65 shadow-[0_0_18px_rgba(245,158,11,0.5)] hover:brightness-105 active:scale-95 transition"
+            className="letchat-leaf-send w-12 h-10 text-white flex items-center justify-center hover:brightness-110 active:scale-95 transition"
             aria-label="Create Chronicle"
             title="Create Chronicle (Photos & Video)"
           >
@@ -1946,11 +1952,11 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
           type="button"
           onClick={() => setSubTab('news')}
           className={`flex flex-col items-center justify-center gap-1 min-h-[44px] text-[10px] sm:text-[11px] font-bold whitespace-nowrap transition relative ${
-            subTab === 'news' ? 'text-[#00E5FF]' : 'text-zinc-400 hover:text-white'
+            subTab === 'news' ? 'text-emerald-400' : 'text-zinc-400 hover:text-white'
           }`}
         >
           {subTab === 'news' && (
-            <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF]" />
+            <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-emerald-400 to-teal-300 shadow-[0_0_8px_rgba(16,185,129,0.75)]" />
           )}
           <Newspaper size={19} strokeWidth={subTab === 'news' ? 2.4 : 1.8} />
           <span>News</span>

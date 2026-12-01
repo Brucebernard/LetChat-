@@ -480,10 +480,11 @@ export default function ChatsTab({
             fallbackName={item.title}
             sizeClass="w-12 h-12 text-sm"
             roundedClass="rounded-[18px]"
+            ringClass="letchat-avatar-emerald-ring"
             badgeSize={14}
           />
           {item.isOnline && !isBlocked && (
-            <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-[#00E5FF] border-2 border-white/40 shadow-[0_0_8px_rgba(0,229,255,0.7)]" />
+            <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 border-2 border-[#0A1118] shadow-[0_0_8px_rgba(16,185,129,0.8)]" />
           )}
         </button>
 
@@ -625,7 +626,7 @@ export default function ChatsTab({
             setFriendsModalView(incomingReqCount > 0 ? 'requests' : 'friends');
             setFriendsModalOpen(true);
           }}
-          className="relative min-h-[44px] px-3.5 flex items-center justify-center gap-1.5 rounded-[18px] bg-gradient-to-b from-[#8B5CF6]/90 to-[#6D28D9]/95 border border-white/25 shadow-[inset_0_1px_0_rgba(255,255,255,0.42),0_8px_20px_-6px_rgba(124,58,237,0.55)] backdrop-blur-xl text-white text-xs font-bold hover:brightness-110 transition"
+          className="relative min-h-[44px] px-3.5 flex items-center justify-center gap-1.5 rounded-[18px] bg-gradient-to-b from-emerald-500/85 to-emerald-700/90 border border-white/25 shadow-[inset_0_1px_0_rgba(255,255,255,0.42),0_8px_20px_-6px_rgba(16,185,129,0.48)] backdrop-blur-[10px] text-white text-xs font-bold hover:brightness-110 transition"
           title="Friends & Requests"
         >
           <UserPlus size={16} />
