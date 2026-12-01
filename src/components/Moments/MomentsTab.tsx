@@ -11,8 +11,6 @@ import {
   Disc3,
   Pause,
   Play,
-  Volume2,
-  VolumeX,
   Film,
   Send,
   X,
@@ -30,8 +28,13 @@ import {
   Newspaper,
   Search,
   User,
-  ChevronDown,
-  ChevronUp,
+  Ban,
+  ShieldCheck,
+  Image as ImageIcon,
+  Video,
+  ChevronLeft,
+  ChevronRight,
+  Compass,
 } from 'lucide-react';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
@@ -42,6 +45,7 @@ import { useViewportVideoFeed } from '../../hooks/useViewportVideoFeed';
 import { loadFriendshipsAndRequests, normalizeProfileRecord } from '../../utils/friendService';
 import { copyToClipboard, fastSaveMedia, formatDuration } from '../../utils/mediaUtils';
 import {
+  extractChronicleImages,
   getCachedMoments,
   getCachedProfile,
   getDisplayName,
@@ -52,9 +56,10 @@ import {
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
 import { WeChatHoldToRecordButton, VoiceNotePlayer } from '../Voice/WeChatVoiceBar';
 import { getDmChatId, insertCompatibleMessage } from '../../utils/chatMessageCodec';
-import { getChatPrefs, togglePinAccount } from '../../utils/chatPrefsStorage';
+import { getChatPrefs, toggleBlockUser, togglePinAccount } from '../../utils/chatPrefsStorage';
 import StickerPicker from '../Stickers/StickerPicker';
 import ReportModal from '../Modals/ReportModal';
+import PrivacyPolicyModal from '../Modals/PrivacyPolicyModal';
 import SearchMomentsView from './SearchMomentsView';
 import NewsMomentsView from './NewsMomentsView';
 import MyMomentsView, { CreateMomentModal } from './MyMomentsView';
@@ -79,7 +84,7 @@ import {
   ReportTarget,
 } from '../../types';
 
-type MomentsSubTab = 'forYou' | 'search' | 'news';
+type ChroniclesSubTab = 'forYou' | 'search' | 'news';
 
 interface MomentsTabProps {
   onBack?: () => void;
@@ -92,10 +97,58 @@ interface HeartBurst {
   y: number;
 }
 
+interface LightboxState {
+  images: string[];
+  index: number;
+  caption?: string;
+  creatorHandle?: string;
+}
+
+const TEST_VIDEO_URL_PATTERN =
+  /(commondatastorage\.googleapis\.com|w3schools\.com\/html\/mov_bbb|mixkit\.co\/|BigBuckBunny|ForBigger|elephantsdream|sample-videos|test-videos|samplelib\.com)/i;
+const TEST_CAPTION_PATTERN = /^(test\s*video|sample\s*video|demo\s*video|test\s*moment)$/i;
+const LEGACY_TEST_CUTOFF_ISO = '2026-12-01T10:35:00.000Z';
+const PURGE_FLAG_KEY = 'letchat_chronicles_purged_tests_v1';
+
+function isLegacyOrTestVideoRow(m: MomentItem): boolean {
+  const vid = (m.video_url || '').trim();
+  if (!vid) return false;
+  if (TEST_VIDEO_URL_PATTERN.test(vid)) return true;
+  const text = (m.caption || m.text || '').trim();
+  if (text && TEST_CAPTION_PATTERN.test(text)) return true;
+  if (m.created_at) {
+    const t = new Date(m.created_at).getTime();
+    const cutoff = new Date(LEGACY_TEST_CUTOFF_ISO).getTime();
+    if (!Number.isNaN(t) && t < cutoff) return true;
+  }
+  return false;
+}
+
 function formatCompactCount(num = 0): string {
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
   if (num >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
   return String(num);
+}
+
+function formatChronicleTime(iso?: string): string {
+  if (!iso) return 'Just now';
+  const ms = new Date(iso).getTime();
+  if (Number.isNaN(ms)) return 'Just now';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return 'Just now';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  if (days < 7) return `${days}d ago`;
+  return new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+function formatVisibilityLabel(vis?: string): string {
+  if (vis === 'friends') return 'Friends';
+  if (vis === 'only_me') return 'Only me';
+  return 'Everyone';
 }
 
 export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabProps) {
@@ -104,10 +157,14 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   const { openKeyboard } = useFlowKeyboard();
   const { openUserProfile } = useUserProfile();
 
-  const [subTab, setSubTab] = useState<MomentsSubTab>('forYou');
+  const [subTab, setSubTab] = useState<ChroniclesSubTab>('forYou');
   const [searchSeed, setSearchSeed] = useState('');
-  const [moments, setMoments] = useState<MomentItem[]>(() => getCachedMoments() || []);
-  const [loading, setLoading] = useState(() => !(getCachedMoments()?.length));
+  const [moments, setMoments] = useState<MomentItem[]>(() =>
+    (getCachedMoments() || []).filter((m) => !isLegacyOrTestVideoRow(m))
+  );
+  const [loading, setLoading] = useState(
+    () => !(getCachedMoments() || []).some((m) => !isLegacyOrTestVideoRow(m))
+  );
 
   const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
   const [savedIds, setSavedIds] = useState<Set<string>>(new Set());
@@ -117,11 +174,14 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   const [pinnedAccountIds, setPinnedAccountIds] = useState<string[]>(() =>
     getChatPrefs(profile?.id).pinnedAccountIds
   );
+  const [blockedUserIds, setBlockedUserIds] = useState<string[]>(() =>
+    getChatPrefs(profile?.id).blockedUserIds
+  );
 
-  // Fullscreen modals / subviews
+  // Modals / subviews
   const [showMyMoments, setShowMyMoments] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [createInitialMode, setCreateInitialMode] = useState<'camera' | 'upload'>('camera');
+  const [createInitialMode, setCreateInitialMode] = useState<'camera' | 'upload'>('upload');
   const [editingDraft, setEditingDraft] = useState<MomentDraft | null>(null);
   const [createInitialSound, setCreateInitialSound] = useState<MusicTrack | null>(null);
   const [soundSheetMoment, setSoundSheetMoment] = useState<MomentItem | null>(null);
@@ -130,8 +190,12 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   const soundSheetAudioRef = useRef<HTMLAudioElement | null>(null);
   const feedAudioRef = useRef<HTMLAudioElement | null>(null);
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
+  const [showPrivacy, setShowPrivacy] = useState(false);
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingPostId, setDeletingPostId] = useState<string | null>(null);
 
-  // Inline Dedicated Post Comments (under video, never docked at bottom)
+  // Inline Dedicated Post Comments inside each Chronicle card
   const [commentsByMomentId, setCommentsByMomentId] = useState<Record<string, MomentComment[]>>({});
   const [commentsLoadingIds, setCommentsLoadingIds] = useState<Record<string, boolean>>({});
   const [expandedCommentMomentId, setExpandedCommentMomentId] = useState<string | null>(null);
@@ -145,24 +209,65 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   const [shareGroups, setShareGroups] = useState<GroupItem[]>([]);
   const [sendingShareTo, setSendingShareTo] = useState<string | null>(null);
 
-  // TikTok feed playback & tap gestures (open unmuted by default like TikTok)
+  // Playback state: unmuted by default, zero mute UI overlays; silent internal gesture unlock if browser policy requires
   const [feedContainerEl, setFeedContainerEl] = useState<HTMLDivElement | null>(null);
-  const [currentSlideIndex, setCurrentSlideIndex] = useState<number>(0);
-  const [muted, setMuted] = useState<boolean>(false);
-  const [needsTapForAudio, setNeedsTapForAudio] = useState<boolean>(false);
+  const [autoplayMuted, setAutoplayMuted] = useState<boolean>(false);
   const [failedAudioIds, setFailedAudioIds] = useState<Record<string, boolean>>({});
   const [heartBursts, setHeartBursts] = useState<Record<string, HeartBurst[]>>({});
 
   const tapTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const lastTapTimeRef = useRef<Record<string, number>>({});
-  const slideRefs = useRef<Record<string, HTMLElement | null>>({});
+  const cardRefs = useRef<Record<string, HTMLElement | null>>({});
   const viewedIdsRef = useRef<Set<string>>(new Set());
   const momentsRef = useRef<MomentItem[]>(moments);
   momentsRef.current = moments;
 
+  const purgeLegacyTestVideos = useCallback(async () => {
+    if (!profile?.id) return;
+    try {
+      if (localStorage.getItem(PURGE_FLAG_KEY) === 'done') return;
+    } catch {
+      // continue if localStorage unavailable
+    }
+
+    try {
+      const { data: videoRows } = await supabase
+        .from('moments')
+        .select('id, video_url, caption, text, created_at')
+        .not('video_url', 'is', null)
+        .limit(250);
+
+      const toDelete = ((videoRows || []) as MomentItem[]).filter((r) =>
+        isLegacyOrTestVideoRow(r)
+      );
+
+      if (toDelete.length > 0) {
+        const ids = toDelete.map((r) => r.id);
+        await supabase.from('original_sounds').delete().in('moment_id', ids);
+        await supabase.from('moments').delete().in('id', ids);
+        try {
+          localStorage.removeItem('letchat_flow_cache_v1_chronicles_feed_v2');
+          localStorage.removeItem('letchat_flow_cache_v1_moments_feed_v1');
+        } catch {
+          // ignore cache remove failure
+        }
+      }
+
+      try {
+        localStorage.setItem(PURGE_FLAG_KEY, 'done');
+      } catch {
+        // ignore storage write failure
+      }
+    } catch {
+      // Non-fatal: client-side filter below still hides any legacy/test video rows
+    }
+  }, [profile?.id]);
+
   const loadAllMomentsData = useCallback(async () => {
     if (!profile?.id) return;
     try {
+      await purgeLegacyTestVideos();
+
       const [momentsRes, likesRes, savesRes, followsRes, countsMap, friendRes] =
         await Promise.all([
           supabase
@@ -193,7 +298,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
       }
 
       if (resolvedMomentsRows) {
-        const rawList = resolvedMomentsRows;
+        const rawList = resolvedMomentsRows.filter((row) => !isLegacyOrTestVideoRow(row));
         const missingIds = new Set<string>();
         const preNormalized = rawList.map((row) => {
           let author: Profile | undefined;
@@ -239,14 +344,13 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
             }
           }
         }
-        // Oldest at top -> newly posted at the bottom (TikTok scroll-down order)
-        const ordered = [...preNormalized].reverse();
+
         setCachedProfiles(
-          ordered.map((m) => m.author).filter((a): a is Profile => Boolean(a))
+          preNormalized.map((m) => m.author).filter((a): a is Profile => Boolean(a))
         );
 
-        setMoments(ordered);
-        setCachedMoments(ordered);
+        setMoments(preNormalized);
+        setCachedMoments(preNormalized);
       }
       if (likesRes.data) {
         setLikedIds(
@@ -275,15 +379,17 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     } finally {
       setLoading(false);
     }
-  }, [profile]);
+  }, [profile, purgeLegacyTestVideos]);
 
   useEffect(() => {
     loadAllMomentsData();
   }, [loadAllMomentsData]);
 
   useEffect(() => {
-    onDetailViewChange?.(showMyMoments || showCreateModal || Boolean(reportTarget));
-  }, [showMyMoments, showCreateModal, reportTarget, onDetailViewChange]);
+    onDetailViewChange?.(
+      showMyMoments || showCreateModal || Boolean(reportTarget) || showPrivacy || Boolean(lightbox)
+    );
+  }, [showMyMoments, showCreateModal, reportTarget, showPrivacy, lightbox, onDetailViewChange]);
 
   useEffect(() => {
     const onFollowChanged = (evt: Event) => {
@@ -301,15 +407,17 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   }, []);
 
   useEffect(() => {
-    setPinnedAccountIds(getChatPrefs(profile?.id).pinnedAccountIds);
-    const onPrefsChanged = () => {
-      setPinnedAccountIds(getChatPrefs(profile?.id).pinnedAccountIds);
+    const syncPrefs = () => {
+      const prefs = getChatPrefs(profile?.id);
+      setPinnedAccountIds(prefs.pinnedAccountIds);
+      setBlockedUserIds(prefs.blockedUserIds);
     };
-    window.addEventListener('flow:chat-prefs-changed', onPrefsChanged);
-    return () => window.removeEventListener('flow:chat-prefs-changed', onPrefsChanged);
+    syncPrefs();
+    window.addEventListener('flow:chat-prefs-changed', syncPrefs);
+    return () => window.removeEventListener('flow:chat-prefs-changed', syncPrefs);
   }, [profile?.id]);
 
-  // Realtime updates for Moments & Comments (debounced, INSERT/DELETE only to avoid refetching on view/like updates)
+  // Realtime updates for Chronicles & Comments
   useEffect(() => {
     if (!profile?.id) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -334,7 +442,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
       }
     };
     const sub = supabase
-      .channel(`moments-realtime-${profile.id}`)
+      .channel(`chronicles-realtime-${profile.id}`)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'moments' }, scheduleReload)
       .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'moments' }, scheduleReload)
       .on(
@@ -364,10 +472,13 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     };
   }, [profile?.id, loadAllMomentsData]);
 
-  // Filter Moments by visibility ('everyone' | 'friends' | 'only_me'), keep oldest->newest bottom order
+  // WeChat-style Chronicles Timeline: newest-first (with pinned creators prioritized), excluding blocked users & test clips
   const visibleMoments = useMemo(() => {
     if (!profile?.id) return [];
+    const blockedSet = new Set(blockedUserIds);
     const filtered = moments.filter((m) => {
+      if (isLegacyOrTestVideoRow(m)) return false;
+      if (m.user_id !== profile.id && blockedSet.has(m.user_id)) return false;
       const vis = m.visibility || 'everyone';
       if (m.user_id === profile.id) return true;
       if (vis === 'only_me') return false;
@@ -382,13 +493,13 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
       if (bPin !== -1 && aPin === -1) return 1;
       const aTime = a.created_at ? new Date(a.created_at).getTime() : 0;
       const bTime = b.created_at ? new Date(b.created_at).getTime() : 0;
-      return aTime - bTime;
+      return bTime - aTime;
     });
-  }, [moments, profile?.id, acceptedFriendIds, pinnedAccountIds]);
+  }, [moments, profile?.id, acceptedFriendIds, pinnedAccountIds, blockedUserIds]);
 
   const myMoments = useMemo(() => {
     if (!profile?.id) return [];
-    return moments.filter((m) => m.user_id === profile.id);
+    return moments.filter((m) => m.user_id === profile.id && !isLegacyOrTestVideoRow(m));
   }, [moments, profile?.id]);
 
   const videoMomentIds = useMemo(
@@ -402,7 +513,9 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     showCreateModal ||
     Boolean(soundSheetMoment) ||
     Boolean(shareMoment) ||
-    Boolean(reportTarget);
+    Boolean(reportTarget) ||
+    showPrivacy ||
+    Boolean(lightbox);
 
   useEffect(() => {
     return () => {
@@ -426,63 +539,26 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   } = useViewportVideoFeed({
     videoIds: videoMomentIds,
     root: feedContainerEl,
-    minRatio: 0.6,
+    minRatio: 0.55,
     disabled: feedDisabled,
-    muted,
+    muted: autoplayMuted,
     onFallbackMute: () => {
-      setMuted(true);
-      setNeedsTapForAudio(true);
+      setAutoplayMuted(true);
     },
-    feedKey: 'moments-for-you',
+    feedKey: 'chronicles-feed',
   });
 
-  // Track true active slide index directly from scroll position so video elements never snap back to 0 when swiping past photo/text slides
-  useEffect(() => {
-    if (!feedContainerEl || subTab !== 'forYou') return;
-    let rafId: number | null = null;
+  // Unlock browser audio gesture requirement seamlessly on first tap anywhere in Chronicles
+  const unlockAudioIfNeeded = useCallback(() => {
+    if (!autoplayMuted) return;
+    setAutoplayMuted(false);
+  }, [autoplayMuted]);
 
-    const updateSlideFromScroll = () => {
-      const h = Math.max(feedContainerEl.clientHeight, 1);
-      const nextIdx = Math.max(
-        0,
-        Math.min(visibleMoments.length - 1, Math.round(feedContainerEl.scrollTop / h))
-      );
-      setCurrentSlideIndex((prev) => {
-        if (prev !== nextIdx) {
-          stopTrack();
-        }
-        return nextIdx;
-      });
-    };
+  const activeVideoMoment = useMemo(
+    () => (activeVideoId ? visibleMoments.find((m) => m.id === activeVideoId) || null : null),
+    [activeVideoId, visibleMoments]
+  );
 
-    const onScroll = () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        rafId = null;
-        updateSlideFromScroll();
-      });
-    };
-
-    updateSlideFromScroll();
-    feedContainerEl.addEventListener('scroll', onScroll, { passive: true });
-    feedContainerEl.addEventListener('scrollend', updateSlideFromScroll, { passive: true });
-    return () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      feedContainerEl.removeEventListener('scroll', onScroll);
-      feedContainerEl.removeEventListener('scrollend', updateSlideFromScroll);
-    };
-  }, [feedContainerEl, subTab, visibleMoments.length]);
-
-  const activeSlideIndex = useMemo(() => {
-    if (!visibleMoments.length) return 0;
-    if (activeVideoId) {
-      const idx = visibleMoments.findIndex((m) => m.id === activeVideoId);
-      if (idx >= 0) return idx;
-    }
-    return Math.max(0, Math.min(visibleMoments.length - 1, currentSlideIndex));
-  }, [activeVideoId, currentSlideIndex, visibleMoments]);
-
-  const activeSlideMoment = visibleMoments[activeSlideIndex] || null;
   const hasSeparateAudioUrl = useCallback(
     (m: MomentItem | null | undefined) => {
       if (!m?.audio_url || failedAudioIds[m.id]) return false;
@@ -497,16 +573,16 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   );
 
   const activeAddedAudio = useMemo(() => {
-    if (!hasSeparateAudioUrl(activeSlideMoment) || !activeSlideMoment?.audio_url) return null;
-    const parsed = parseAudioTrimBounds(activeSlideMoment.audio_url);
-    return parsed.baseUrl ? { momentId: activeSlideMoment.id, ...parsed } : null;
-  }, [activeSlideMoment, hasSeparateAudioUrl]);
+    if (!hasSeparateAudioUrl(activeVideoMoment) || !activeVideoMoment?.audio_url) return null;
+    const parsed = parseAudioTrimBounds(activeVideoMoment.audio_url);
+    return parsed.baseUrl ? { momentId: activeVideoMoment.id, ...parsed } : null;
+  }, [activeVideoMoment, hasSeparateAudioUrl]);
 
   useEffect(() => {
     const audio = feedAudioRef.current;
     if (!audio) return;
     const isSlidePaused = activeAddedAudio ? Boolean(pausedMap[activeAddedAudio.momentId]) : true;
-    const shouldPlay = Boolean(activeAddedAudio && !feedDisabled && !muted && !isSlidePaused);
+    const shouldPlay = Boolean(activeAddedAudio && !feedDisabled && !autoplayMuted && !isSlidePaused);
     if (!shouldPlay || !activeAddedAudio) {
       if (!audio.paused) audio.pause();
       return;
@@ -526,18 +602,17 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     audio.play().catch((err: unknown) => {
       const errName = (err as { name?: string } | null)?.name || '';
       if (errName === 'NotAllowedError') {
-        setMuted(true);
-        setNeedsTapForAudio(true);
+        setAutoplayMuted(true);
       } else {
         setFailedAudioIds((prev) => ({ ...prev, [activeAddedAudio.momentId]: true }));
       }
     });
-  }, [activeAddedAudio, feedDisabled, muted, pausedMap]);
+  }, [activeAddedAudio, feedDisabled, autoplayMuted, pausedMap]);
 
   const handleOpenCreateModal = (
     draft?: MomentDraft | null,
     initialSound?: MusicTrack | null,
-    mode: 'camera' | 'upload' = 'camera'
+    mode: 'camera' | 'upload' = 'upload'
   ) => {
     setEditingDraft(draft || null);
     setCreateInitialSound(initialSound || null);
@@ -584,7 +659,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
         setSoundSheetRecord(data as OriginalSoundRecord);
       }
     } catch {
-      // ignore if original_sounds table not yet created
+      // ignore if original_sounds table unavailable
     }
   };
 
@@ -604,28 +679,6 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
       .eq('id', activeVideoId)
       .then(() => {});
   }, [activeVideoId]);
-
-  // Keyboard ArrowUp / ArrowDown navigation for For You feed
-  useEffect(() => {
-    if (subTab !== 'forYou' || feedDisabled || visibleMoments.length === 0) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-      const container = feedContainerEl;
-      if (!container) return;
-      const idx = Math.round(container.scrollTop / Math.max(container.clientHeight, 1));
-      const nextIdx =
-        e.key === 'ArrowDown'
-          ? Math.min(visibleMoments.length - 1, idx + 1)
-          : Math.max(0, idx - 1);
-      const targetId = visibleMoments[nextIdx]?.id;
-      if (targetId && slideRefs.current[targetId]) {
-        e.preventDefault();
-        slideRefs.current[targetId]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [subTab, feedDisabled, visibleMoments, feedContainerEl]);
 
   const toggleLike = async (momentId: string, forceLikeOnly = false) => {
     if (!profile?.id) return;
@@ -683,7 +736,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
       const { error } = await supabase
         .from('moment_saves')
         .upsert({ moment_id: momentId, user_id: profile.id }, { onConflict: 'moment_id,user_id' });
-      if (!error) showToast('Saved Moment', 'success');
+      if (!error) showToast('Saved Chronicle', 'success');
     }
   };
 
@@ -725,6 +778,44 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     );
   };
 
+  const handleBlockCreator = (creatorId: string, creatorLabel: string) => {
+    if (!profile?.id || creatorId === profile.id) return;
+    const { prefs, blocked } = toggleBlockUser(profile.id, creatorId);
+    setBlockedUserIds(prefs.blockedUserIds);
+    showToast(
+      blocked
+        ? `Blocked ${creatorLabel || 'user'}. Their posts are now hidden.`
+        : `Unblocked ${creatorLabel || 'user'}.`,
+      blocked ? 'info' : 'success'
+    );
+  };
+
+  const handleDeleteOwnPost = async (postId: string) => {
+    if (!profile?.id || deletingPostId) return;
+    setDeletingPostId(postId);
+    try {
+      await supabase.from('original_sounds').delete().eq('moment_id', postId);
+      const { error } = await supabase
+        .from('moments')
+        .delete()
+        .eq('id', postId)
+        .eq('user_id', profile.id);
+      if (error) {
+        showToast(error.message || 'Could not delete Chronicle', 'error');
+        return;
+      }
+      setMoments((prev) => {
+        const next = prev.filter((item) => item.id !== postId);
+        setCachedMoments(next);
+        return next;
+      });
+      setConfirmDeleteId(null);
+      showToast('Chronicle deleted', 'info');
+    } finally {
+      setDeletingPostId(null);
+    }
+  };
+
   const triggerHeartBurst = (momentId: string, clientX: number, clientY: number, rect: DOMRect) => {
     const burst: HeartBurst = {
       id: Date.now() + Math.random(),
@@ -743,20 +834,14 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     }, 750);
   };
 
-  const handleStageTap = (moment: MomentItem, e: React.MouseEvent<HTMLElement>) => {
+  const handleVideoTap = (moment: MomentItem, e: React.MouseEvent<HTMLElement>) => {
     const now = Date.now();
     const lastTap = lastTapTimeRef.current[moment.id] || 0;
     const rect = e.currentTarget.getBoundingClientRect();
 
-    // TikTok behavior: if sound is muted (e.g., browser blocked initial autoplay), tapping turns sound ON immediately
-    if (muted && (moment.video_url || hasSeparateAudioUrl(moment))) {
-      if (tapTimersRef.current[moment.id]) {
-        clearTimeout(tapTimersRef.current[moment.id]);
-        delete tapTimersRef.current[moment.id];
-      }
-      setMuted(false);
-      setNeedsTapForAudio(false);
-
+    // Unlock audio smoothly if browser paused audio prior to interaction
+    if (autoplayMuted && (moment.video_url || hasSeparateAudioUrl(moment))) {
+      setAutoplayMuted(false);
       const stageVid = e.currentTarget.querySelector('video');
       if (stageVid) {
         const forceVidMute = stageVid.dataset.muteVideo === '1';
@@ -770,19 +855,9 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
         feedAudio.muted = false;
         feedAudio.play().catch(() => {});
       }
-
-      if (now - lastTap < 270) {
-        lastTapTimeRef.current[moment.id] = 0;
-        triggerHeartBurst(moment.id, e.clientX, e.clientY, rect);
-        toggleLike(moment.id, true);
-      } else {
-        lastTapTimeRef.current[moment.id] = now;
-      }
-      return;
     }
 
     if (now - lastTap < 270) {
-      // Double tap -> Like + Heart burst
       if (tapTimersRef.current[moment.id]) {
         clearTimeout(tapTimersRef.current[moment.id]);
         delete tapTimersRef.current[moment.id];
@@ -798,21 +873,22 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
       tapTimersRef.current[moment.id] = setTimeout(() => {
         toggleManualPause(moment.id);
         delete tapTimersRef.current[moment.id];
-      }, 240);
+      }, 220);
     }
   };
 
-  const handleDownloadMoment = async (target: MomentItem) => {
-    const media = target.video_url || target.media_url || target.image_url;
+  const handleDownloadMoment = async (target: MomentItem, specificImageUrl?: string) => {
+    const images = extractChronicleImages(target);
+    const media = specificImageUrl || target.video_url || images[0] || target.media_url || target.image_url;
     if (!media) return;
-    const isVid = Boolean(target.video_url || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(media));
+    const isVid = !specificImageUrl && Boolean(target.video_url || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(media));
     const ext = isVid ? 'mp4' : 'jpg';
     showToast(isVid ? 'Attaching LetChat FLOW logo & saving...' : 'Saving...', 'info');
     const authorProfile =
       target.author ||
       (target.user_id === profile?.id && profile ? profile : getCachedProfile(target.user_id) || undefined);
     const creatorHandle = getUsernameHandle(authorProfile) || getDisplayName(authorProfile);
-    await fastSaveMedia(media, `letchat-moment-${target.id.slice(0, 8)}.${ext}`, {
+    await fastSaveMedia(media, `letchat-chronicle-${target.id.slice(0, 8)}.${ext}`, {
       brandVideo: isVid,
       brandImage: !isVid,
       creatorHandle,
@@ -837,14 +913,16 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     }
   }, []);
 
-  // Lazy-fetch comments for the active slide and next slide
+  // Preload initial comments for visible top posts so WeChat-style comment preview strips populate smoothly
   useEffect(() => {
-    if (subTab !== 'forYou' || !visibleMoments.length) return;
-    const current = visibleMoments[activeSlideIndex];
-    const next = visibleMoments[activeSlideIndex + 1];
-    if (current?.id) fetchCommentsForMoment(current.id);
-    if (next?.id) fetchCommentsForMoment(next.id);
-  }, [subTab, activeSlideIndex, visibleMoments, fetchCommentsForMoment]);
+    if (subTab !== 'forYou' || visibleMoments.length === 0) return;
+    const topIds = visibleMoments.slice(0, 6).map((m) => m.id);
+    for (const id of topIds) {
+      if ((commentCounts[id] || 0) > 0) {
+        fetchCommentsForMoment(id);
+      }
+    }
+  }, [subTab, visibleMoments, commentCounts, fetchCommentsForMoment]);
 
   useEffect(() => {
     const onRefreshComments = (ev: Event) => {
@@ -942,10 +1020,11 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     if (!profile?.id || !shareMoment) return;
     setSendingShareTo(`dm_${friend.id}`);
     try {
-      const mediaUrl = shareMoment.video_url || shareMoment.media_url || shareMoment.image_url;
+      const images = extractChronicleImages(shareMoment);
+      const mediaUrl = shareMoment.video_url || images[0] || shareMoment.media_url || shareMoment.image_url;
       const authorTag = getUsernameHandle(shareMoment.author) || getDisplayName(shareMoment.author);
-      const shareText = `✨ Moment by ${authorTag}: ${
-        shareMoment.caption || shareMoment.text || 'Watch on LetChat FLOW'
+      const shareText = `✨ Chronicle by ${authorTag}: ${
+        shareMoment.caption || shareMoment.text || 'View on LetChat FLOW'
       }`;
       const { error } = await insertCompatibleMessage(supabase, {
         chatId: getDmChatId(profile.id, friend.id),
@@ -984,16 +1063,17 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     if (!profile?.id || !shareMoment) return;
     setSendingShareTo(`grp_${group.id}`);
     try {
-      const mediaUrl = shareMoment.video_url || shareMoment.media_url || shareMoment.image_url;
+      const images = extractChronicleImages(shareMoment);
+      const mediaUrl = shareMoment.video_url || images[0] || shareMoment.media_url || shareMoment.image_url;
       const authorTag = getUsernameHandle(shareMoment.author) || getDisplayName(shareMoment.author);
-      const shareText = `✨ Moment by ${authorTag}: ${
+      const shareText = `✨ Chronicle by ${authorTag}: ${
         shareMoment.caption || shareMoment.text || ''
       }`;
       const msgType = shareMoment.video_url ? 'video' : mediaUrl ? 'image' : 'text';
       const { error } = await supabase.from('group_messages').insert({
         group_id: group.id,
         sender_id: profile.id,
-        content: shareText.trim() || 'Shared a Moment',
+        content: shareText.trim() || 'Shared a Chronicle',
         type: msgType,
         media_url: mediaUrl || null,
       });
@@ -1010,863 +1090,869 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   const jumpToMomentInFeed = (momentId: string) => {
     setSubTab('forYou');
     setTimeout(() => {
-      const el = slideRefs.current[momentId];
+      const el = cardRefs.current[momentId];
       if (el) {
-        el.scrollIntoView({ behavior: 'auto', block: 'start' });
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
       setManualPlay(momentId);
     }, 60);
   };
 
-  return (
-    <div className="relative h-full w-full flex flex-col bg-[#0A0A0A] text-white overflow-hidden">
-      <div className="flex-1 min-h-0 relative overflow-hidden">
-        <audio
-          ref={feedAudioRef}
-          preload="auto"
-          loop
-          onError={() => {
-            if (activeAddedAudio?.momentId) {
-              setFailedAudioIds((prev) => ({ ...prev, [activeAddedAudio.momentId]: true }));
-            }
-          }}
-          onTimeUpdate={(e) => {
-            if (!activeAddedAudio || activeAddedAudio.endSec === null) return;
-            if (e.currentTarget.currentTime >= activeAddedAudio.endSec) {
-              e.currentTarget.currentTime = activeAddedAudio.startSec;
-            }
-          }}
-        />
+  const blockedSet = useMemo(() => new Set(blockedUserIds), [blockedUserIds]);
+  const myDisplayName = getDisplayName(profile) || 'Creator';
+  const myHandle = getUsernameHandle(profile);
 
-        {/* Minimal Top Overlay: Little Back Arrow at top-left */}
-        <div className="absolute top-0 inset-x-0 z-30 px-3 pt-2.5 pb-2 flex items-center justify-between gap-2 pointer-events-none">
-          <div className="flex items-center gap-2 pointer-events-auto">
-            <button
-              type="button"
-              onClick={() => onBack?.()}
-              className="w-9 h-9 rounded-full bg-black/55 border border-white/20 flex items-center justify-center text-white hover:bg-black/80 active:scale-95 transition shadow-md"
-              aria-label="Back"
-              title="Back"
-            >
-              <ArrowLeft size={18} />
-            </button>
-            {subTab !== 'forYou' && (
-              <span className="text-sm font-extrabold tracking-tight text-white drop-shadow">
-                {subTab === 'news' ? 'News' : 'Search Moments'}
-              </span>
-            )}
+  return (
+    <div
+      className="relative h-full w-full flex flex-col bg-[#09090D] text-white overflow-hidden"
+      onPointerDown={unlockAudioIfNeeded}
+    >
+      <audio
+        ref={feedAudioRef}
+        preload="auto"
+        loop
+        onError={() => {
+          if (activeAddedAudio?.momentId) {
+            setFailedAudioIds((prev) => ({ ...prev, [activeAddedAudio.momentId]: true }));
+          }
+        }}
+        onTimeUpdate={(e) => {
+          if (!activeAddedAudio || activeAddedAudio.endSec === null) return;
+          if (e.currentTarget.currentTime >= activeAddedAudio.endSec) {
+            e.currentTarget.currentTime = activeAddedAudio.startSec;
+          }
+        }}
+      />
+
+      {/* Sticky Chronicles Top Bar */}
+      <header className="min-h-[56px] px-3 sm:px-4 border-b border-white/10 bg-[#0D0D14]/95 backdrop-blur-xl flex items-center justify-between gap-2 shrink-0 z-30">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => onBack?.()}
+            className="w-11 h-11 rounded-2xl bg-white/[0.06] border border-white/10 flex items-center justify-center text-white hover:bg-white/10 active:scale-95 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] shrink-0"
+            aria-label="Back to main app"
+            title="Back"
+          >
+            <ArrowLeft size={19} />
+          </button>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <h1 className="text-base font-extrabold tracking-tight text-white truncate">
+                {subTab === 'news'
+                  ? 'News'
+                  : subTab === 'search'
+                    ? 'Search Chronicles'
+                    : 'Chronicles'}
+              </h1>
+              <span className="text-[11px] font-bold text-zinc-400">· 18+</span>
+            </div>
+            <p className="text-[11px] text-zinc-400 truncate hidden sm:block">
+              Photos, original videos &amp; conversations with your circle
+            </p>
           </div>
         </div>
 
-        {/* Main Subview Content */}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowPrivacy(true)}
+            className="min-h-[44px] px-3 rounded-2xl bg-white/[0.05] hover:bg-white/10 border border-white/10 text-xs font-bold text-zinc-200 flex items-center gap-1.5 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+            aria-label="Privacy Policy and 18+ Safety"
+            title="Privacy Policy & 18+ Safety"
+          >
+            <ShieldCheck size={16} className="text-[#00E5FF]" />
+            <span className="hidden xs:inline">Privacy</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleOpenCreateModal(null, null, 'upload')}
+            className="min-h-[44px] px-3.5 rounded-2xl bg-gradient-to-r from-[#FEF08A] via-[#F59E0B] to-[#D97706] text-[#1C1003] font-extrabold text-xs flex items-center gap-1.5 shadow-lg shadow-amber-500/20 hover:brightness-105 active:scale-95 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FDE047]"
+          >
+            <Plus size={16} strokeWidth={2.75} />
+            <span>Post</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Subview Content */}
+      <div className="flex-1 min-h-0 relative overflow-hidden">
         {subTab === 'forYou' && (
-        <div
-          ref={setFeedContainerEl}
-          className="flow-immersive-dark h-full w-full overflow-y-scroll snap-y snap-mandatory no-scrollbar overscroll-y-contain bg-black"
-        >
-          {loading ? (
-            <div className="h-full w-full relative bg-[#0A0A0A] overflow-hidden p-4 flex flex-col justify-end">
-              <div
-                aria-hidden="true"
-                className="absolute inset-0 animate-pulse"
-                style={{
-                  background:
-                    'radial-gradient(circle at 50% 35%, rgba(124, 58, 237, 0.25), transparent 60%), radial-gradient(circle at 25% 80%, rgba(0, 229, 255, 0.16), transparent 55%)',
-                }}
-              />
-              <div className="relative z-10 flex items-end justify-between gap-4 pb-2">
-                <div className="flex-1 space-y-2.5 animate-pulse">
-                  <div className="h-4 w-36 rounded-lg bg-white/15" />
-                  <div className="h-3.5 w-60 max-w-full rounded-lg bg-white/10" />
-                  <div className="h-3 w-44 rounded-lg bg-white/10" />
-                </div>
-                <div className="flex flex-col items-center gap-3.5 animate-pulse">
-                  <div className="w-11 h-11 rounded-full bg-white/15" />
-                  <div className="w-11 h-11 rounded-full bg-white/10" />
-                  <div className="w-11 h-11 rounded-full bg-white/10" />
-                  <div className="w-11 h-11 rounded-full bg-white/10" />
-                </div>
-              </div>
-            </div>
-          ) : visibleMoments.length === 0 ? (
-            <div className="h-full w-full flex flex-col items-center justify-center p-6 text-center space-y-4 bg-[#0A0A0A]">
-              <div className="w-16 h-16 rounded-3xl bg-gradient-to-br from-[#7C3AED]/25 to-[#00E5FF]/20 border border-white/10 flex items-center justify-center text-[#00E5FF]">
-                <Film size={28} />
-              </div>
-              <div className="space-y-1">
-                <h3 className="font-extrabold text-lg">No Moments yet - Be the first to post</h3>
-                <p className="text-xs text-zinc-400 max-w-xs mx-auto">
-                  Record up to a 15-minute video or upload a photo to start the FLOW feed.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleOpenCreateModal(null, null, 'camera')}
-                className="px-5 min-h-[44px] rounded-2xl bg-gradient-to-br from-[#FEF08A] via-[#F59E0B] to-[#B45309] text-[#1C1003] font-extrabold text-sm flex items-center gap-2 ring-2 ring-[#FDE047]/60 shadow-[0_0_20px_rgba(245,158,11,0.45)] hover:brightness-105 transition"
+          <div
+            ref={setFeedContainerEl}
+            className="h-full w-full overflow-y-auto overscroll-y-contain bg-[#09090D]"
+          >
+            <div className="max-w-2xl mx-auto px-3 sm:px-4 py-4 space-y-5 pb-10">
+              {/* WeChat-Inspired Chronicles Cover & Quick Composer Header */}
+              <section
+                aria-label="Chronicles header"
+                className="rounded-3xl border border-white/10 bg-gradient-to-br from-[#161326] via-[#101018] to-[#0B1720] overflow-hidden shadow-xl"
               >
-                <Plus size={18} strokeWidth={2.75} />
-                Create Moment
-              </button>
-            </div>
-          ) : (
-            visibleMoments.map((m, idx) => {
-              const isVideo = Boolean(m.video_url);
-              const hasAddedAudio = hasSeparateAudioUrl(m);
-              const mediaUrl = m.video_url || m.media_url || m.image_url;
-              const isNearViewport = Math.abs(idx - activeSlideIndex) <= 1;
-              const isLiked = likedIds.has(m.id);
-              const isSaved = savedIds.has(m.id);
-              const isOwn = m.user_id === profile?.id;
-              const isFollowing = followingIds.has(m.user_id);
-              const isPaused = Boolean(pausedMap[m.id]);
-              const cCount = commentCounts[m.id] || 0;
-              const bursts = heartBursts[m.id] || [];
-              const authorProfile = m.author || (isOwn && profile ? profile : getCachedProfile(m.user_id) || undefined);
-              const creatorName = getDisplayName(authorProfile);
-              const creatorHandle = getUsernameHandle(authorProfile);
-              const creatorLabel = creatorName || creatorHandle;
-              const parsedTags =
-                Array.isArray(m.hashtags) && m.hashtags.length > 0
-                  ? m.hashtags
-                  : (`${m.caption || ''} ${m.text || ''}`.match(/#([a-zA-Z0-9_]+)/g) || []).map(
-                      (t) => t.slice(1)
-                    );
-
-              const postComments = commentsByMomentId[m.id] || [];
-              const isCommentsLoading = Boolean(commentsLoadingIds[m.id]);
-              const isCommentsExpanded = expandedCommentMomentId === m.id;
-              const inlineInputVal = inlineCommentInputs[m.id] || '';
-              const isInlineStickerOpen = inlineStickerMomentId === m.id;
-
-              return (
-                <section
-                  key={m.id}
-                  data-vp-video-id={isVideo ? m.id : undefined}
-                  ref={(el) => {
-                    slideRefs.current[m.id] = el;
-                    if (isVideo) registerItemRef(m.id)(el);
-                  }}
-                  style={{ contentVisibility: 'auto', containIntrinsicSize: '100% 100%' }}
-                  className="snap-start snap-always h-full w-full flex flex-col overflow-hidden bg-black select-none [contain:layout_style_paint]"
-                >
-                  {/* Upper Interactive Media Stage (Full-screen when comments collapsed, top 34% when open) */}
-                  <div
-                    onClick={(e) => handleStageTap(m, e)}
-                    className={`relative w-full overflow-hidden cursor-pointer transition-[height] duration-200 ${
-                      isCommentsExpanded ? 'h-[34%] min-h-[185px] shrink-0' : 'flex-1 min-h-0'
-                    }`}
-                  >
-                  {isCommentsExpanded && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setExpandedCommentMomentId(null);
-                      }}
-                      className="absolute top-2.5 right-3 z-30 px-2.5 py-1 rounded-full bg-black/70 border border-white/20 text-[11px] font-bold text-white flex items-center gap-1 hover:bg-black/90"
-                    >
-                      <ChevronDown size={13} /> Full video
-                    </button>
-                  )}
-                  {/* Video / Photo / Text Background — Lazy load video only for active +/- 1 slide */}
-                  {isVideo && mediaUrl ? (
-                    isNearViewport ? (
-                      <div
-                        className="w-full h-full relative"
-                        style={{
-                          background:
-                            'radial-gradient(circle at 50% 40%, rgba(124, 58, 237, 0.28), #0A0A0A 72%)',
-                        }}
-                      >
-                        {(m.thumbnail_url || m.image_url) && (
-                          <img
-                            src={m.thumbnail_url || m.image_url || undefined}
-                            alt=""
-                            aria-hidden="true"
-                            className="absolute inset-0 w-full h-full object-cover opacity-85"
-                          />
-                        )}
-                        <video
-                          ref={registerVideoRef(m.id)}
-                          data-mute-video={hasAddedAudio ? '1' : '0'}
-                          src={
-                            mediaUrl.startsWith('http') && !mediaUrl.includes('#')
-                              ? `${mediaUrl}#t=0.05`
-                              : mediaUrl
-                          }
-                          poster={m.thumbnail_url || m.image_url || undefined}
-                          loop
-                          playsInline
-                          preload={idx === activeSlideIndex ? 'auto' : 'none'}
-                          className="relative z-[1] w-full h-full object-cover"
+                <div className="px-4 py-4 sm:px-5 sm:py-5 flex items-center justify-between gap-3 border-b border-white/[0.08]">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <ProfileAvatar
+                      profile={profile}
+                      fallbackName={myDisplayName}
+                      sizeClass="w-14 h-14 text-lg"
+                      roundedClass="rounded-2xl"
+                      ringClass="ring-2 ring-[#00E5FF]/50"
+                      badgeSize={15}
+                    />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-extrabold text-base text-white truncate">
+                          {myDisplayName}
+                        </span>
+                        <VerifiedNameBadge
+                          isVerified={profile?.is_verified}
+                          username={profile?.username}
+                          size={14}
                         />
                       </div>
-                    ) : m.thumbnail_url || m.image_url ? (
-                      <img
-                        src={m.thumbnail_url || m.image_url || undefined}
-                        alt={m.caption || 'Moment video thumbnail'}
-                        loading="lazy"
-                        decoding="async"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full bg-gradient-to-br from-[#7C3AED]/30 via-[#0A0A0A] to-[#00E5FF]/20 flex flex-col items-center justify-center p-6 text-center gap-3">
-                        <Film size={40} className="text-[#00E5FF]/70" />
-                        {(m.caption || m.text) && (
-                          <p className="text-sm font-bold text-white/80 line-clamp-3 max-w-xs">
-                            {m.caption || m.text}
-                          </p>
-                        )}
-                      </div>
-                    )
-                  ) : mediaUrl ? (
-                    <img
-                      src={mediaUrl}
-                      alt={m.caption || 'Moment'}
-                      loading={isNearViewport ? 'eager' : 'lazy'}
-                      decoding="async"
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full bg-gradient-to-br from-[#7C3AED]/45 via-[#0A0A0A] to-[#00E5FF]/30 flex items-center justify-center p-8 text-center">
-                      <p className="text-2xl font-extrabold leading-snug max-w-md">
-                        {m.caption || m.text}
+                      <p className="text-xs text-zinc-400 truncate">
+                        {myHandle ? `${myHandle} · ` : ''}
+                        {visibleMoments.length} {visibleMoments.length === 1 ? 'Chronicle' : 'Chronicles'}
                       </p>
                     </div>
-                  )}
+                  </div>
 
-                  {/* Readability gradient overlay */}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/35 pointer-events-none" />
+                  <button
+                    type="button"
+                    onClick={() => setShowMyMoments(true)}
+                    className="min-h-[44px] px-3.5 rounded-2xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/10 text-xs font-bold text-zinc-100 shrink-0 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                  >
+                    My Space
+                  </button>
+                </div>
 
-                  {/* Double-tap heart burst animations */}
-                  {bursts.map((b) => (
+                {/* Quick Share Bar: Photos (up to 9) or Video / Camera */}
+                <div className="p-3 sm:p-4 bg-[#0D0D14]/70 flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => handleOpenCreateModal(null, null, 'upload')}
+                    className="flex-1 min-w-[140px] min-h-[44px] px-3.5 rounded-2xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-left text-xs font-semibold text-zinc-300 flex items-center gap-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                  >
+                    <ImageIcon size={17} className="text-[#00E5FF] shrink-0" />
+                    <span>Share Photos (up to 9)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenCreateModal(null, null, 'camera')}
+                    className="flex-1 min-w-[140px] min-h-[44px] px-3.5 rounded-2xl bg-gradient-to-r from-[#7C3AED]/25 to-[#00E5FF]/20 hover:from-[#7C3AED]/35 hover:to-[#00E5FF]/30 border border-[#00E5FF]/30 text-xs font-bold text-white flex items-center justify-center gap-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                  >
+                    <Video size={17} className="text-[#00E5FF] shrink-0" />
+                    <span>Record / Upload Video</span>
+                  </button>
+                </div>
+              </section>
+
+              {/* Feed States */}
+              {loading ? (
+                <div className="space-y-4">
+                  {[1, 2, 3].map((n) => (
                     <div
-                      key={b.id}
-                      style={{ left: b.x - 42, top: b.y - 42 }}
-                      className="absolute z-30 pointer-events-none animate-ping"
+                      key={n}
+                      className="rounded-3xl bg-[#12121A] border border-white/10 p-4 space-y-3 animate-pulse"
                     >
-                      <Heart
-                        size={84}
-                        className="text-pink-500 fill-pink-500 drop-shadow-[0_0_20px_rgba(236,72,153,0.9)]"
-                      />
+                      <div className="flex items-center gap-3">
+                        <div className="w-11 h-11 rounded-2xl bg-white/10" />
+                        <div className="space-y-1.5 flex-1">
+                          <div className="h-3.5 w-32 rounded bg-white/10" />
+                          <div className="h-2.5 w-24 rounded bg-white/5" />
+                        </div>
+                      </div>
+                      <div className="h-48 rounded-2xl bg-white/5" />
                     </div>
                   ))}
-
-                  {/* Tap for sound hint when browser blocked unmuted autoplay before gesture */}
-                  {(isVideo || hasAddedAudio) && muted && needsTapForAudio && !isPaused && (
-                    <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
-                      <div className="px-3 py-1 rounded-full bg-black/70 border border-[#00E5FF]/40 text-[11px] font-bold text-white flex items-center gap-1.5 shadow-lg">
-                        <VolumeX size={13} className="text-[#00E5FF]" />
-                        <span>Tap video for sound</span>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Center Pause indicator when user paused video */}
-                  {isVideo && isPaused && (
-                    <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20">
-                      <div className="w-16 h-16 rounded-full bg-black/65 border border-white/20 flex items-center justify-center text-white">
-                        <Play size={30} fill="white" />
-                      </div>
-                    </div>
-                  )}
-
-                  {isCommentsExpanded ? (
-                    <div
-                      onClick={(e) => e.stopPropagation()}
-                      className="absolute bottom-2.5 left-3 right-3 z-20 flex items-center justify-between gap-2"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
-                        className="inline-flex items-center gap-2 min-w-0 bg-black/55 px-2.5 py-1 rounded-full border border-white/10"
-                      >
-                        <ProfileAvatar
-                          profile={authorProfile}
-                          fallbackName={creatorLabel}
-                          sizeClass="w-6 h-6 text-[10px]"
-                          roundedClass="rounded-full"
-                          badgeSize={9}
-                        />
-                        <span className="text-xs font-bold text-white truncate">
-                          {creatorLabel}
-                        </span>
-                      </button>
-                      {(isVideo || hasAddedAudio) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMuted((prev) => {
-                              const next = !prev;
-                              if (!next) setNeedsTapForAudio(false);
-                              return next;
-                            });
-                          }}
-                          className="w-8 h-8 rounded-full bg-black/65 border border-white/15 flex items-center justify-center text-white shrink-0"
-                          aria-label={muted ? 'Unmute sound' : 'Mute sound'}
-                        >
-                          {muted ? <VolumeX size={15} /> : <Volume2 size={15} className="text-[#00E5FF]" />}
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                  <>
-                  {/* Right Action Rail (TikTok Style) */}
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="absolute right-3 bottom-6 z-20 flex flex-col items-center gap-4"
-                  >
-                    {/* Creator Avatar + Verified Badge + Follow badge */}
-                    <div className="relative mb-1">
-                      <button
-                        type="button"
-                        onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
-                        className="block rounded-full cursor-pointer"
-                        aria-label={`View ${creatorLabel || 'creator'} profile`}
-                      >
-                        <ProfileAvatar
-                          profile={authorProfile}
-                          fallbackName={creatorLabel}
-                          sizeClass="w-12 h-12 text-sm"
-                          roundedClass="rounded-full"
-                          ringClass="ring-2 ring-[#7C3AED]"
-                          badgeSize={14}
-                        />
-                      </button>
-                      {!isOwn && (
-                        <button
-                          type="button"
-                          onClick={() => toggleFollow(m.user_id)}
-                          className={`absolute -bottom-2 left-1/2 -translate-x-1/2 w-5 h-5 rounded-full flex items-center justify-center border border-[#0A0A0A] shadow ${
-                            isFollowing
-                              ? 'bg-[#00E5FF] text-black'
-                              : 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white'
-                          }`}
-                          aria-label={isFollowing ? 'Following' : 'Follow creator'}
-                        >
-                          {isFollowing ? <Check size={11} /> : <Plus size={11} />}
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Like */}
-                    <button
-                      type="button"
-                      onClick={() => toggleLike(m.id)}
-                      className="flex flex-col items-center gap-0.5 text-white"
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-full bg-black/55 flex items-center justify-center transition ${
-                          isLiked ? 'text-pink-500 scale-110' : 'text-white hover:bg-black/75'
-                        }`}
-                      >
-                        <Heart size={24} className={isLiked ? 'fill-pink-500' : ''} />
-                      </div>
-                      <span className="text-[11px] font-bold drop-shadow">
-                        {formatCompactCount(m.likes_count || 0)}
-                      </span>
-                    </button>
-
-                    {/* Comment */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        fetchCommentsForMoment(m.id, true);
-                        setExpandedCommentMomentId((prev) => (prev === m.id ? null : m.id));
-                      }}
-                      className="flex flex-col items-center gap-0.5 text-white"
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-full flex items-center justify-center transition ${
-                          isCommentsExpanded
-                            ? 'bg-[#00E5FF] text-black'
-                            : 'bg-black/55 hover:bg-black/75 text-white'
-                        }`}
-                      >
-                        <MessageCircle size={23} />
-                      </div>
-                      <span className="text-[11px] font-bold drop-shadow">
-                        {formatCompactCount(cCount)}
-                      </span>
-                    </button>
-
-                    {/* Save */}
-                    <button
-                      type="button"
-                      onClick={() => toggleSave(m.id)}
-                      className="flex flex-col items-center gap-0.5 text-white"
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-full bg-black/55 flex items-center justify-center ${
-                          isSaved ? 'text-[#00E5FF]' : 'text-white hover:bg-black/75'
-                        }`}
-                      >
-                        <Bookmark size={22} className={isSaved ? 'fill-[#00E5FF]' : ''} />
-                      </div>
-                      <span className="text-[10px] font-bold drop-shadow">
-                        {isSaved ? 'Saved' : 'Save'}
-                      </span>
-                    </button>
-
-                    {/* Share */}
-                    <button
-                      type="button"
-                      onClick={() => openShareDrawer(m)}
-                      className="flex flex-col items-center gap-0.5 text-white"
-                    >
-                      <div className="w-11 h-11 rounded-full bg-black/55 hover:bg-black/75 flex items-center justify-center">
-                        <Share2 size={22} />
-                      </div>
-                      <span className="text-[10px] font-bold drop-shadow">Share</span>
-                    </button>
-
-                    {/* Quick Branded Download */}
-                    {mediaUrl && (
-                      <button
-                        type="button"
-                        onClick={() => handleDownloadMoment(m)}
-                        className="flex flex-col items-center gap-0.5 text-white"
-                        aria-label={isVideo ? 'Download video with LetChat logo' : 'Download media'}
-                      >
-                        <div className="w-10 h-10 rounded-full bg-black/55 hover:bg-black/75 flex items-center justify-center text-[#00E5FF]">
-                          <Download size={19} />
-                        </div>
-                        <span className="text-[10px] font-bold drop-shadow">Download</span>
-                      </button>
-                    )}
-
-                    {/* Sound Mute / Unmute */}
-                    {(isVideo || hasAddedAudio) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMuted((prev) => {
-                            const next = !prev;
-                            if (!next) setNeedsTapForAudio(false);
-                            return next;
-                          });
-                        }}
-                        className="w-10 h-10 rounded-full bg-black/55 border border-white/15 flex items-center justify-center text-white"
-                        aria-label={muted ? 'Unmute sound' : 'Mute sound'}
-                      >
-                        {muted ? <VolumeX size={18} /> : <Volume2 size={18} className="text-[#00E5FF]" />}
-                      </button>
-                    )}
+                </div>
+              ) : visibleMoments.length === 0 ? (
+                <div className="rounded-3xl border border-white/10 bg-[#12121A] p-8 text-center space-y-4">
+                  <div className="w-16 h-16 mx-auto rounded-3xl bg-gradient-to-br from-[#7C3AED]/25 to-[#00E5FF]/20 border border-white/10 flex items-center justify-center text-[#00E5FF]">
+                    <Compass size={28} />
                   </div>
+                  <div className="space-y-1.5">
+                    <h2 className="font-extrabold text-lg text-white">
+                      No Chronicles yet — share your first update
+                    </h2>
+                    <p className="text-xs text-zinc-400 max-w-sm mx-auto leading-relaxed">
+                      Post up to 9 photos or an original video clip. External reposts with third-party app watermarks are automatically blocked to keep Chronicles authentic.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenCreateModal(null, null, 'upload')}
+                      className="px-5 min-h-[44px] rounded-2xl bg-gradient-to-br from-[#FEF08A] via-[#F59E0B] to-[#B45309] text-[#1C1003] font-extrabold text-sm inline-flex items-center gap-2 shadow-lg hover:brightness-105 transition"
+                    >
+                      <Plus size={18} strokeWidth={2.75} />
+                      Post Chronicle
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                visibleMoments.map((m, idx) => {
+                  const isVideo = Boolean(m.video_url);
+                  const photoUrls = !isVideo ? extractChronicleImages(m) : [];
+                  const hasAddedAudio = hasSeparateAudioUrl(m);
+                  const isNearViewport = Math.abs(idx) <= 8;
+                  const isLiked = likedIds.has(m.id);
+                  const isSaved = savedIds.has(m.id);
+                  const isOwn = m.user_id === profile?.id;
+                  const isFollowing = followingIds.has(m.user_id);
+                  const isPinned = pinnedAccountIds.includes(m.user_id);
+                  const isPaused = Boolean(pausedMap[m.id]);
+                  const cCount = commentCounts[m.id] || 0;
+                  const bursts = heartBursts[m.id] || [];
+                  const authorProfile =
+                    m.author || (isOwn && profile ? profile : getCachedProfile(m.user_id) || undefined);
+                  const creatorName = getDisplayName(authorProfile) || 'Member';
+                  const creatorHandle = getUsernameHandle(authorProfile);
+                  const parsedTags =
+                    Array.isArray(m.hashtags) && m.hashtags.length > 0
+                      ? m.hashtags
+                      : (`${m.caption || ''} ${m.text || ''}`.match(/#([a-zA-Z0-9_]+)/g) || []).map(
+                          (t) => t.slice(1)
+                        );
 
-                  {/* Bottom Left Overlay: Pic + Actual User Name ✓ + @username on top of Caption */}
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="absolute left-4 right-20 bottom-5 z-20 space-y-2"
-                  >
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <div className="inline-flex items-center gap-2 max-w-full">
-                        <button
-                          type="button"
-                          onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
-                          className="shrink-0 rounded-full hover:opacity-90 active:scale-95 transition cursor-pointer"
-                          aria-label={`View ${creatorLabel || 'creator'} profile`}
-                        >
-                          <ProfileAvatar
-                            profile={authorProfile}
-                            fallbackName={creatorLabel}
-                            sizeClass="w-10 h-10 text-xs"
-                            roundedClass="rounded-full"
-                            ringClass="ring-2 ring-[#7C3AED]"
-                            badgeSize={12}
-                          />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
-                          className="min-w-0 leading-tight text-left hover:opacity-90 cursor-pointer"
-                        >
-                          <div className="flex items-center gap-1">
-                            <span className="font-extrabold text-sm text-white drop-shadow truncate">
-                              {creatorLabel}
-                            </span>
-                            <VerifiedNameBadge
-                              isVerified={authorProfile?.is_verified}
-                              username={authorProfile?.username}
-                              size={14}
+                  const rawComments = commentsByMomentId[m.id] || [];
+                  const postComments = rawComments.filter(
+                    (c) => c.user_id === profile?.id || !blockedSet.has(c.user_id)
+                  );
+                  const isCommentsLoading = Boolean(commentsLoadingIds[m.id]);
+                  const isCommentsExpanded = expandedCommentMomentId === m.id;
+                  const inlineInputVal = inlineCommentInputs[m.id] || '';
+                  const isInlineStickerOpen = inlineStickerMomentId === m.id;
+                  const bodyText = (m.caption || m.text || '').trim();
+                  const metaLine = [
+                    formatChronicleTime(m.created_at),
+                    m.category && m.category !== 'All' ? m.category : null,
+                    formatVisibilityLabel(m.visibility),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+
+                  return (
+                    <article
+                      key={m.id}
+                      data-vp-video-id={isVideo ? m.id : undefined}
+                      ref={(el) => {
+                        cardRefs.current[m.id] = el;
+                        if (isVideo) registerItemRef(m.id)(el);
+                      }}
+                      className="rounded-3xl border border-white/10 bg-[#12121A] p-4 sm:p-5 space-y-3.5 shadow-lg"
+                    >
+                      {/* Card Header: Avatar + Name + Unboxed Metadata + Safety/Follow Actions */}
+                      <div className="flex items-start justify-between gap-2.5">
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <button
+                            type="button"
+                            onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
+                            className="shrink-0 rounded-2xl min-w-[44px] min-h-[44px] flex items-center justify-center hover:opacity-90 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                            aria-label={`View ${creatorName} profile`}
+                          >
+                            <ProfileAvatar
+                              profile={authorProfile}
+                              fallbackName={creatorName}
+                              sizeClass="w-11 h-11 text-sm"
+                              roundedClass="rounded-2xl"
+                              ringClass="ring-1 ring-white/15"
+                              badgeSize={13}
                             />
-                          </div>
-                          {creatorHandle && creatorHandle !== creatorLabel && (
-                            <p className="text-[11px] font-semibold text-[#00E5FF] drop-shadow truncate">
-                              {creatorHandle}
+                          </button>
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
+                                className="font-extrabold text-sm text-white hover:text-[#00E5FF] transition truncate text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] rounded"
+                              >
+                                {creatorName}
+                              </button>
+                              <VerifiedNameBadge
+                                isVerified={authorProfile?.is_verified}
+                                username={authorProfile?.username}
+                                size={13}
+                              />
+                              {creatorHandle && (
+                                <span className="text-xs text-zinc-400 truncate">
+                                  {creatorHandle}
+                                </span>
+                              )}
+                            </div>
+                            {/* Plain unboxed metadata separated by middle dots */}
+                            <p className="text-xs text-zinc-400 mt-0.5 truncate">
+                              {metaLine}
+                              {isPinned ? ' · Pinned' : ''}
                             </p>
+                          </div>
+                        </div>
+
+                        {/* Creator Follow / Pin / Block / Report / Own Delete Actions */}
+                        <div className="flex items-center gap-1 shrink-0">
+                          {!isOwn ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => toggleFollow(m.user_id)}
+                                className={`min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center gap-1 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] ${
+                                  isFollowing
+                                    ? 'bg-white/[0.06] text-zinc-200 border border-white/10 hover:bg-white/10'
+                                    : 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white'
+                                }`}
+                              >
+                                {isFollowing ? <Check size={13} /> : <UserPlus size={13} />}
+                                <span className="hidden sm:inline">
+                                  {isFollowing ? 'Following' : 'Follow'}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleTogglePinCreator(m.user_id, creatorName)}
+                                className={`w-11 h-11 rounded-xl border flex items-center justify-center transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] ${
+                                  isPinned
+                                    ? 'bg-[#7C3AED]/25 border-[#00E5FF]/50 text-[#00E5FF]'
+                                    : 'bg-white/[0.04] border-white/10 text-zinc-400 hover:text-white'
+                                }`}
+                                aria-label={isPinned ? `Unpin ${creatorName}` : `Pin ${creatorName}`}
+                                title={isPinned ? 'Unpin creator' : 'Pin creator to top'}
+                              >
+                                {isPinned ? <PinOff size={15} /> : <Pin size={15} />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleBlockCreator(m.user_id, creatorName)}
+                                className="w-11 h-11 rounded-xl bg-white/[0.04] hover:bg-red-500/15 border border-white/10 text-zinc-400 hover:text-red-300 flex items-center justify-center transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                                aria-label={`Block ${creatorName}`}
+                                title={`Block ${creatorName}`}
+                              >
+                                <Ban size={15} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReportTarget({
+                                    contentType: 'moment',
+                                    contentId: m.id,
+                                    reportedUserId: m.user_id,
+                                    contentText: m.caption || m.text,
+                                  })
+                                }
+                                className="w-11 h-11 rounded-xl bg-white/[0.04] hover:bg-amber-500/15 border border-white/10 text-zinc-400 hover:text-amber-300 flex items-center justify-center transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                                aria-label={`Report Chronicle by ${creatorName}`}
+                                title="Report Chronicle"
+                              >
+                                <Flag size={15} />
+                              </button>
+                            </>
+                          ) : confirmDeleteId === m.id ? (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={deletingPostId === m.id}
+                                onClick={() => handleDeleteOwnPost(m.id)}
+                                className="min-h-[44px] px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold disabled:opacity-60"
+                              >
+                                {deletingPostId === m.id ? 'Deleting...' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="min-h-[44px] px-2.5 rounded-xl bg-white/10 text-xs font-semibold text-zinc-200"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(m.id)}
+                              className="w-11 h-11 rounded-xl bg-white/[0.04] hover:bg-red-500/15 border border-white/10 text-zinc-400 hover:text-red-300 flex items-center justify-center transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                              aria-label="Delete your Chronicle"
+                              title="Delete Chronicle"
+                            >
+                              <Trash2 size={15} />
+                            </button>
                           )}
-                        </button>
+                        </div>
                       </div>
 
-                      {!isOwn && (
-                        <button
-                          type="button"
-                          onClick={() => toggleFollow(m.user_id)}
-                          className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold flex items-center gap-1 transition shrink-0 ${
-                            isFollowing
-                              ? 'bg-white/15 border border-white/25 text-white hover:bg-white/25'
-                              : 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white shadow'
-                          }`}
+                      {/* Post Caption & Hashtags */}
+                      {bodyText && (
+                        <p className="text-sm text-zinc-100 leading-relaxed whitespace-pre-wrap break-words">
+                          {bodyText}
+                        </p>
+                      )}
+
+                      {parsedTags.length > 0 && (
+                        <div className="flex flex-wrap gap-x-2.5 gap-y-1">
+                          {parsedTags.slice(0, 8).map((tag) => (
+                            <button
+                              key={tag}
+                              type="button"
+                              onClick={() => {
+                                setSearchSeed(`#${tag}`);
+                                setSubTab('search');
+                              }}
+                              className="text-xs font-bold text-[#00E5FF] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] rounded"
+                            >
+                              #{tag.replace(/^#/, '')}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Video Stage — Natural Aspect Ratio (object-contain, never zoomed, zero mute speaker overlay) */}
+                      {isVideo && m.video_url && (
+                        <div
+                          onClick={(e) => handleVideoTap(m, e)}
+                          className="relative rounded-2xl overflow-hidden bg-black border border-white/10 cursor-pointer select-none flex items-center justify-center"
                         >
-                          {isFollowing ? (
-                            <>
-                              <Check size={11} /> Following
-                            </>
-                          ) : (
-                            <>
-                              <UserPlus size={11} /> Follow
-                            </>
+                          <video
+                            ref={registerVideoRef(m.id)}
+                            data-mute-video={hasAddedAudio ? '1' : '0'}
+                            src={
+                              m.video_url.startsWith('http') && !m.video_url.includes('#')
+                                ? `${m.video_url}#t=0.05`
+                                : m.video_url
+                            }
+                            poster={m.thumbnail_url || m.image_url || undefined}
+                            loop
+                            playsInline
+                            preload={isNearViewport ? 'auto' : 'metadata'}
+                            className="w-full max-h-[460px] object-contain bg-black"
+                          />
+
+                          {/* Double-tap heart burst animations */}
+                          {bursts.map((b) => (
+                            <div
+                              key={b.id}
+                              style={{ left: b.x - 36, top: b.y - 36 }}
+                              className="absolute z-20 pointer-events-none animate-ping"
+                            >
+                              <Heart
+                                size={72}
+                                className="text-pink-500 fill-pink-500 drop-shadow-[0_0_20px_rgba(236,72,153,0.9)]"
+                              />
+                            </div>
+                          ))}
+
+                          {/* Play icon only when manually paused */}
+                          {isPaused && (
+                            <div className="absolute inset-0 flex items-center justify-center pointer-events-none bg-black/25">
+                              <div className="w-14 h-14 rounded-full bg-black/70 border border-white/20 flex items-center justify-center text-white">
+                                <Play size={26} fill="white" />
+                              </div>
+                            </div>
                           )}
-                        </button>
-                      )}
 
-                      {isVideo && (m.duration || 0) > 0 && (
-                        <span className="px-1.5 py-0.5 rounded bg-black/55 border border-white/15 text-[10px] font-bold text-white tabular-nums">
-                          {formatDuration(m.duration)}
-                        </span>
-                      )}
-
-                      {!isOwn && (
-                        <button
-                          type="button"
-                          onClick={() => handleTogglePinCreator(m.user_id, creatorLabel)}
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold flex items-center gap-1 border transition ${
-                            pinnedAccountIds.includes(m.user_id)
-                              ? 'bg-[#7C3AED]/85 border-[#00E5FF]/60 text-white'
-                              : 'bg-black/45 border-white/20 text-zinc-200 hover:bg-black/70'
-                          }`}
-                          title={pinnedAccountIds.includes(m.user_id) ? 'Unpin creator' : 'Pin creator to top'}
-                        >
-                          {pinnedAccountIds.includes(m.user_id) ? (
-                            <>
-                              <PinOff size={10} /> Pinned
-                            </>
-                          ) : (
-                            <>
-                              <Pin size={10} /> Pin
-                            </>
+                          {(m.duration || 0) > 0 && (
+                            <span className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-lg bg-black/75 text-[11px] font-bold text-white tabular-nums pointer-events-none">
+                              {formatDuration(m.duration)}
+                            </span>
                           )}
-                        </button>
+                        </div>
                       )}
-                    </div>
 
-                    {(m.caption || m.text) && (
-                      <p className="text-xs sm:text-sm text-zinc-100 leading-snug line-clamp-3 drop-shadow">
-                        {m.caption || m.text}
-                      </p>
-                    )}
-
-                    {parsedTags.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {parsedTags.slice(0, 6).map((tag) => (
+                      {/* WeChat 1–9 Multi-Photo Grid */}
+                      {!isVideo && photoUrls.length > 0 && (
+                        photoUrls.length === 1 ? (
                           <button
-                            key={tag}
+                            type="button"
+                            onClick={() =>
+                              setLightbox({
+                                images: photoUrls,
+                                index: 0,
+                                caption: bodyText,
+                                creatorHandle: creatorHandle || creatorName,
+                              })
+                            }
+                            className="block w-full rounded-2xl overflow-hidden bg-black border border-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                          >
+                            <img
+                              src={photoUrls[0]}
+                              alt={bodyText || `Photo by ${creatorName}`}
+                              loading={isNearViewport ? 'eager' : 'lazy'}
+                              decoding="async"
+                              className="w-full max-h-[460px] object-contain bg-black mx-auto"
+                            />
+                          </button>
+                        ) : (
+                          <div
+                            className={`grid gap-1.5 ${
+                              photoUrls.length === 2 || photoUrls.length === 4
+                                ? 'grid-cols-2 max-w-md'
+                                : 'grid-cols-3'
+                            }`}
+                          >
+                            {photoUrls.slice(0, 9).map((imgUrl, photoIdx) => (
+                              <button
+                                key={`${m.id}-photo-${photoIdx}`}
+                                type="button"
+                                onClick={() =>
+                                  setLightbox({
+                                    images: photoUrls,
+                                    index: photoIdx,
+                                    caption: bodyText,
+                                    creatorHandle: creatorHandle || creatorName,
+                                  })
+                                }
+                                className="relative aspect-square rounded-xl overflow-hidden bg-black border border-white/10 hover:brightness-105 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                              >
+                                <img
+                                  src={imgUrl}
+                                  alt={`Photo ${photoIdx + 1} by ${creatorName}`}
+                                  loading={isNearViewport ? 'eager' : 'lazy'}
+                                  decoding="async"
+                                  className="w-full h-full object-cover"
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        )
+                      )}
+
+                      {/* Audio / Original Sound Attribution */}
+                      {(m.music_name || hasAddedAudio) && (
+                        <button
+                          type="button"
+                          onClick={() => openSoundSheet(m)}
+                          className="w-full px-3 min-h-[44px] rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 flex items-center justify-between gap-2 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-7 h-7 rounded-full bg-gradient-to-tr from-[#7C3AED] to-[#00E5FF] flex items-center justify-center shrink-0">
+                              <Music2 size={13} className="text-white" />
+                            </div>
+                            <span className="text-xs font-semibold text-zinc-200 truncate">
+                              {m.music_name || 'Original Sound'}
+                            </span>
+                          </div>
+                          <span className="text-[11px] font-bold text-[#00E5FF] shrink-0">
+                            Use sound
+                          </span>
+                        </button>
+                      )}
+
+                      {/* Card Interaction Footer (44px+ accessible touch targets) */}
+                      <div className="pt-1 border-t border-white/[0.08] flex items-center justify-between gap-1">
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => toggleLike(m.id)}
+                            className={`min-h-[44px] px-3 rounded-xl flex items-center gap-1.5 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] ${
+                              isLiked
+                                ? 'text-pink-400 bg-pink-500/10'
+                                : 'text-zinc-300 hover:bg-white/[0.06]'
+                            }`}
+                            aria-label={isLiked ? 'Unlike Chronicle' : 'Like Chronicle'}
+                          >
+                            <Heart size={18} className={isLiked ? 'fill-pink-500 text-pink-500' : ''} />
+                            <span className="tabular-nums">{formatCompactCount(m.likes_count || 0)}</span>
+                          </button>
+
+                          <button
                             type="button"
                             onClick={() => {
-                              setSearchSeed(`#${tag}`);
-                              setSubTab('search');
+                              fetchCommentsForMoment(m.id, true);
+                              setExpandedCommentMomentId((prev) => (prev === m.id ? null : m.id));
                             }}
-                            className="text-xs font-bold text-[#00E5FF] hover:underline"
+                            className={`min-h-[44px] px-3 rounded-xl flex items-center gap-1.5 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] ${
+                              isCommentsExpanded
+                                ? 'text-[#00E5FF] bg-[#00E5FF]/10'
+                                : 'text-zinc-300 hover:bg-white/[0.06]'
+                            }`}
+                            aria-label="Toggle comments"
                           >
-                            #{tag.replace(/^#/, '')}
+                            <MessageCircle size={18} />
+                            <span className="tabular-nums">{formatCompactCount(cCount)}</span>
                           </button>
-                        ))}
-                      </div>
-                    )}
+                        </div>
 
-                    {!isCommentsExpanded && (
-                      <div className="pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            fetchCommentsForMoment(m.id, true);
-                            setExpandedCommentMomentId(m.id);
-                          }}
-                          className="inline-flex items-center gap-1.5 text-[11px] font-bold text-white/95 hover:text-[#00E5FF] transition max-w-full"
-                        >
-                          <MessageCircle size={12} className="text-[#00E5FF] shrink-0" />
-                          <span className="shrink-0">
-                            {cCount > 0 ? `Comments · ${cCount}` : 'Add a comment'}
-                          </span>
-                          {postComments.length > 0 && (
-                            <span className="text-zinc-300 font-normal truncate">
-                              — {getDisplayName(postComments[0].user) || 'User'}:{' '}
-                              {postComments[0].content || postComments[0].text}
-                            </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => toggleSave(m.id)}
+                            className={`min-h-[44px] px-2.5 rounded-xl flex items-center gap-1 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] ${
+                              isSaved
+                                ? 'text-[#00E5FF] bg-[#00E5FF]/10'
+                                : 'text-zinc-300 hover:bg-white/[0.06]'
+                            }`}
+                            aria-label={isSaved ? 'Remove from saved' : 'Save Chronicle'}
+                          >
+                            <Bookmark size={17} className={isSaved ? 'fill-[#00E5FF]' : ''} />
+                          </button>
+
+                          {(isVideo || photoUrls.length > 0) && (
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadMoment(m)}
+                              className="min-h-[44px] px-2.5 rounded-xl text-zinc-300 hover:text-[#00E5FF] hover:bg-white/[0.06] flex items-center gap-1 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                              aria-label={isVideo ? 'Save video with LetChat FLOW watermark' : 'Save media'}
+                              title={isVideo ? 'Save video with LetChat FLOW logo' : 'Save photo'}
+                            >
+                              <Download size={17} />
+                            </button>
                           )}
-                          <ChevronUp size={12} className="text-zinc-400 shrink-0" />
-                        </button>
-                      </div>
-                    )}
 
-                    <div className="flex items-center justify-between gap-2 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => openSoundSheet(m)}
-                        className="flex items-center gap-2 min-w-0 text-left group"
-                        title="Tap to preview or use this sound"
-                      >
-                        <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-[#7C3AED] to-[#00E5FF] flex items-center justify-center animate-spin shrink-0">
-                          <Music2 size={12} className="text-white" />
+                          <button
+                            type="button"
+                            onClick={() => openShareDrawer(m)}
+                            className="min-h-[44px] px-3 rounded-xl text-zinc-300 hover:text-white hover:bg-white/[0.06] flex items-center gap-1.5 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                            aria-label="Share Chronicle"
+                          >
+                            <Share2 size={17} />
+                            <span className="hidden sm:inline">Share</span>
+                          </button>
                         </div>
-                        <span className="text-xs font-semibold text-white/95 group-hover:text-[#00E5FF] truncate drop-shadow transition">
-                          {m.music_name || 'Original Sound'}
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setReportTarget({
-                            contentType: 'moment',
-                            contentId: m.id,
-                            reportedUserId: m.user_id,
-                            contentText: m.caption || m.text,
-                          })
-                        }
-                        className="text-[11px] text-zinc-300/80 hover:text-white flex items-center gap-1 shrink-0"
-                      >
-                        <Flag size={11} />
-                      </button>
-                    </div>
-                  </div>
-                  </>
-                  )}
-                  </div>
-
-                  {/* Dedicated Comment Section Directly Under Active Video (composer sits right under video, not at screen bottom) */}
-                  {isCommentsExpanded && (
-                    <div
-                      onClick={(e) => e.stopPropagation()}
-                      onTouchStart={(e) => e.stopPropagation()}
-                      onWheel={(e) => e.stopPropagation()}
-                      className="flex-1 min-h-0 w-full bg-[#0D0D14] border-t border-white/15 flex flex-col z-20"
-                    >
-                      <div className="px-3.5 py-2 flex items-center justify-between border-b border-white/[0.08] shrink-0">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <MessageCircle size={14} className="text-[#00E5FF] shrink-0" />
-                          <span className="text-xs font-extrabold text-white">Comments</span>
-                          <span className="text-[11px] font-bold text-zinc-400 tabular-nums">
-                            · {cCount}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setExpandedCommentMomentId(null)}
-                          className="w-7 h-7 rounded-lg bg-white/[0.06] hover:bg-white/15 flex items-center justify-center text-zinc-300 hover:text-white"
-                          aria-label="Close comments"
-                        >
-                          <X size={14} />
-                        </button>
                       </div>
 
-                      {/* Reply Composer directly beneath the video (top of comment section, not at screen bottom) */}
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          submitMomentComment(inlineInputVal, undefined, undefined, m);
-                        }}
-                        className="px-3 py-2 border-b border-white/[0.08] bg-[#13131E] flex items-center gap-1.5 shrink-0"
-                      >
-                        <WeChatHoldToRecordButton
-                          compact
-                          iconColor="#00E5FF"
-                          onSendVoice={(file, durSec) =>
-                            handleVoiceCommentSend(file, durSec, m)
-                          }
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setInlineStickerMomentId((prev) => (prev === m.id ? null : m.id))
-                          }
-                          className="w-8 h-8 rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center text-[#00E5FF] shrink-0"
-                          aria-label="Sticker"
-                        >
-                          <Sticker size={15} />
-                        </button>
-                        <input
-                          type="text"
-                          value={inlineInputVal}
-                          onChange={(e) =>
-                            setInlineCommentInputs((prev) => ({
-                              ...prev,
-                              [m.id]: e.target.value,
-                            }))
-                          }
-                          placeholder="Write a comment..."
-                          className="flex-1 min-w-0 px-3 min-h-[38px] rounded-xl bg-white/[0.06] border border-white/10 text-xs text-white placeholder:text-zinc-500 outline-none focus:border-[#00E5FF]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            openKeyboard({
-                              id: `moment-inline-comment-${m.id}`,
-                              label: 'Comment on Moment',
-                              placeholder: 'Write a comment...',
-                              text: inlineInputVal,
-                              sendLabel: 'Post',
-                              allowEmptySubmit: false,
-                              onChange: (nextVal) =>
-                                setInlineCommentInputs((prev) => ({
-                                  ...prev,
-                                  [m.id]: nextVal,
-                                })),
-                              onSubmit: (finalText) =>
-                                submitMomentComment(finalText, undefined, undefined, m),
-                            })
-                          }
-                          className="w-8 h-8 rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center text-zinc-300 shrink-0"
-                          title="FLOW Keyboard"
-                          aria-label="FLOW Keyboard"
-                        >
-                          <Keyboard size={15} />
-                        </button>
-                        <button
-                          type="submit"
-                          disabled={!inlineInputVal.trim()}
-                          className="w-9 h-9 rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white flex items-center justify-center disabled:opacity-45 shrink-0"
-                          aria-label="Post comment"
-                        >
-                          <Send size={14} />
-                        </button>
-                      </form>
+                      {/* WeChat-Style Likes & Inline Comments Box directly inside the Chronicle Card */}
+                      {(isCommentsExpanded || postComments.length > 0 || (m.likes_count || 0) > 0) && (
+                        <div className="rounded-2xl bg-[#0B0B11] border border-white/[0.08] p-3 space-y-2.5">
+                          {(m.likes_count || 0) > 0 && (
+                            <div className="flex items-center gap-2 text-xs text-zinc-300 pb-2 border-b border-white/[0.06]">
+                              <Heart size={13} className="text-pink-400 fill-pink-500 shrink-0" />
+                              <span className="font-semibold">
+                                {m.likes_count}{' '}
+                                {m.likes_count === 1 ? 'person liked this' : 'people liked this'}
+                                {isLiked ? ' (including you)' : ''}
+                              </span>
+                            </div>
+                          )}
 
-                      {isInlineStickerOpen && (
-                        <div className="border-b border-white/10 max-h-44 overflow-y-auto overscroll-contain shrink-0">
-                          <StickerPicker
-                            onClose={() => setInlineStickerMomentId(null)}
-                            onSelectSticker={(url) =>
-                              submitMomentComment('', url, undefined, m)
-                            }
-                          />
-                        </div>
-                      )}
-
-                      {/* Scrollable Replies for this moment_id */}
-                      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3.5 py-2.5 space-y-2.5">
-                        {isCommentsLoading && postComments.length === 0 ? (
-                          <p className="text-xs text-zinc-500 text-center py-6">
-                            Loading comments...
-                          </p>
-                        ) : postComments.length === 0 ? (
-                          <p className="text-xs text-zinc-500 text-center py-6">
-                            No comments yet. Be the first to reply!
-                          </p>
-                        ) : (
-                          postComments.map((c) => {
-                            const commentUserName =
-                              getDisplayName(c.user) ||
-                              (c.user_id === profile?.id
-                                ? getDisplayName(profile) || 'You'
-                                : 'User');
-                            const replyBody = c.content || c.text;
-                            return (
-                              <div key={c.id} className="flex items-start gap-2.5">
+                          {isCommentsExpanded && (
+                            <>
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  submitMomentComment(inlineInputVal, undefined, undefined, m);
+                                }}
+                                className="flex items-center gap-1.5"
+                              >
+                                <WeChatHoldToRecordButton
+                                  compact
+                                  iconColor="#00E5FF"
+                                  onSendVoice={(file, durSec) =>
+                                    handleVoiceCommentSend(file, durSec, m)
+                                  }
+                                />
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    openUserProfile(c.user || { id: c.user_id }, 'moments')
+                                    setInlineStickerMomentId((prev) => (prev === m.id ? null : m.id))
                                   }
-                                  className="shrink-0 rounded-full hover:opacity-90 cursor-pointer"
-                                  aria-label={`View ${commentUserName} profile`}
+                                  className="w-10 h-10 rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center text-[#00E5FF] shrink-0"
+                                  aria-label="Sticker"
                                 >
-                                  <ProfileAvatar
-                                    profile={c.user}
-                                    fallbackName={commentUserName}
-                                    sizeClass="w-7 h-7 text-[10px]"
-                                    roundedClass="rounded-full"
-                                    badgeSize={10}
-                                  />
+                                  <Sticker size={16} />
                                 </button>
-                                <div className="flex-1 min-w-0 bg-white/[0.04] border border-white/10 rounded-2xl px-3 py-2">
-                                  <div className="flex items-center justify-between gap-2">
+                                <input
+                                  type="text"
+                                  value={inlineInputVal}
+                                  onChange={(e) =>
+                                    setInlineCommentInputs((prev) => ({
+                                      ...prev,
+                                      [m.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Write a comment..."
+                                  className="flex-1 min-w-0 px-3 min-h-[42px] rounded-xl bg-white/[0.06] border border-white/10 text-xs text-white placeholder:text-zinc-500 outline-none focus:border-[#00E5FF]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openKeyboard({
+                                      id: `chronicle-comment-${m.id}`,
+                                      label: 'Comment on Chronicle',
+                                      placeholder: 'Write a comment...',
+                                      text: inlineInputVal,
+                                      sendLabel: 'Post',
+                                      allowEmptySubmit: false,
+                                      onChange: (nextVal) =>
+                                        setInlineCommentInputs((prev) => ({
+                                          ...prev,
+                                          [m.id]: nextVal,
+                                        })),
+                                      onSubmit: (finalText) =>
+                                        submitMomentComment(finalText, undefined, undefined, m),
+                                    })
+                                  }
+                                  className="w-10 h-10 rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center text-zinc-300 shrink-0"
+                                  title="FLOW Keyboard"
+                                  aria-label="FLOW Keyboard"
+                                >
+                                  <Keyboard size={16} />
+                                </button>
+                                <button
+                                  type="submit"
+                                  disabled={!inlineInputVal.trim()}
+                                  className="w-10 h-10 rounded-xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white flex items-center justify-center disabled:opacity-45 shrink-0"
+                                  aria-label="Post comment"
+                                >
+                                  <Send size={15} />
+                                </button>
+                              </form>
+
+                              {isInlineStickerOpen && (
+                                <div className="border border-white/10 rounded-xl max-h-44 overflow-y-auto overscroll-contain">
+                                  <StickerPicker
+                                    onClose={() => setInlineStickerMomentId(null)}
+                                    onSelectSticker={(url) =>
+                                      submitMomentComment('', url, undefined, m)
+                                    }
+                                  />
+                                </div>
+                              )}
+                            </>
+                          )}
+
+                          {isCommentsLoading && postComments.length === 0 ? (
+                            <p className="text-xs text-zinc-400 py-1">Loading comments...</p>
+                          ) : postComments.length === 0 && isCommentsExpanded ? (
+                            <p className="text-xs text-zinc-400 py-1">
+                              No comments yet. Start the conversation!
+                            </p>
+                          ) : (
+                            <div className="space-y-2">
+                              {(isCommentsExpanded ? postComments : postComments.slice(0, 3)).map((c) => {
+                                const commentUserName =
+                                  getDisplayName(c.user) ||
+                                  (c.user_id === profile?.id
+                                    ? getDisplayName(profile) || 'You'
+                                    : 'Member');
+                                const replyBody = c.content || c.text;
+                                return (
+                                  <div key={c.id} className="flex items-start gap-2">
                                     <button
                                       type="button"
                                       onClick={() =>
                                         openUserProfile(c.user || { id: c.user_id }, 'moments')
                                       }
-                                      className="inline-flex items-center gap-1 text-xs font-bold text-[#00E5FF] hover:underline truncate cursor-pointer"
+                                      className="shrink-0 rounded-full hover:opacity-90 mt-0.5"
+                                      aria-label={`View ${commentUserName} profile`}
                                     >
-                                      <span>{commentUserName}</span>
-                                      <VerifiedNameBadge
-                                        isVerified={c.user?.is_verified}
-                                        username={c.user?.username}
-                                        size={11}
+                                      <ProfileAvatar
+                                        profile={c.user}
+                                        fallbackName={commentUserName}
+                                        sizeClass="w-7 h-7 text-[10px]"
+                                        roundedClass="rounded-full"
+                                        badgeSize={9}
                                       />
                                     </button>
-                                    <div className="flex items-center gap-2 shrink-0">
-                                      <span className="text-[10px] text-zinc-500">
-                                        {new Date(c.created_at).toLocaleTimeString([], {
-                                          hour: 'numeric',
-                                          minute: '2-digit',
-                                        })}
-                                      </span>
-                                      {c.user_id === profile?.id && (
+                                    <div className="flex-1 min-w-0">
+                                      <div className="flex items-center justify-between gap-2">
                                         <button
                                           type="button"
-                                          onClick={() => deleteOwnComment(c.id, m)}
-                                          className="text-zinc-500 hover:text-red-400 p-0.5"
-                                          aria-label="Delete comment"
+                                          onClick={() =>
+                                            openUserProfile(c.user || { id: c.user_id }, 'moments')
+                                          }
+                                          className="inline-flex items-center gap-1 text-xs font-bold text-[#00E5FF] hover:underline truncate"
                                         >
-                                          <Trash2 size={12} />
+                                          <span>{commentUserName}</span>
+                                          <VerifiedNameBadge
+                                            isVerified={c.user?.is_verified}
+                                            username={c.user?.username}
+                                            size={11}
+                                          />
                                         </button>
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                          <span className="text-[11px] text-zinc-500">
+                                            {formatChronicleTime(c.created_at)}
+                                          </span>
+                                          {c.user_id === profile?.id ? (
+                                            <button
+                                              type="button"
+                                              onClick={() => deleteOwnComment(c.id, m)}
+                                              className="p-1.5 text-zinc-500 hover:text-red-400"
+                                              aria-label="Delete comment"
+                                            >
+                                              <Trash2 size={13} />
+                                            </button>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setReportTarget({
+                                                  contentType: 'comment',
+                                                  contentId: c.id,
+                                                  reportedUserId: c.user_id,
+                                                  contentText: replyBody,
+                                                })
+                                              }
+                                              className="p-1.5 text-zinc-500 hover:text-amber-300"
+                                              aria-label="Report comment"
+                                              title="Report comment"
+                                            >
+                                              <Flag size={12} />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                      {c.sticker_url && (
+                                        <img
+                                          src={c.sticker_url}
+                                          alt="Sticker"
+                                          className="w-16 h-16 object-contain mt-1 rounded-xl"
+                                        />
+                                      )}
+                                      {c.voice_url ? (
+                                        <div className="mt-1.5">
+                                          <VoiceNotePlayer
+                                            url={c.voice_url}
+                                            duration={c.duration}
+                                            isMine={c.user_id === profile?.id}
+                                            compact
+                                          />
+                                        </div>
+                                      ) : (
+                                        replyBody && (
+                                          <p className="text-xs text-zinc-200 mt-0.5 break-words leading-relaxed">
+                                            {replyBody}
+                                          </p>
+                                        )
                                       )}
                                     </div>
                                   </div>
-                                  {c.sticker_url && (
-                                    <img
-                                      src={c.sticker_url}
-                                      alt="Sticker"
-                                      className="w-16 h-16 object-contain mt-1 rounded-xl"
-                                    />
-                                  )}
-                                  {c.voice_url ? (
-                                    <div className="mt-1.5">
-                                      <VoiceNotePlayer
-                                        url={c.voice_url}
-                                        duration={c.duration}
-                                        isMine={c.user_id === profile?.id}
-                                        compact
-                                      />
-                                    </div>
-                                  ) : (
-                                    replyBody && (
-                                      <p className="text-xs text-zinc-200 mt-0.5 break-words">
-                                        {replyBody}
-                                      </p>
-                                    )
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </section>
-              );
-            })
-          )}
-        </div>
-      )}
+                                );
+                              })}
+                              {!isCommentsExpanded && postComments.length > 3 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    fetchCommentsForMoment(m.id, true);
+                                    setExpandedCommentMomentId(m.id);
+                                  }}
+                                  className="text-xs font-bold text-[#00E5FF] hover:underline pt-1"
+                                >
+                                  View all {postComments.length} comments
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
 
-      {subTab === 'search' && (
-        <SearchMomentsView
-          moments={visibleMoments}
-          initialQuery={searchSeed}
-          followingIds={followingIds}
-          onToggleFollow={toggleFollow}
-          onSelectMoment={jumpToMomentInFeed}
-        />
-      )}
+        {subTab === 'search' && (
+          <SearchMomentsView
+            moments={visibleMoments}
+            initialQuery={searchSeed}
+            followingIds={followingIds}
+            onToggleFollow={toggleFollow}
+            onSelectMoment={jumpToMomentInFeed}
+          />
+        )}
 
-      {subTab === 'news' && <NewsMomentsView />}
+        {subTab === 'news' && <NewsMomentsView />}
       </div>
 
-      {/* Moments Bottom Navigation Bar: Moments | Search | Gold + | News | My Posts */}
+      {/* Chronicles Bottom Navigation Bar: Chronicles | Search | Gold + | News | My Posts */}
       <nav className="h-16 shrink-0 border-t border-white/10 bg-[#0A0A0A]/95 grid grid-cols-5 items-center px-1 z-30">
         <button
           type="button"
@@ -1878,8 +1964,8 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
           {subTab === 'forYou' && (
             <span className="absolute top-0 w-7 h-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF]" />
           )}
-          <Film size={19} strokeWidth={subTab === 'forYou' ? 2.4 : 1.8} />
-          <span>Moments</span>
+          <Compass size={19} strokeWidth={subTab === 'forYou' ? 2.4 : 1.8} />
+          <span>Chronicles</span>
         </button>
 
         <button
@@ -1900,9 +1986,9 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
           <button
             type="button"
             onClick={() => handleOpenCreateModal(null, null, 'camera')}
-            className="w-12 h-10 rounded-2xl bg-gradient-to-br from-[#FEF08A] via-[#F59E0B] to-[#B45309] text-[#1C1003] flex items-center justify-center ring-2 ring-[#FDE047]/65 shadow-[0_0_18px_rgba(245,158,11,0.5)] hover:brightness-105 active:scale-95 transition"
-            aria-label="Open Camera & Editor to Create Moment"
-            title="Create Moment (Camera & Editor)"
+            className="w-12 h-11 rounded-2xl bg-gradient-to-br from-[#FEF08A] via-[#F59E0B] to-[#B45309] text-[#1C1003] flex items-center justify-center ring-2 ring-[#FDE047]/65 shadow-[0_0_18px_rgba(245,158,11,0.5)] hover:brightness-105 active:scale-95 transition"
+            aria-label="Create Chronicle"
+            title="Create Chronicle (Photos & Video)"
           >
             <Plus size={22} strokeWidth={2.75} />
           </button>
@@ -1934,7 +2020,108 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
         </button>
       </nav>
 
-      {/* My Moments Space */}
+      {/* Photo Gallery Lightbox */}
+      {lightbox && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/95 flex flex-col"
+          onClick={() => setLightbox(null)}
+        >
+          <div
+            className="px-4 py-3 flex items-center justify-between gap-3 border-b border-white/10"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span className="text-xs font-bold text-zinc-200 tabular-nums">
+              {lightbox.index + 1} / {lightbox.images.length}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  const targetUrl = lightbox.images[lightbox.index];
+                  showToast('Saving photo with LetChat FLOW watermark...', 'info');
+                  await fastSaveMedia(targetUrl, `letchat-chronicle-photo-${lightbox.index + 1}.jpg`, {
+                    brandImage: true,
+                    creatorHandle: lightbox.creatorHandle,
+                  });
+                  showToast('Photo saved!', 'success');
+                }}
+                className="min-h-[44px] px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-[#00E5FF] flex items-center gap-1.5"
+              >
+                <Download size={15} />
+                <span>Save</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setLightbox(null)}
+                className="w-11 h-11 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center text-white"
+                aria-label="Close photo viewer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+          </div>
+
+          <div
+            className="flex-1 min-h-0 relative flex items-center justify-center p-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img
+              src={lightbox.images[lightbox.index]}
+              alt={lightbox.caption || `Photo ${lightbox.index + 1}`}
+              className="max-w-full max-h-full object-contain rounded-xl"
+            />
+            {lightbox.images.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightbox((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            index: (prev.index - 1 + prev.images.length) % prev.images.length,
+                          }
+                        : null
+                    )
+                  }
+                  className="absolute left-3 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-black/70 border border-white/20 flex items-center justify-center text-white hover:bg-black"
+                  aria-label="Previous photo"
+                >
+                  <ChevronLeft size={22} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightbox((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            index: (prev.index + 1) % prev.images.length,
+                          }
+                        : null
+                    )
+                  }
+                  className="absolute right-3 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-black/70 border border-white/20 flex items-center justify-center text-white hover:bg-black"
+                  aria-label="Next photo"
+                >
+                  <ChevronRight size={22} />
+                </button>
+              </>
+            )}
+          </div>
+
+          {lightbox.caption && (
+            <div
+              className="px-4 py-3 border-t border-white/10 text-xs text-zinc-200 max-h-24 overflow-y-auto"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {lightbox.caption}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* My Chronicles Space */}
       {showMyMoments && (
         <MyMomentsView
           myMoments={myMoments}
@@ -1950,7 +2137,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
         />
       )}
 
-      {/* Create / Record Moment Modal */}
+      {/* Create / Record Chronicle Modal */}
       {showCreateModal && (
         <CreateMomentModal
           initialDraft={editingDraft}
@@ -1969,15 +2156,14 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                 : profile || undefined,
             };
             setMoments((prev) => {
-              const next = [...prev.filter((m) => m.id !== hydrated.id), hydrated];
+              const next = [hydrated, ...prev.filter((m) => m.id !== hydrated.id)];
               setCachedMoments(next);
               return next;
             });
             setSubTab('forYou');
             setTimeout(() => {
-              const targetEl = slideRefs.current[hydrated.id];
-              if (targetEl) {
-                targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              if (feedContainerEl) {
+                feedContainerEl.scrollTo({ top: 0, behavior: 'smooth' });
               }
               if (hydrated.video_url) {
                 setManualPlay(hydrated.id);
@@ -2053,7 +2239,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
               <button
                 type="button"
                 onClick={closeSoundSheet}
-                className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
+                className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
                 aria-label="Close sound sheet"
               >
                 <X size={16} />
@@ -2088,7 +2274,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                   setSoundSheetPlaying(true);
                   audio.play().catch(() => setSoundSheetPlaying(false));
                 }}
-                className="flex-1 min-h-[42px] rounded-2xl bg-white/[0.08] hover:bg-white/15 border border-white/10 text-xs font-bold flex items-center justify-center gap-1.5"
+                className="flex-1 min-h-[44px] rounded-2xl bg-white/[0.08] hover:bg-white/15 border border-white/10 text-xs font-bold flex items-center justify-center gap-1.5"
               >
                 {soundSheetPlaying ? (
                   <>
@@ -2133,7 +2319,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                   closeSoundSheet();
                   handleOpenCreateModal(null, trackToUse);
                 }}
-                className="flex-1 min-h-[42px] rounded-2xl bg-gradient-to-r from-[#FE2C55] to-[#7C3AED] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-lg"
+                className="flex-1 min-h-[44px] rounded-2xl bg-gradient-to-r from-[#FE2C55] to-[#7C3AED] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-lg"
               >
                 <Music2 size={15} /> Use this sound
               </button>
@@ -2142,9 +2328,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
         </div>
       )}
 
-
-
-      {/* Share Moment Sheet */}
+      {/* Share Chronicle Sheet */}
       {shareMoment && (
         <div
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center"
@@ -2155,11 +2339,11 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
             className="w-full sm:max-w-md max-h-[75vh] bg-[#12121A] border border-white/10 rounded-t-3xl sm:rounded-3xl flex flex-col overflow-hidden"
           >
             <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
-              <p className="font-bold text-sm">Share Moment</p>
+              <p className="font-bold text-sm">Share Chronicle</p>
               <button
                 type="button"
                 onClick={() => setShareMoment(null)}
-                className="w-8 h-8 rounded-xl bg-white/5 flex items-center justify-center text-zinc-400 hover:text-white"
+                className="w-10 h-10 rounded-xl bg-white/5 flex items-center justify-center text-zinc-400 hover:text-white"
               >
                 <X size={16} />
               </button>
@@ -2170,21 +2354,26 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                 <button
                   type="button"
                   onClick={async () => {
+                    const images = extractChronicleImages(shareMoment);
                     const link =
                       shareMoment.video_url ||
+                      images[0] ||
                       shareMoment.media_url ||
                       shareMoment.image_url ||
                       window.location.href;
                     const ok = await copyToClipboard(link);
-                    if (ok) showToast('Moment link copied!', 'success');
+                    if (ok) showToast('Chronicle link copied!', 'success');
                     setShareMoment(null);
                   }}
-                  className="p-3 rounded-2xl bg-white/[0.05] hover:bg-white/[0.09] border border-white/10 flex items-center justify-center gap-2 text-xs font-bold"
+                  className="p-3 min-h-[44px] rounded-2xl bg-white/[0.05] hover:bg-white/[0.09] border border-white/10 flex items-center justify-center gap-2 text-xs font-bold"
                 >
                   <Copy size={15} className="text-[#00E5FF]" />
                   <span>Copy Link</span>
                 </button>
-                {(shareMoment.video_url || shareMoment.media_url || shareMoment.image_url) && (
+                {(shareMoment.video_url ||
+                  extractChronicleImages(shareMoment).length > 0 ||
+                  shareMoment.media_url ||
+                  shareMoment.image_url) && (
                   <button
                     type="button"
                     onClick={async () => {
@@ -2192,7 +2381,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                       setShareMoment(null);
                       await handleDownloadMoment(target);
                     }}
-                    className="p-3 rounded-2xl bg-[#00E5FF]/15 hover:bg-[#00E5FF]/25 border border-[#00E5FF]/30 flex items-center justify-center gap-2 text-xs font-bold text-[#00E5FF]"
+                    className="p-3 min-h-[44px] rounded-2xl bg-[#00E5FF]/15 hover:bg-[#00E5FF]/25 border border-[#00E5FF]/30 flex items-center justify-center gap-2 text-xs font-bold text-[#00E5FF]"
                   >
                     <Download size={15} />
                     <span>
@@ -2214,7 +2403,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                         type="button"
                         disabled={sendingShareTo === `grp_${g.id}`}
                         onClick={() => shareMomentToGroup(g)}
-                        className="w-full p-2.5 rounded-2xl bg-white/[0.03] hover:bg-white/[0.08] border border-white/10 flex items-center justify-between text-xs font-semibold"
+                        className="w-full p-2.5 min-h-[44px] rounded-2xl bg-white/[0.03] hover:bg-white/[0.08] border border-white/10 flex items-center justify-between text-xs font-semibold"
                       >
                         <span className="truncate">{g.name}</span>
                         <span className="text-[#00E5FF]">Send</span>
@@ -2236,7 +2425,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                         type="button"
                         disabled={sendingShareTo === `dm_${f.id}`}
                         onClick={() => shareMomentToFriend(f)}
-                        className="w-full p-2.5 rounded-2xl bg-white/[0.03] hover:bg-white/[0.08] border border-white/10 flex items-center justify-between text-xs font-semibold"
+                        className="w-full p-2.5 min-h-[44px] rounded-2xl bg-white/[0.03] hover:bg-white/[0.08] border border-white/10 flex items-center justify-between text-xs font-semibold"
                       >
                         <span className="truncate">
                           {f.full_name || f.name} (@{f.username})
@@ -2252,6 +2441,7 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
         </div>
       )}
 
+      <PrivacyPolicyModal open={showPrivacy} onClose={() => setShowPrivacy(false)} />
       <ReportModal target={reportTarget} onClose={() => setReportTarget(null)} />
     </div>
   );

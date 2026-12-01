@@ -27,6 +27,7 @@ import { ProfileUserTarget, UserProfileMode, useUserProfile } from '../../contex
 import { MomentItem, Profile, ReportTarget } from '../../types';
 import { loadFriendshipsAndRequests, normalizeProfileRecord } from '../../utils/friendService';
 import {
+  extractChronicleImages,
   getCachedProfile,
   getDisplayName,
   getUsernameHandle,
@@ -380,7 +381,6 @@ export default function UserProfileModal({
     'On LetChat FLOW'
   ).trim();
   const bioText = (resolvedProfile.bio || '').trim();
-  const phoneText = (resolvedProfile.phone || '').trim();
   const isBlocked = prefs.blockedUserIds.includes(targetId);
   const isPinnedAccount = prefs.pinnedAccountIds.includes(targetId);
   const shownList = activeTab === 'videos' ? postedMoments : likedMoments;
@@ -747,19 +747,14 @@ export default function UserProfileModal({
                 </div>
               )}
 
-              <div className="p-4 flex items-center justify-between gap-3">
-                <div className="space-y-0.5 min-w-0">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
-                    <Phone size={12} className="text-[#7C3AED]" /> Phone
-                  </p>
-                  <p className="text-sm font-semibold text-white truncate">
-                    {phoneText || 'Not shared'}
-                  </p>
-                </div>
-                {handle && (
+              {handle && (
+                <div className="p-4 flex items-center justify-between gap-3">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                    Username
+                  </span>
                   <span className="text-xs font-semibold text-[#00E5FF] shrink-0">{handle}</span>
-                )}
-              </div>
+                </div>
+              )}
 
               <div className="p-4 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2 text-xs text-zinc-300">
@@ -846,11 +841,6 @@ export default function UserProfileModal({
                 {aboutText && (
                   <p className="text-xs text-zinc-300 pt-1 max-w-sm mx-auto leading-relaxed">
                     {aboutText}
-                  </p>
-                )}
-                {phoneText && (
-                  <p className="text-[11px] text-zinc-400 pt-0.5 flex items-center justify-center gap-1">
-                    <Phone size={11} className="text-[#00E5FF]" /> {phoneText}
                   </p>
                 )}
               </div>
@@ -1009,63 +999,64 @@ export default function UserProfileModal({
                   ) : (
                     <Heart size={28} className="mx-auto text-zinc-600" />
                   )}
-                  <p className="text-sm font-bold text-zinc-300">
-                    {activeTab === 'videos' ? 'No Moments posted yet' : 'No liked Moments yet'}
-                  </p>
-                  <p className="text-xs text-zinc-500">
-                    {activeTab === 'videos'
-                      ? 'Posts shared to Moments appear right here.'
-                      : 'Videos liked on Moments show up here.'}
-                  </p>
-                </div>
-              ) : (
-                <div className="grid grid-cols-3 gap-1">
-                  {shownList.map((m) => {
-                    const isVideo = Boolean(m.video_url);
-                    const mediaUrl = m.video_url || m.media_url || m.image_url;
-                    const thumbUrl = m.thumbnail_url || m.image_url;
+                <p className="text-sm font-bold text-zinc-300">
+                  {activeTab === 'videos' ? 'No Chronicles posted yet' : 'No liked Chronicles yet'}
+                </p>
+                <p className="text-xs text-zinc-500">
+                  {activeTab === 'videos'
+                    ? 'Posts shared to Chronicles appear right here.'
+                    : 'Posts liked on Chronicles show up here.'}
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-1">
+                {shownList.map((m) => {
+                  const isVideo = Boolean(m.video_url);
+                  const photoUrls = !isVideo ? extractChronicleImages(m) : [];
+                  const mediaUrl = m.video_url || photoUrls[0] || m.image_url;
+                  const thumbUrl = m.thumbnail_url || photoUrls[0] || m.image_url;
 
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => setSelectedMoment(m)}
-                        className="relative aspect-[9/14] rounded-lg overflow-hidden bg-[#12121A] border border-white/10 text-left group"
-                      >
-                        {isVideo && mediaUrl ? (
-                          <>
-                            {thumbUrl && (
-                              <img
-                                src={thumbUrl}
-                                alt={m.caption || 'Video'}
-                                className="absolute inset-0 w-full h-full object-cover"
-                              />
-                            )}
-                            <video
-                              src={
-                                mediaUrl.startsWith('http') && !mediaUrl.includes('#')
-                                  ? `${mediaUrl}#t=0.05`
-                                  : mediaUrl
-                              }
-                              poster={thumbUrl || undefined}
-                              muted
-                              playsInline
-                              preload="metadata"
-                              className="relative z-[1] w-full h-full object-cover"
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setSelectedMoment(m)}
+                      className="relative aspect-[9/14] rounded-lg overflow-hidden bg-[#12121A] border border-white/10 text-left group"
+                    >
+                      {isVideo && mediaUrl ? (
+                        <>
+                          {thumbUrl && (
+                            <img
+                              src={thumbUrl}
+                              alt={m.caption || 'Video'}
+                              className="absolute inset-0 w-full h-full object-cover"
                             />
-                          </>
-                        ) : mediaUrl ? (
-                          <img
-                            src={mediaUrl}
-                            alt={m.caption || 'Moment'}
-                            loading="lazy"
-                            className="w-full h-full object-cover"
+                          )}
+                          <video
+                            src={
+                              mediaUrl.startsWith('http') && !mediaUrl.includes('#')
+                                ? `${mediaUrl}#t=0.05`
+                                : mediaUrl
+                            }
+                            poster={thumbUrl || undefined}
+                            muted
+                            playsInline
+                            preload="metadata"
+                            className="relative z-[1] w-full h-full object-cover"
                           />
-                        ) : (
-                          <div className="w-full h-full p-2 flex items-center justify-center bg-gradient-to-br from-[#7C3AED]/35 to-[#00E5FF]/20 text-[11px] font-semibold text-center leading-snug">
-                            <span className="line-clamp-4">{m.caption || m.text}</span>
-                          </div>
-                        )}
+                        </>
+                      ) : mediaUrl ? (
+                        <img
+                          src={mediaUrl}
+                          alt={m.caption || 'Chronicle'}
+                          loading="lazy"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full p-2 flex items-center justify-center bg-gradient-to-br from-[#7C3AED]/35 to-[#00E5FF]/20 text-[11px] font-semibold text-center leading-snug">
+                          <span className="line-clamp-4">{m.caption || m.text}</span>
+                        </div>
+                      )}
 
                         <div className="absolute inset-0 z-[2] bg-gradient-to-t from-black/75 via-transparent to-black/20" />
 
@@ -1122,10 +1113,10 @@ export default function UserProfileModal({
                 loop
                 className="w-full h-full object-contain bg-black"
               />
-            ) : selectedMoment.media_url || selectedMoment.image_url ? (
+            ) : extractChronicleImages(selectedMoment).length > 0 ? (
               <img
-                src={selectedMoment.media_url || selectedMoment.image_url || undefined}
-                alt={selectedMoment.caption || 'Moment'}
+                src={extractChronicleImages(selectedMoment)[0]}
+                alt={selectedMoment.caption || 'Chronicle'}
                 className="w-full h-full object-contain bg-black"
               />
             ) : (

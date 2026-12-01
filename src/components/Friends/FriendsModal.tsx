@@ -62,7 +62,7 @@ export default function FriendsModal({
   const [incomingIds, setIncomingIds] = useState<Set<string>>(new Set());
   const [loadingList, setLoadingList] = useState(false);
 
-  // Search by username or phone
+  // Search by username or name
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<Profile[]>([]);
@@ -189,7 +189,7 @@ export default function FriendsModal({
           <div>
             <h2 className="font-extrabold text-base text-white">Friends &amp; Connections</h2>
             <p className="text-[11px] text-zinc-400">
-              Add real friends via username, phone, or QR code
+              Add real friends via @username or QR code
             </p>
           </div>
           <button
@@ -252,7 +252,7 @@ export default function FriendsModal({
                   </div>
                   <p className="text-sm font-bold text-white">No accepted friends yet</p>
                   <p className="text-xs text-zinc-400 max-w-xs mx-auto">
-                    Search by username or phone number, or scan a friend&apos;s QR code to connect.
+                    Search by @username or name, or scan a friend&apos;s QR code to connect.
                   </p>
                   <div className="flex items-center justify-center gap-2 pt-1">
                     <button
@@ -473,7 +473,7 @@ export default function FriendsModal({
                   <input
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search @username, name, or +phone..."
+                    placeholder="Search @username or name..."
                     className="w-full pl-9 pr-3 min-h-[42px] rounded-2xl border border-white/15 bg-white/5 text-xs text-white outline-none focus:border-[#00E5FF]"
                   />
                 </div>
@@ -488,7 +488,7 @@ export default function FriendsModal({
 
               {searchResults.length === 0 ? (
                 <p className="text-xs text-zinc-500 text-center py-6">
-                  Enter a username (e.g. kofi) or phone number (+233...) to find real users.
+                  Enter a @username or name (e.g. kofi) to find real users.
                 </p>
               ) : (
                 <div className="space-y-2">
@@ -528,7 +528,6 @@ export default function FriendsModal({
                             </p>
                             <p className="text-xs text-[#00E5FF] truncate">
                               {userHandle}
-                              {user.phone ? ` · ${user.phone}` : ''}
                             </p>
                           </div>
                         </button>

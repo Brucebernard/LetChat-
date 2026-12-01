@@ -5,7 +5,7 @@ export const COMMUNITY_RULES = [
   'Respect everyone. Harassment, hate speech, threats, and bullying are strictly prohibited.',
   'No nudity, sexually explicit content, or graphic violence.',
   'Zero tolerance for scams, phishing links, fake Mobile Money (MoMo) promos, or fraud.',
-  'No spam or automated flooding in Chats or Moments.',
+  'No spam or automated flooding in Chats or Chronicles.',
   'Do not share false news or impersonate other users or officials.',
   'Content receiving 3+ community reports is automatically hidden pending administrator review.',
   'Administrators reserve the right to warn, mute, delete content, or permanently ban violators.',

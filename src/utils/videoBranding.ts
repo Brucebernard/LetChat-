@@ -16,11 +16,11 @@ export interface ExternalWatermarkAnalysis {
 }
 
 const EXTERNAL_APP_PATTERNS: { pattern: RegExp; label: string }[] = [
-  { pattern: /\b(tiktok|snaptik|ssstik|tikmate|musically|ttdown)\b/i, label: 'TikTok' },
-  { pattern: /\b(reels|insta|igdown|instasave|instagram)\b/i, label: 'Instagram Reels' },
-  { pattern: /\b(capcut|inshot|kinemaster|vivavideo|splice)\b/i, label: 'CapCut / Editor' },
-  { pattern: /\b(shorts|ytshorts|ytdown|yt5s|savefrom)\b/i, label: 'YouTube Shorts' },
-  { pattern: /\b(likee|kwai|moj|snapchat|fbdown|triller|vidmate)\b/i, label: 'Social Video' },
+  { pattern: /(tiktok|snaptik|ssstik|tikmate|musically|ttdown|douyin)/i, label: 'TikTok' },
+  { pattern: /(reels|insta|igdown|instasave|instagram|threads)/i, label: 'Instagram Reels' },
+  { pattern: /(capcut|inshot|kinemaster|vivavideo|splice|filmora)/i, label: 'CapCut / Video Editor' },
+  { pattern: /(shorts|ytshorts|ytdown|yt5s|savefrom|y2mate)/i, label: 'YouTube Shorts' },
+  { pattern: /(likee|kwai|moj|snapchat|fbdown|triller|vidmate|xiaohongshu|rednote|watermark)/i, label: 'External Social App' },
 ];
 
 export function detectExternalAppByFilename(fileName = ''): string | null {
@@ -426,38 +426,35 @@ export function drawLetChatFlowSign(
   ctx.restore();
 }
 
-function measureCornerEdgeDensity(
-  ctx: CanvasRenderingContext2D,
+function measureStaticCornerOverlay(
+  prevFrame: Uint8ClampedArray,
+  currFrame: Uint8ClampedArray,
+  frameW: number,
   rx: number,
   ry: number,
   rw: number,
   rh: number
 ): number {
   if (rw <= 2 || rh <= 2) return 0;
-  try {
-    const data = ctx.getImageData(rx, ry, rw, rh).data;
-    let brightEdgeHits = 0;
-    let total = 0;
-    for (let y = 1; y < rh - 1; y += 2) {
-      for (let x = 1; x < rw - 1; x += 2) {
-        const idx = (y * rw + x) * 4;
-        const r = data[idx];
-        const g = data[idx + 1];
-        const b = data[idx + 2];
-        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-        const rightIdx = (y * rw + (x + 1)) * 4;
-        const rLuma =
-          0.299 * data[rightIdx] + 0.587 * data[rightIdx + 1] + 0.114 * data[rightIdx + 2];
-        if (luma > 185 && Math.abs(luma - rLuma) > 38) {
-          brightEdgeHits += 1;
-        }
-        total += 1;
+  let staticWatermarkHits = 0;
+  let total = 0;
+  for (let y = ry + 1; y < ry + rh - 1; y += 2) {
+    for (let x = rx + 1; x < rx + rw - 1; x += 2) {
+      const idx = (y * frameW + x) * 4;
+      const rightIdx = (y * frameW + (x + 1)) * 4;
+      const l1 = 0.299 * prevFrame[idx] + 0.587 * prevFrame[idx + 1] + 0.114 * prevFrame[idx + 2];
+      const l2 = 0.299 * currFrame[idx] + 0.587 * currFrame[idx + 1] + 0.114 * currFrame[idx + 2];
+      const rLuma =
+        0.299 * currFrame[rightIdx] +
+        0.587 * currFrame[rightIdx + 1] +
+        0.114 * currFrame[rightIdx + 2];
+      if (l1 > 190 && l2 > 190 && Math.abs(l1 - l2) < 14 && Math.abs(l2 - rLuma) > 42) {
+        staticWatermarkHits += 1;
       }
+      total += 1;
     }
-    return total > 0 ? brightEdgeHits / total : 0;
-  } catch {
-    return 0;
   }
+  return total > 0 ? staticWatermarkHits / total : 0;
 }
 
 function measureAvgLuma(ctx: CanvasRenderingContext2D, w: number, h: number): number {
@@ -476,8 +473,8 @@ function measureAvgLuma(ctx: CanvasRenderingContext2D, w: number, h: number): nu
 }
 
 /**
- * Quickly scans key frames of a video file to detect external app corner signs
- * (TikTok, Instagram Reels, CapCut, YouTube Shorts, Likee, etc.) and dark outro cards.
+ * Quickly scans a video file to detect external app downloads
+ * (TikTok, Instagram Reels, CapCut, YouTube Shorts, Likee, etc.) via filename or static corner watermark/outro.
  */
 export async function analyzeExternalAppVideo(file: File): Promise<ExternalWatermarkAnalysis> {
   const matchedSourceName = detectExternalAppByFilename(file.name);
@@ -494,7 +491,7 @@ export async function analyzeExternalAppVideo(file: File): Promise<ExternalWater
     duration: 0,
   };
 
-  if (typeof document === 'undefined') return emptyResult;
+  if (matchedSourceName || typeof document === 'undefined') return emptyResult;
 
   return new Promise((resolve) => {
     const video = document.createElement('video');
@@ -512,19 +509,19 @@ export async function analyzeExternalAppVideo(file: File): Promise<ExternalWater
       resolve(res);
     };
 
-    const timer = setTimeout(() => finish(emptyResult), 3500);
+    const timer = setTimeout(() => finish(emptyResult), 1800);
 
     video.onerror = () => finish(emptyResult);
 
     video.onloadedmetadata = async () => {
       const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-      if (dur < 1.2) {
+      if (dur < 1.5) {
         finish({ ...emptyResult, duration: dur });
         return;
       }
 
       const sw = 160;
-      const sh = Math.max(90, Math.round((video.videoHeight || 16) / Math.max(1, video.videoWidth || 9) * sw));
+      const sh = Math.max(90, Math.round(((video.videoHeight || 16) / Math.max(1, video.videoWidth || 9)) * sw));
       const canvas = document.createElement('canvas');
       canvas.width = sw;
       canvas.height = sh;
@@ -542,7 +539,7 @@ export async function analyzeExternalAppVideo(file: File): Promise<ExternalWater
               done = true;
               resSeek();
             }
-          }, 800);
+          }, 550);
           video.onseeked = () => {
             if (!done) {
               done = true;
@@ -558,50 +555,45 @@ export async function analyzeExternalAppVideo(file: File): Promise<ExternalWater
           }
         });
 
-      const cw = Math.round(sw * 0.36);
-      const ch = Math.round(sh * 0.16);
-      let tlScore = 0;
-      let trScore = 0;
-      let blScore = 0;
-      let brScore = 0;
-      let midLuma = 90;
+      const cw = Math.round(sw * 0.34);
+      const ch = Math.round(sh * 0.14);
 
-      // Sample 18% and 55% frames to detect static corner logo overlays
       await seekTo(dur * 0.18);
       ctx.drawImage(video, 0, 0, sw, sh);
-      tlScore = Math.max(tlScore, measureCornerEdgeDensity(ctx, 0, 0, cw, ch));
-      trScore = Math.max(trScore, measureCornerEdgeDensity(ctx, sw - cw, 0, cw, ch));
-      blScore = Math.max(blScore, measureCornerEdgeDensity(ctx, 0, sh - ch, cw, ch));
-      brScore = Math.max(brScore, measureCornerEdgeDensity(ctx, sw - cw, sh - ch, cw, ch));
+      const frameA = ctx.getImageData(0, 0, sw, sh).data;
 
-      await seekTo(dur * 0.55);
+      await seekTo(dur * 0.62);
       ctx.drawImage(video, 0, 0, sw, sh);
-      midLuma = measureAvgLuma(ctx, sw, sh);
-      tlScore = (tlScore + measureCornerEdgeDensity(ctx, 0, 0, cw, ch)) / 2;
-      trScore = (trScore + measureCornerEdgeDensity(ctx, sw - cw, 0, cw, ch)) / 2;
-      blScore = (blScore + measureCornerEdgeDensity(ctx, 0, sh - ch, cw, ch)) / 2;
-      brScore = (brScore + measureCornerEdgeDensity(ctx, sw - cw, sh - ch, cw, ch)) / 2;
+      const frameB = ctx.getImageData(0, 0, sw, sh).data;
+      const midLuma = measureAvgLuma(ctx, sw, sh);
 
-      // Check final 1.2s for TikTok/CapCut dark outro sign-off card
+      const tlScore = measureStaticCornerOverlay(frameA, frameB, sw, 0, 0, cw, ch);
+      const trScore = measureStaticCornerOverlay(frameA, frameB, sw, sw - cw, 0, cw, ch);
+      const blScore = measureStaticCornerOverlay(frameA, frameB, sw, 0, sh - ch, cw, ch);
+      const brScore = measureStaticCornerOverlay(frameA, frameB, sw, sw - cw, sh - ch, cw, ch);
+
+      // Check final 1.0s for TikTok/CapCut dark outro sign-off card
       let trimEndSec: number | null = null;
-      if (dur > 3.2) {
-        await seekTo(dur - 0.35);
+      if (dur > 3.5) {
+        await seekTo(dur - 0.3);
         ctx.drawImage(video, 0, 0, sw, sh);
         const endLuma = measureAvgLuma(ctx, sw, sh);
-        if (endLuma < 24 && midLuma > 38) {
-          await seekTo(dur - 1.35);
+        if (endLuma < 18 && midLuma > 44) {
+          await seekTo(dur - 1.25);
           ctx.drawImage(video, 0, 0, sw, sh);
           const earlierLuma = measureAvgLuma(ctx, sw, sh);
-          trimEndSec = earlierLuma < 24 ? Math.max(1.5, dur - 1.55) : Math.max(1.5, dur - 1.0);
+          if (earlierLuma < 22) {
+            trimEndSec = Math.max(1.5, dur - 1.45);
+          }
         }
       }
 
-      const threshold = 0.032;
+      const threshold = 0.042;
       const detectedCorners: WatermarkCornerFlags = {
-        topLeft: Boolean(matchedSourceName) || tlScore > threshold,
-        topRight: Boolean(matchedSourceName) || trScore > threshold,
-        bottomLeft: Boolean(matchedSourceName) || blScore > threshold,
-        bottomRight: Boolean(matchedSourceName) || brScore > threshold,
+        topLeft: tlScore > threshold,
+        topRight: trScore > threshold,
+        bottomLeft: blScore > threshold,
+        bottomRight: brScore > threshold,
       };
       const anyCorner =
         detectedCorners.topLeft ||
@@ -609,9 +601,14 @@ export async function analyzeExternalAppVideo(file: File): Promise<ExternalWater
         detectedCorners.bottomLeft ||
         detectedCorners.bottomRight;
 
+      const detectedLabel =
+        anyCorner || (trimEndSec !== null && (tlScore > 0.02 || brScore > 0.02))
+          ? 'External Social App (Watermark Detected)'
+          : null;
+
       finish({
-        matchedSourceName,
-        hasExternalWatermark: Boolean(matchedSourceName) || anyCorner || trimEndSec !== null,
+        matchedSourceName: detectedLabel,
+        hasExternalWatermark: Boolean(detectedLabel),
         corners: detectedCorners,
         trimEndSec,
         duration: dur,
@@ -846,12 +843,11 @@ export async function processUploadedVideoBranding(
         }
       };
 
-      // 5% edge overscan crop strips border watermarks cleanly across any app source
-      const cropInsetRatio = shouldStrip ? 0.05 : 0;
-      const cropX = Math.round(srcW * cropInsetRatio);
-      const cropY = Math.round(srcH * cropInsetRatio);
-      const cropW = Math.max(2, srcW - cropX * 2);
-      const cropH = Math.max(2, srcH - cropY * 2);
+      // Preserve full natural video frame without overscan zoom cropping
+      const cropX = 0;
+      const cropY = 0;
+      const cropW = srcW;
+      const cropH = srcH;
 
       const renderCurrentFrame = () => {
         if (stopped || video.ended) return;

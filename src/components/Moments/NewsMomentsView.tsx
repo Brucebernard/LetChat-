@@ -388,7 +388,7 @@ export default function NewsMomentsView() {
   return (
     <div className="h-full flex flex-col bg-[#0A0A0A] text-white overflow-hidden">
       {/* Category Pills Row */}
-      <div className="px-3 pt-16 pb-2.5 border-b border-white/10 bg-[#0A0A0A]/95 backdrop-blur-xl shrink-0">
+      <div className="px-3 pt-3 pb-2.5 border-b border-white/10 bg-[#0A0A0A]/95 backdrop-blur-xl shrink-0">
         <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
           {NEWS_CATEGORIES.map((cat) => {
             const active = activeCategory === cat;

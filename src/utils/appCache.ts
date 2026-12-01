@@ -140,9 +140,32 @@ export function setCachedMessages(chatId: string, messages: Message[]): void {
   safeWriteJson(`msgs_${chatId}`, clean);
 }
 
+export function extractChronicleImages(m: Partial<MomentItem> | null | undefined): string[] {
+  if (!m || m.video_url) return [];
+  const rawMedia = (m.media_url || '').trim();
+  if (rawMedia.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(rawMedia);
+      if (Array.isArray(parsed)) {
+        const clean = parsed.filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+        if (clean.length > 0) return clean;
+      }
+    } catch {
+      // fall through to single image
+    }
+  }
+  const single = (m.image_url || rawMedia || '').trim();
+  return single ? [single] : [];
+}
+
 export function getCachedMoments(): MomentItem[] | null {
+  try {
+    localStorage.removeItem(`${CACHE_PREFIX}moments_feed_v1`);
+  } catch {
+    // ignore storage access errors
+  }
   if (memMoments && memMoments.length > 0) return memMoments;
-  const disk = safeReadJson<MomentItem[]>('moments_feed_v1');
+  const disk = safeReadJson<MomentItem[]>('chronicles_feed_v2');
   if (disk && disk.length > 0) {
     memMoments = disk;
   }
@@ -152,9 +175,13 @@ export function getCachedMoments(): MomentItem[] | null {
 export function setCachedMoments(moments: MomentItem[]): void {
   const clean = moments.slice(-40);
   memMoments = clean;
-  safeWriteJson('moments_feed_v1', clean);
+  safeWriteJson('chronicles_feed_v2', clean);
   preloadImages(
-    clean.flatMap((m) => [m.image_url, m.thumbnail_url, m.author?.avatar_url])
+    clean.flatMap((m) => [
+      ...extractChronicleImages(m),
+      m.thumbnail_url,
+      m.author?.avatar_url,
+    ])
   );
 }
 

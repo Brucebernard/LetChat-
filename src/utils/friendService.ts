@@ -24,7 +24,7 @@ export function normalizeProfileRecord(raw: Record<string, unknown>): Profile {
     full_name: String(raw.full_name || '').trim() || displayName,
     bio: String(raw.bio || about),
     about,
-    phone: typeof raw.phone === 'string' ? raw.phone : null,
+    date_of_birth: typeof raw.date_of_birth === 'string' ? raw.date_of_birth : null,
     avatar_url: String(raw.avatar_url || ''),
     status_text: typeof raw.status_text === 'string' ? raw.status_text : undefined,
     role: String(raw.role || 'user'),
@@ -54,7 +54,7 @@ export async function searchRealProfiles(
     .select('*')
     .neq('id', myId)
     .or(
-      `username.ilike.%${safePattern}%,phone.ilike.%${safePattern}%,display_name.ilike.%${safePattern}%,full_name.ilike.%${safePattern}%,name.ilike.%${safePattern}%`
+      `username.ilike.%${safePattern}%,display_name.ilike.%${safePattern}%,full_name.ilike.%${safePattern}%,name.ilike.%${safePattern}%`
     )
     .limit(20);
 

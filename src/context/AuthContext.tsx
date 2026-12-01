@@ -4,31 +4,37 @@ import { supabase, verifyRequiredTables, uploadWithProgress } from '../supabaseC
 import { Profile } from '../types';
 import { compressImage } from '../utils/mediaUtils';
 
+interface PendingSignupMeta {
+  fullName: string;
+  email: string;
+  password: string;
+  dateOfBirth: string;
+}
+
 interface AuthContextValue {
   session: Session | null;
   profile: Profile | null;
   loading: boolean;
   needsProfileSetup: boolean;
+  isPasswordRecovery: boolean;
   pendingVerificationEmail: string | null;
+  otpSentAt: number | null;
   missingTables: string[];
   checkSchema: () => Promise<string[]>;
-  sendPhoneOtp: (phone: string) => Promise<void>;
-  verifyPhoneOtp: (phone: string, token: string) => Promise<Profile | null>;
-  signUpWithEmail: (params: {
+  sendSignupVerificationCode: (params: {
+    fullName: string;
     email: string;
     password: string;
-    username: string;
-    fullName: string;
-    phone?: string;
-    avatarFile?: File | null;
-  }) => Promise<{ needsEmailVerification: boolean; profile: Profile | null }>;
+    dateOfBirth: string;
+  }) => Promise<void>;
   signInWithEmail: (params: { email: string; password: string }) => Promise<Profile | null>;
-  verifyEmailOtp: (email: string, token: string) => Promise<Profile | null>;
+  verifyEmailOtp: (email: string, code: string) => Promise<Profile | null>;
   resendVerificationEmail: (email: string) => Promise<void>;
+  sendPasswordReset: (email: string) => Promise<void>;
+  updateRecoveryPassword: (newPassword: string) => Promise<void>;
   completeProfileSetup: (params: {
     fullName: string;
     username: string;
-    phone?: string;
     about?: string;
     avatarFile?: File | null;
   }) => Promise<Profile>;
@@ -40,16 +46,50 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue>({} as AuthContextValue);
 
-export function normalizePhoneE164(raw: string): string {
-  const cleaned = raw.trim().replace(/[\s\-()]/g, '');
-  if (!cleaned) return '';
-  return cleaned.startsWith('+') ? cleaned : `+${cleaned}`;
+const OWNER_VERIFIED_EMAIL = 'brucebernard635@gmail.com';
+const OTP_EXPIRY_MS = 10 * 60 * 1000;
+
+export function isValidEmailAddress(raw: string): boolean {
+  const clean = raw.trim();
+  return clean.includes('@') && clean.includes('.') && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean);
 }
 
-const OWNER_VERIFIED_EMAIL = 'brucebernard635@gmail.com';
+export function isAtLeast18(dobString: string): boolean {
+  const match = dobString.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1900 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+
+  const checkDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    return false;
+  }
+
+  const now = new Date();
+  let age = now.getFullYear() - year;
+  const monthDiff = now.getMonth() + 1 - month;
+  if (monthDiff < 0 || (monthDiff === 0 && now.getDate() < day)) {
+    age -= 1;
+  }
+  return age >= 18;
+}
 
 function isOwnerUser(user?: User | null): boolean {
   return Boolean(user?.email && user.email.trim().toLowerCase() === OWNER_VERIFIED_EMAIL);
+}
+
+function formatRateLimitError(message: string): string {
+  const match = message.match(/after\s+(\d+)\s+seconds/i);
+  if (match) {
+    return `Please wait ${match[1]} seconds before requesting another email.`;
+  }
+  return message;
 }
 
 function normalizeProfileRow(raw: Record<string, unknown>, ownerOverride = false): Profile {
@@ -60,7 +100,7 @@ function normalizeProfileRow(raw: Record<string, unknown>, ownerOverride = false
     rawName && rawName.toLowerCase() !== 'user' ? rawName : handle;
   const about = String(raw.about || raw.bio || '');
   const isOwnerHandle = username.replace(/^@+/, '').toLowerCase() === 'brucebernard635';
-  const normalized: Profile = {
+  return {
     id: String(raw.id || ''),
     username,
     display_name: displayName,
@@ -68,7 +108,7 @@ function normalizeProfileRow(raw: Record<string, unknown>, ownerOverride = false
     full_name: String(raw.full_name || '').trim() || displayName,
     bio: String(raw.bio || about),
     about,
-    phone: typeof raw.phone === 'string' ? raw.phone : null,
+    date_of_birth: typeof raw.date_of_birth === 'string' ? raw.date_of_birth : null,
     avatar_url: String(raw.avatar_url || ''),
     status_text: typeof raw.status_text === 'string' ? raw.status_text : undefined,
     role: String(raw.role || 'user'),
@@ -78,14 +118,46 @@ function normalizeProfileRow(raw: Record<string, unknown>, ownerOverride = false
     last_seen: typeof raw.last_seen === 'string' ? raw.last_seen : undefined,
     created_at: typeof raw.created_at === 'string' ? raw.created_at : undefined,
   };
-  return normalized;
 }
 
 function isProfileIncomplete(prof: Profile | null): boolean {
   if (!prof) return true;
-  const hasUsername = Boolean(prof.username && prof.username.trim().length >= 3 && !prof.username.startsWith('temp_'));
+  const hasUsername = Boolean(
+    prof.username && prof.username.trim().length >= 3 && !prof.username.startsWith('temp_')
+  );
   const hasName = Boolean((prof.display_name || prof.full_name || prof.name || '').trim());
   return !hasUsername || !hasName;
+}
+
+async function generateUniqueUsername(fullName: string, email: string): Promise<string> {
+  const nameSlug = fullName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  const emailSlug = email
+    .split('@')[0]
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  let base = (nameSlug || emailSlug || 'letchat_user').slice(0, 18);
+  if (base.length < 3) base = `${base}_user`.slice(0, 18);
+
+  const candidates = [
+    base,
+    `${base.slice(0, 19)}_${Math.floor(100 + Math.random() * 900)}`,
+    `${base.slice(0, 18)}_${Math.floor(1000 + Math.random() * 9000)}`,
+  ];
+
+  for (const candidate of candidates) {
+    const { data } = await supabase
+      .from('profiles')
+      .select('id')
+      .ilike('username', candidate)
+      .maybeSingle();
+    if (!data) return candidate;
+  }
+
+  return `user_${Date.now().toString(36).slice(-8)}`;
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
@@ -93,14 +165,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [needsProfileSetup, setNeedsProfileSetup] = useState<boolean>(false);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(false);
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
+  const [otpSentAt, setOtpSentAt] = useState<number | null>(null);
   const [missingTables, setMissingTables] = useState<string[]>([]);
-  const pendingAvatarFileRef = useRef<File | null>(null);
-  const pendingSignupMetaRef = useRef<{
-    username: string;
-    fullName: string;
-    phone?: string;
-  } | null>(null);
+
+  const pendingSignupMetaRef = useRef<PendingSignupMeta | null>(null);
+  const otpSentAtRef = useRef<number | null>(null);
+  const completingSignupRef = useRef<boolean>(false);
 
   const checkSchema = async () => {
     const missing = await verifyRequiredTables();
@@ -113,7 +185,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     preferred?: {
       username?: string;
       fullName?: string;
-      phone?: string;
+      dateOfBirth?: string;
       about?: string;
       avatar_url?: string;
     }
@@ -164,7 +236,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return normalized;
     }
 
-    // No profile row yet — check if signup metadata has enough info to create it automatically
     const metaUsername =
       preferred?.username ||
       (typeof user.user_metadata?.username === 'string' ? user.user_metadata.username : '');
@@ -177,16 +248,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           : typeof user.user_metadata?.name === 'string'
             ? user.user_metadata.name
             : '');
-    const metaPhone =
-      preferred?.phone ||
-      user.phone ||
-      (typeof user.user_metadata?.phone === 'string' ? user.user_metadata.phone : '');
+    const metaDob =
+      preferred?.dateOfBirth ||
+      (typeof user.user_metadata?.date_of_birth === 'string'
+        ? user.user_metadata.date_of_birth
+        : '');
     const metaAvatar =
       preferred?.avatar_url ||
       (typeof user.user_metadata?.avatar_url === 'string' ? user.user_metadata.avatar_url : '');
 
-    const cleanUsername = metaUsername.trim().toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24);
     const cleanName = metaName.trim();
+    let cleanUsername = metaUsername.trim().toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24);
+    if (cleanUsername.length < 3 && cleanName.length > 0 && user.email) {
+      cleanUsername = await generateUniqueUsername(cleanName, user.email);
+    }
 
     if (cleanUsername.length >= 3 && cleanName.length > 0) {
       const payload: Record<string, unknown> = {
@@ -197,18 +272,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         full_name: cleanName,
         bio: preferred?.about || '',
         about: preferred?.about || '',
-        phone: metaPhone || null,
+        date_of_birth: metaDob || '',
         avatar_url: metaAvatar || '',
         role: 'user',
         is_verified: owner,
         last_seen: new Date().toISOString(),
       };
 
-      const { data: created, error: createErr } = await supabase
+      let { data: created, error: createErr } = await supabase
         .from('profiles')
         .upsert(payload, { onConflict: 'id' })
         .select('*')
         .single();
+
+      if (createErr && createErr.message?.toLowerCase().includes('date_of_birth')) {
+        const { date_of_birth: _ignored, ...fallbackPayload } = payload;
+        const retry = await supabase
+          .from('profiles')
+          .upsert(fallbackPayload, { onConflict: 'id' })
+          .select('*')
+          .single();
+        created = retry.data;
+        createErr = retry.error;
+      }
 
       if (!createErr && created) {
         const normalized = normalizeProfileRow(created as Record<string, unknown>, owner);
@@ -218,7 +304,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    // Otherwise require the authenticated user to finish onboarding (full name + username + optional photo)
     setProfile(null);
     setNeedsProfileSetup(true);
     return null;
@@ -237,8 +322,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (mounted) setLoading(false);
     })();
 
-    const { data: listener } = supabase.auth.onAuthStateChange(async (_event, newSession) => {
+    const { data: listener } = supabase.auth.onAuthStateChange(async (event, newSession) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+      }
       setSession(newSession);
+      if (completingSignupRef.current) {
+        return;
+      }
       if (newSession?.user) {
         setPendingVerificationEmail(null);
         await loadOrSyncUserProfile(newSession.user);
@@ -278,74 +369,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [profile?.id]);
 
-  const sendPhoneOtp = async (phone: string) => {
-    const missing = await checkSchema();
-    if (missing.length > 0) {
-      throw new Error(
-        `Missing database tables: ${missing.join(', ')}. Open Setup SQL and run it in Supabase first.`
-      );
-    }
-    const normalized = normalizePhoneE164(phone);
-    if (!/^\+[1-9]\d{6,14}$/.test(normalized)) {
-      throw new Error('Enter a valid phone number with country code (e.g. +233241234567).');
-    }
-    const { error } = await supabase.auth.signInWithOtp({
-      phone: normalized,
-      options: { shouldCreateUser: true },
-    });
-    if (error) throw error;
-  };
-
-  const verifyPhoneOtp = async (phone: string, token: string): Promise<Profile | null> => {
-    const normalized = normalizePhoneE164(phone);
-    const cleanToken = token.trim().replace(/\s+/g, '');
-    if (cleanToken.length < 4) {
-      throw new Error('Enter the verification code sent to your phone.');
-    }
-    const { data, error } = await supabase.auth.verifyOtp({
-      phone: normalized,
-      token: cleanToken,
-      type: 'sms',
-    });
-    if (error) throw error;
-    setSession(data.session ?? null);
-    if (data.user) {
-      return loadOrSyncUserProfile(data.user, { phone: normalized });
-    }
-    return null;
-  };
-
-  const signUpWithEmail = async ({
+  const sendSignupVerificationCode = async ({
+    fullName,
     email,
     password,
-    username,
-    fullName,
-    phone,
-    avatarFile,
+    dateOfBirth,
   }: {
+    fullName: string;
     email: string;
     password: string;
-    username: string;
-    fullName: string;
-    phone?: string;
-    avatarFile?: File | null;
-  }): Promise<{ needsEmailVerification: boolean; profile: Profile | null }> => {
-    const cleanEmail = email.trim().toLowerCase();
-    const cleanUsername = username.trim().toLowerCase();
+    dateOfBirth: string;
+  }) => {
     const cleanName = fullName.trim();
-    const cleanPhone = phone ? normalizePhoneE164(phone) : '';
+    const cleanEmail = email.trim().toLowerCase();
 
-    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      throw new Error('Please enter a valid email address.');
-    }
-    if (!/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
-      throw new Error('Username must be 3-24 characters (letters, numbers, underscore only).');
-    }
     if (!cleanName) {
       throw new Error('Full name is required.');
     }
-    if (password.length < 6) {
-      throw new Error('Password must be at least 6 characters.');
+    if (!isValidEmailAddress(cleanEmail)) {
+      throw new Error('Please enter a valid email address (must contain @ and .).');
+    }
+    if (password.length < 8) {
+      throw new Error('Password must be at least 8 characters.');
+    }
+    if (!isAtLeast18(dateOfBirth)) {
+      throw new Error('You must be at least 18 years old to create a LetChat account.');
     }
 
     const missing = await checkSchema();
@@ -355,58 +403,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       );
     }
 
-    const { data: existingUsername } = await supabase
-      .from('profiles')
-      .select('id')
-      .ilike('username', cleanUsername)
-      .maybeSingle();
-    if (existingUsername) {
-      throw new Error('That username is already taken.');
-    }
-
-    const { data: authData, error: authErr } = await supabase.auth.signUp({
+    const { error } = await supabase.auth.signInWithOtp({
       email: cleanEmail,
-      password,
       options: {
+        shouldCreateUser: true,
         emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
-        data: {
-          username: cleanUsername,
-          display_name: cleanName,
-          name: cleanName,
-          full_name: cleanName,
-          phone: cleanPhone || null,
-        },
       },
     });
-    if (authErr) throw authErr;
-    if (!authData.user) {
-      throw new Error('Unable to create account. Please try again.');
+
+    if (error) {
+      throw new Error(formatRateLimitError(error.message));
     }
 
-    // Always require email code verification before approving new email account
-    pendingAvatarFileRef.current = avatarFile ?? null;
+    const now = Date.now();
     pendingSignupMetaRef.current = {
-      username: cleanUsername,
       fullName: cleanName,
-      phone: cleanPhone || undefined,
+      email: cleanEmail,
+      password,
+      dateOfBirth,
     };
-
-    if (authData.session) {
-      // If Supabase project has auto-confirm enabled, pause login and send an explicit email OTP code
-      await supabase.auth.signOut();
-      setSession(null);
-      setProfile(null);
-      await supabase.auth.signInWithOtp({
-        email: cleanEmail,
-        options: {
-          shouldCreateUser: false,
-          emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
-        },
-      });
-    }
-
+    otpSentAtRef.current = now;
+    setOtpSentAt(now);
     setPendingVerificationEmail(cleanEmail);
-    return { needsEmailVerification: true, profile: null };
   };
 
   const signInWithEmail = async ({
@@ -417,124 +435,167 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     password: string;
   }): Promise<Profile | null> => {
     const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail || !cleanEmail.includes('@')) {
-      throw new Error('Enter your account email address.');
+    if (!isValidEmailAddress(cleanEmail)) {
+      throw new Error('Please enter a valid email address.');
     }
+    if (!password) {
+      throw new Error('Enter your password.');
+    }
+
     const missing = await checkSchema();
     if (missing.length > 0) {
       throw new Error(
         `Missing database tables: ${missing.join(', ')}. Open Setup SQL and run it in Supabase first.`
       );
     }
+
     const { data, error } = await supabase.auth.signInWithPassword({
       email: cleanEmail,
       password,
     });
+
     if (error) {
-      if (error.message?.toLowerCase().includes('email not confirmed')) {
-        setPendingVerificationEmail(cleanEmail);
-        throw new Error('Please verify your email with the code sent to your inbox.');
+      const msg = error.message.toLowerCase();
+      if (msg.includes('invalid login credentials')) {
+        throw new Error('Incorrect email or password.');
       }
-      throw error;
+      if (msg.includes('email not confirmed')) {
+        throw new Error('Please verify your email first before logging in.');
+      }
+      throw new Error(error.message);
     }
-    const loaded = await loadOrSyncUserProfile(data.user);
-    return loaded;
+
+    setIsPasswordRecovery(false);
+    return loadOrSyncUserProfile(data.user);
   };
 
-  const verifyEmailOtp = async (email: string, token: string): Promise<Profile | null> => {
+  const verifyEmailOtp = async (email: string, code: string): Promise<Profile | null> => {
     const cleanEmail = email.trim().toLowerCase();
-    const cleanToken = token.trim().replace(/\s+/g, '');
+    const cleanToken = code.replace(/\D/g, '');
     if (!cleanEmail) throw new Error('Email address is required.');
-    if (cleanToken.length < 4) {
-      throw new Error('Enter the verification code sent to your email.');
+    if (cleanToken.length !== 6) {
+      throw new Error('Wrong code, try again');
     }
 
-    let authResult = await supabase.auth.verifyOtp({
-      email: cleanEmail,
-      token: cleanToken,
-      type: 'signup',
-    });
+    if (otpSentAtRef.current && Date.now() - otpSentAtRef.current > OTP_EXPIRY_MS) {
+      throw new Error('Code expired, tap Resend');
+    }
 
-    if (authResult.error) {
-      authResult = await supabase.auth.verifyOtp({
+    completingSignupRef.current = true;
+    try {
+      const authResult = await supabase.auth.verifyOtp({
         email: cleanEmail,
         token: cleanToken,
         type: 'email',
       });
-    }
 
-    if (authResult.error || !authResult.data.user) {
-      throw authResult.error || new Error('Invalid or expired verification code.');
-    }
-
-    const verifiedUser = authResult.data.user;
-    setSession(authResult.data.session ?? null);
-    setPendingVerificationEmail(null);
-
-    let avatarUrl = '';
-    const stashedAvatar = pendingAvatarFileRef.current;
-    const stashedMeta = pendingSignupMetaRef.current;
-    pendingAvatarFileRef.current = null;
-    pendingSignupMetaRef.current = null;
-
-    if (stashedAvatar) {
-      try {
-        const compressed = await compressImage(stashedAvatar, true);
-        avatarUrl = await uploadWithProgress(
-          'letchat-media',
-          `avatars/${verifiedUser.id}_${Date.now()}.jpg`,
-          compressed
-        );
-      } catch {
-        // non-fatal avatar upload error
+      if (authResult.error || !authResult.data.user) {
+        const errMsg = (authResult.error?.message || '').toLowerCase();
+        const isExpiredOnly =
+          (otpSentAtRef.current && Date.now() - otpSentAtRef.current > OTP_EXPIRY_MS) ||
+          (errMsg.includes('expired') && !errMsg.includes('invalid'));
+        throw new Error(isExpiredOnly ? 'Code expired, tap Resend' : 'Wrong code, try again');
       }
+
+      let verifiedUser = authResult.data.user;
+      const stashedMeta = pendingSignupMetaRef.current;
+      let chosenUsername =
+        typeof verifiedUser.user_metadata?.username === 'string'
+          ? verifiedUser.user_metadata.username
+          : '';
+
+      if (stashedMeta) {
+        if (!chosenUsername || chosenUsername.length < 3) {
+          chosenUsername = await generateUniqueUsername(stashedMeta.fullName, cleanEmail);
+        }
+        const { data: updatedUserRes } = await supabase.auth.updateUser({
+          password: stashedMeta.password,
+          data: {
+            username: chosenUsername,
+            display_name: stashedMeta.fullName,
+            name: stashedMeta.fullName,
+            full_name: stashedMeta.fullName,
+            date_of_birth: stashedMeta.dateOfBirth,
+          },
+        });
+        if (updatedUserRes?.user) {
+          verifiedUser = updatedUserRes.user;
+        }
+      }
+
+      pendingSignupMetaRef.current = null;
+      otpSentAtRef.current = null;
+      setOtpSentAt(null);
+      setPendingVerificationEmail(null);
+      setSession(authResult.data.session ?? null);
+
+      return await loadOrSyncUserProfile(verifiedUser, {
+        username: chosenUsername || undefined,
+        fullName: stashedMeta?.fullName,
+        dateOfBirth: stashedMeta?.dateOfBirth,
+      });
+    } finally {
+      completingSignupRef.current = false;
     }
-
-    const loaded = await loadOrSyncUserProfile(verifiedUser, {
-      username: stashedMeta?.username,
-      fullName: stashedMeta?.fullName,
-      phone: stashedMeta?.phone,
-      avatar_url: avatarUrl || undefined,
-    });
-
-    if (avatarUrl && loaded && !loaded.avatar_url) {
-      await supabase.from('profiles').update({ avatar_url: avatarUrl }).eq('id', verifiedUser.id);
-      return loadOrSyncUserProfile(verifiedUser);
-    }
-
-    return loaded;
   };
 
   const resendVerificationEmail = async (email: string) => {
     const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail) throw new Error('Email address is required.');
-    const { error } = await supabase.auth.resend({
-      type: 'signup',
+    if (!isValidEmailAddress(cleanEmail)) {
+      throw new Error('Valid email address is required.');
+    }
+
+    const { error } = await supabase.auth.signInWithOtp({
       email: cleanEmail,
       options: {
+        shouldCreateUser: true,
         emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
       },
     });
     if (error) {
-      // Fallback to OTP email dispatch when user exists / already confirmed
-      const otpRes = await supabase.auth.signInWithOtp({
-        email: cleanEmail,
-        options: { shouldCreateUser: false },
-      });
-      if (otpRes.error) throw otpRes.error;
+      throw new Error(formatRateLimitError(error.message));
+    }
+
+    const now = Date.now();
+    otpSentAtRef.current = now;
+    setOtpSentAt(now);
+  };
+
+  const sendPasswordReset = async (email: string) => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!isValidEmailAddress(cleanEmail)) {
+      throw new Error('Please enter a valid email address.');
+    }
+    const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+      redirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+    });
+    if (error) {
+      throw new Error(formatRateLimitError(error.message));
+    }
+  };
+
+  const updateRecoveryPassword = async (newPassword: string) => {
+    if (newPassword.length < 8) {
+      throw new Error('Password must be at least 8 characters.');
+    }
+    const { data, error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) {
+      throw new Error(error.message);
+    }
+    setIsPasswordRecovery(false);
+    if (data.user) {
+      await loadOrSyncUserProfile(data.user);
     }
   };
 
   const completeProfileSetup = async ({
     fullName,
     username,
-    phone,
     about,
     avatarFile,
   }: {
     fullName: string;
     username: string;
-    phone?: string;
     about?: string;
     avatarFile?: File | null;
   }): Promise<Profile> => {
@@ -543,7 +604,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     const cleanUsername = username.trim().toLowerCase();
     const cleanName = fullName.trim();
-    const cleanPhone = phone ? normalizePhoneE164(phone) : session.user.phone || '';
 
     if (!cleanName) throw new Error('Full name is required.');
     if (!/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
@@ -577,7 +637,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       display_name: cleanName,
       name: cleanName,
       full_name: cleanName,
-      phone: cleanPhone || null,
       bio: about?.trim() || '',
       about: about?.trim() || '',
       avatar_url: avatarUrl,
@@ -603,14 +662,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const clearPendingVerification = () => {
+    pendingSignupMetaRef.current = null;
+    otpSentAtRef.current = null;
+    setOtpSentAt(null);
     setPendingVerificationEmail(null);
   };
 
   const signOut = async () => {
     await supabase.auth.signOut();
+    pendingSignupMetaRef.current = null;
+    otpSentAtRef.current = null;
+    setOtpSentAt(null);
     setSession(null);
     setProfile(null);
     setNeedsProfileSetup(false);
+    setIsPasswordRecovery(false);
     setPendingVerificationEmail(null);
   };
 
@@ -644,15 +710,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         profile,
         loading,
         needsProfileSetup,
+        isPasswordRecovery,
         pendingVerificationEmail,
+        otpSentAt,
         missingTables,
         checkSchema,
-        sendPhoneOtp,
-        verifyPhoneOtp,
-        signUpWithEmail,
+        sendSignupVerificationCode,
         signInWithEmail,
         verifyEmailOtp,
         resendVerificationEmail,
+        sendPasswordReset,
+        updateRecoveryPassword,
         completeProfileSetup,
         clearPendingVerification,
         signOut,

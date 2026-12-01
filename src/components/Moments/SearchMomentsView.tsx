@@ -20,7 +20,7 @@ import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useUserProfile } from '../../context/UserProfileContext';
 import { useToast } from '../../context/ToastContext';
 import { searchRealProfiles } from '../../utils/friendService';
-import { getDisplayName, getUsernameHandle } from '../../utils/appCache';
+import { extractChronicleImages, getDisplayName, getUsernameHandle } from '../../utils/appCache';
 import { getChatPrefs, togglePinAccount } from '../../utils/chatPrefsStorage';
 import { formatDuration } from '../../utils/mediaUtils';
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
@@ -193,7 +193,7 @@ export default function SearchMomentsView({
   return (
     <div className="h-full flex flex-col bg-[#0A0A0A] text-white overflow-hidden">
       {/* Top Search Bar */}
-      <div className="px-4 pt-16 pb-3 border-b border-white/10 bg-[#0A0A0A]/95 backdrop-blur-xl shrink-0">
+      <div className="px-4 pt-3 pb-3 border-b border-white/10 bg-[#0A0A0A]/95 backdrop-blur-xl shrink-0">
         <div className="max-w-2xl mx-auto relative">
           <Search
             size={16}
@@ -203,8 +203,8 @@ export default function SearchMomentsView({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search people, videos, #hashtags, or sounds..."
-            className="w-full pl-10 pr-20 min-h-[42px] rounded-2xl bg-white/[0.07] border border-white/15 text-sm text-white placeholder-zinc-500 outline-none focus:border-[#00E5FF] transition"
+            placeholder="Search people, Chronicles, #hashtags, or sounds..."
+            className="w-full pl-10 pr-20 min-h-[44px] rounded-2xl bg-white/[0.07] border border-white/15 text-sm text-white placeholder-zinc-500 outline-none focus:border-[#00E5FF] transition"
           />
           <div className="absolute right-3 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
             {query && (
@@ -222,8 +222,8 @@ export default function SearchMomentsView({
               onClick={() =>
                 openKeyboard({
                   id: 'moments-search',
-                  label: 'Search Moments',
-                  placeholder: 'Search people, videos, #hashtags...',
+                  label: 'Search Chronicles',
+                  placeholder: 'Search people, Chronicles, #hashtags...',
                   text: query,
                   sendLabel: 'Search',
                   onChange: setQuery,
@@ -371,19 +371,20 @@ export default function SearchMomentsView({
                 </section>
               )}
 
-              {/* Matching Moments */}
+              {/* Matching Chronicles */}
               <section className="space-y-2.5">
                 <h3 className="text-xs font-extrabold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
                   <Play size={13} className="text-[#00E5FF]" />
-                  Moments ({matchingMoments.length})
+                  Chronicles ({matchingMoments.length})
                 </h3>
                 {matchingMoments.length === 0 ? (
-                  <p className="text-xs text-zinc-500">No Moments matched &ldquo;{query}&rdquo;.</p>
+                  <p className="text-xs text-zinc-500">No Chronicles matched &ldquo;{query}&rdquo;.</p>
                 ) : (
                   <div className="grid grid-cols-3 gap-1.5">
                     {matchingMoments.map((m) => {
-                      const mediaSrc = m.video_url || m.media_url || m.image_url;
                       const isVid = Boolean(m.video_url);
+                      const photoThumb = extractChronicleImages(m)[0];
+                      const mediaSrc = m.video_url || photoThumb || m.image_url;
                       return (
                         <button
                           key={m.id}
@@ -402,7 +403,7 @@ export default function SearchMomentsView({
                           ) : mediaSrc ? (
                             <img
                               src={mediaSrc}
-                              alt={m.caption || 'Moment'}
+                              alt={m.caption || 'Chronicle'}
                               className="w-full h-full object-cover"
                             />
                           ) : (
@@ -442,7 +443,7 @@ export default function SearchMomentsView({
                 </h3>
                 {trendingHashtags.length === 0 ? (
                   <p className="text-xs text-zinc-500 p-4 rounded-2xl bg-[#121218] border border-white/10">
-                    No hashtags posted yet. Add #hashtags to your next Moment!
+                    No hashtags posted yet. Add #hashtags to your next Chronicle!
                   </p>
                 ) : (
                   <div className="flex flex-wrap gap-2">
@@ -469,7 +470,7 @@ export default function SearchMomentsView({
                 </h3>
                 {trendingCreators.length === 0 ? (
                   <p className="text-xs text-zinc-500 p-4 rounded-2xl bg-[#121218] border border-white/10">
-                    Creators will appear here as people post Moments.
+                    Creators will appear here as people post Chronicles.
                   </p>
                 ) : (
                   <div className="space-y-2">
@@ -512,7 +513,7 @@ export default function SearchMomentsView({
                               </p>
                               <p className="text-[11px] text-zinc-400 truncate">
                                 {authorHandle ? `${authorHandle} · ` : ''}
-                                {postCount} {postCount === 1 ? 'Moment' : 'Moments'} · {totalLikes} likes
+                                {postCount} {postCount === 1 ? 'Chronicle' : 'Chronicles'} · {totalLikes} likes
                               </p>
                             </div>
                           </button>
@@ -551,7 +552,7 @@ export default function SearchMomentsView({
                 <section className="space-y-2.5">
                   <h3 className="text-xs font-extrabold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
                     <Music2 size={13} className="text-[#00E5FF]" />
-                    Sounds in Moments
+                    Sounds in Chronicles
                   </h3>
                   <div className="space-y-2">
                     {allSounds.slice(0, 6).map((sound) => (

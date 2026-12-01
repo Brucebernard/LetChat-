@@ -70,7 +70,7 @@ export default function ShareAppModal({ open, onClose }: ShareAppModalProps) {
             <div>
               <h3 className="font-extrabold text-sm">Share LetChat FLOW</h3>
               <p className="text-[11px] text-[#00E5FF] font-medium">
-                Encrypted Messaging · Moments · HD Calls
+                Encrypted Messaging · Chronicles · HD Calls
               </p>
             </div>
           </div>

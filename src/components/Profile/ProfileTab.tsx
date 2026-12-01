@@ -13,10 +13,10 @@ import {
   Copy,
   Keyboard,
   Trash2,
-  Phone,
   AlertTriangle,
   Edit3,
   Film,
+  ShieldCheck,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
@@ -26,6 +26,7 @@ import { compressImage, copyToClipboard } from '../../utils/mediaUtils';
 import { getDisplayName, getUsernameHandle, isVerifiedAccount } from '../../utils/appCache';
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
 import RulesModal from '../Modals/RulesModal';
+import PrivacyPolicyModal from '../Modals/PrivacyPolicyModal';
 import SetupSqlModal from '../Modals/SetupSqlModal';
 import ShareAppModal from '../Modals/ShareAppModal';
 import FriendsModal, { FriendsModalView } from '../Friends/FriendsModal';
@@ -46,11 +47,11 @@ export default function ProfileTab({
   const { showToast } = useToast();
 
   const [fullName, setFullName] = useState(profile?.full_name || profile?.name || '');
-  const [phone, setPhone] = useState(profile?.phone || '');
   const [about, setAbout] = useState(profile?.about || profile?.bio || 'On LetChat FLOW');
   const [saving, setSaving] = useState(false);
 
   const [showRules, setShowRules] = useState(false);
+  const [showPrivacy, setShowPrivacy] = useState(false);
   const [showSql, setShowSql] = useState(false);
   const [showShareApp, setShowShareApp] = useState(false);
   const [copiedAppLink, setCopiedAppLink] = useState(false);
@@ -64,7 +65,6 @@ export default function ProfileTab({
 
   useEffect(() => {
     setFullName(profile?.full_name || profile?.name || '');
-    setPhone(profile?.phone || '');
     setAbout(profile?.about || profile?.bio || 'On LetChat FLOW');
   }, [profile]);
 
@@ -78,6 +78,7 @@ export default function ProfileTab({
     onDetailViewChange?.(
       Boolean(
         showRules ||
+          showPrivacy ||
           showSql ||
           showShareApp ||
           showFriendsModal ||
@@ -86,6 +87,7 @@ export default function ProfileTab({
     );
   }, [
     showRules,
+    showPrivacy,
     showSql,
     showShareApp,
     showFriendsModal,
@@ -130,13 +132,11 @@ export default function ProfileTab({
     e.preventDefault();
     const cleanName = fullName.trim() || displayName;
     const cleanAbout = about.trim();
-    const cleanPhone = phone.trim();
     setSaving(true);
     try {
       const basePayload = {
         full_name: cleanName,
         name: cleanName,
-        phone: cleanPhone || null,
         about: cleanAbout,
         bio: cleanAbout,
         status_text: cleanAbout,
@@ -242,10 +242,8 @@ export default function ProfileTab({
             {profileBio && (
               <p className="text-xs text-zinc-300 leading-relaxed pt-0.5">{profileBio}</p>
             )}
-            {(isAdmin || profile.phone) && (
-              <p className="text-[11px] text-zinc-400">
-                {[isAdmin ? 'Admin' : '', profile.phone || ''].filter(Boolean).join(' · ')}
-              </p>
+            {isAdmin && (
+              <p className="text-[11px] text-zinc-400">Admin</p>
             )}
           </div>
         </div>
@@ -312,37 +310,6 @@ export default function ProfileTab({
               </div>
             </div>
             <div>
-              <label className="block text-xs font-bold text-zinc-400 mb-1">Phone Number</label>
-              <div className="flex items-center gap-2 px-3.5 min-h-[42px] rounded-xl border border-white/10 bg-white/[0.04] focus-within:border-[#00E5FF]">
-                <Phone size={15} className="text-zinc-500 shrink-0" />
-                <input
-                  value={phone}
-                  onChange={(e) => {
-                    setPhone(e.target.value);
-                    syncFieldText('profile-phone', e.target.value);
-                  }}
-                  placeholder="+233241234567"
-                  className="w-full bg-transparent text-white outline-none text-sm"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    openKeyboard({
-                      id: 'profile-phone',
-                      label: 'Phone Number',
-                      placeholder: '+233241234567',
-                      text: phone,
-                      onChange: setPhone,
-                    })
-                  }
-                  className="text-zinc-400 hover:text-[#00E5FF] shrink-0"
-                  aria-label="Open FLOW Keyboard for Phone Number"
-                >
-                  <Keyboard size={15} />
-                </button>
-              </div>
-            </div>
-            <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="block text-xs font-bold text-zinc-400">Bio</label>
                 <button
@@ -390,18 +357,18 @@ export default function ProfileTab({
           <button
             type="button"
             onClick={onOpenMoments}
-            className="w-full p-4 flex items-center justify-between hover:bg-white/[0.04] text-left transition"
+            className="w-full p-4 min-h-[56px] flex items-center justify-between hover:bg-white/[0.04] text-left transition"
           >
             <div className="flex items-center gap-3">
               <Film size={18} className="text-[#00E5FF]" />
               <div>
-                <p className="font-bold">Moments &amp; Videos</p>
+                <p className="font-bold">Chronicles &amp; Media</p>
                 <p className="text-[11px] text-zinc-400">
-                  Watch, post &amp; manage your videos in Moments
+                  Share photos, videos &amp; updates in Chronicles
                 </p>
               </div>
             </div>
-            <span className="text-xs font-bold text-[#00E5FF] shrink-0">Open Moments →</span>
+            <span className="text-xs font-bold text-[#00E5FF] shrink-0">Open Chronicles →</span>
           </button>
         )}
         {/* Friends Directory */}
@@ -415,7 +382,7 @@ export default function ProfileTab({
             <div>
               <p className="font-bold">Friends & Requests</p>
               <p className="text-[11px] text-zinc-400">
-                Manage contacts, accept requests, or search by username/phone
+                Manage contacts, accept requests, or search by @username
               </p>
             </div>
           </div>
@@ -465,17 +432,34 @@ export default function ProfileTab({
           </div>
         </div>
 
-        {/* Community Rules & Setup SQL */}
+        {/* Community Rules, Privacy Policy & Setup SQL */}
         <button
           type="button"
           onClick={() => setShowRules(true)}
-          className="w-full p-4 flex items-center justify-between hover:bg-white/[0.04] text-left transition"
+          className="w-full p-4 min-h-[52px] flex items-center justify-between hover:bg-white/[0.04] text-left transition"
         >
           <div className="flex items-center gap-3">
             <BookOpen size={18} className="text-zinc-300" />
             <p className="font-bold">Community Rules</p>
           </div>
           <span className="text-xs text-zinc-400">View →</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setShowPrivacy(true)}
+          className="w-full p-4 min-h-[52px] flex items-center justify-between hover:bg-white/[0.04] text-left transition"
+        >
+          <div className="flex items-center gap-3">
+            <ShieldCheck size={18} className="text-[#00E5FF]" />
+            <div>
+              <p className="font-bold">Privacy Policy &amp; 18+ Safety</p>
+              <p className="text-[11px] text-zinc-400">
+                Data protection, content provenance &amp; adult safety standards
+              </p>
+            </div>
+          </div>
+          <span className="text-xs font-bold text-[#00E5FF] shrink-0">Read →</span>
         </button>
 
         <button
@@ -537,7 +521,7 @@ export default function ProfileTab({
               </div>
             </div>
             <p className="text-xs text-zinc-300 leading-relaxed">
-              Your profile, messages, friends, moments, and call history will be permanently removed from LetChat FLOW.
+              Your profile, messages, friends, chronicles, and call history will be permanently removed from LetChat FLOW.
             </p>
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -562,6 +546,7 @@ export default function ProfileTab({
       )}
 
       <RulesModal open={showRules} onClose={() => setShowRules(false)} />
+      <PrivacyPolicyModal open={showPrivacy} onClose={() => setShowPrivacy(false)} />
       <SetupSqlModal open={showSql} onClose={() => setShowSql(false)} />
       <ShareAppModal open={showShareApp} onClose={() => setShowShareApp(false)} />
       <FriendsModal

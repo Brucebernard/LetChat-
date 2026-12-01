@@ -33,6 +33,7 @@ import {
   Sticker,
   Volume2,
   VolumeX,
+  AlertTriangle,
 } from 'lucide-react';
 import MusicPickerSheet, { MusicTrack } from './MusicPickerSheet';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
@@ -51,7 +52,7 @@ import {
   trimVideoSegment,
 } from '../../utils/mediaUtils';
 import { parseAudioTrimBounds, playTrack, stopTrack } from '../../lib/audiusPlayer';
-import { getUsernameHandle } from '../../utils/appCache';
+import { extractChronicleImages, getUsernameHandle } from '../../utils/appCache';
 import { VerifiedNameBadge } from '../Common/VerifiedBadge';
 import { MomentDraft, MomentItem, MomentVisibility } from '../../types';
 import {
@@ -62,10 +63,9 @@ import {
 } from '../../utils/originalSoundService';
 import {
   analyzeExternalAppVideo,
-  ExternalWatermarkAnalysis,
+  detectExternalAppByFilename,
   getSupportedVideoMimeType,
   mimeTypeToExtension,
-  processUploadedVideoBranding,
 } from '../../utils/videoBranding';
 
 function isValidUuid(val?: string | null): boolean {
@@ -273,6 +273,36 @@ export function CreateMomentModal({
     }
     return null;
   });
+  const [imageFiles, setImageFiles] = useState<File[]>(() => {
+    if (initialDraft?.mediaItems && initialDraft.mediaItems.length > 0) {
+      return initialDraft.mediaItems
+        .map((d, i) => {
+          try {
+            return dataUrlToFile(d, `chronicle_photo_${i}.jpg`);
+          } catch {
+            return null;
+          }
+        })
+        .filter((f): f is File => Boolean(f));
+    }
+    if (initialDraft?.mediaType === 'image' && initialDraft?.mediaDataUrl && initialDraft.fileName) {
+      try {
+        return [dataUrlToFile(initialDraft.mediaDataUrl, initialDraft.fileName)];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  });
+  const [imagePreviews, setImagePreviews] = useState<string[]>(() => {
+    if (initialDraft?.mediaItems && initialDraft.mediaItems.length > 0) {
+      return initialDraft.mediaItems;
+    }
+    if (initialDraft?.mediaType === 'image' && initialDraft?.mediaDataUrl) {
+      return [initialDraft.mediaDataUrl];
+    }
+    return [];
+  });
   const [mediaType, setMediaType] = useState<'image' | 'video' | null>(
     initialDraft?.mediaType || null
   );
@@ -286,19 +316,19 @@ export function CreateMomentModal({
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [compressPct, setCompressPct] = useState<number | null>(null);
-  const [compressStageText, setCompressStageText] = useState<string>('Applying edits & optimizing...');
+  const [compressStageText, setCompressStageText] = useState<string>('Preparing media...');
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [uploadEtaText, setUploadEtaText] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Auto-save draft & external watermark replacement state
+  // Auto-save draft & external app video protection state
   const activeDraftIdRef = useRef<string>(initialDraft?.id || `autosave_${Date.now()}`);
   const [autoSaveStatus, setAutoSaveStatus] = useState<'idle' | 'saving' | 'saved'>(
     initialDraft ? 'saved' : 'idle'
   );
   const wasPublishedRef = useRef(false);
   const mediaOriginRef = useRef<'camera' | 'upload'>(initialDraft?.mediaDataUrl ? 'upload' : 'camera');
-  const [watermarkAnalysis, setWatermarkAnalysis] = useState<ExternalWatermarkAnalysis | null>(null);
+  const [externalWarning, setExternalWarning] = useState<string | null>(null);
 
   // Built-in Video Trimmer state
   const [trimTarget, setTrimTarget] = useState<{
@@ -452,8 +482,10 @@ export function CreateMomentModal({
         const file = new File([blob], `moment_photo_${Date.now()}.jpg`, { type: 'image/jpeg' });
         const objUrl = URL.createObjectURL(blob);
         mediaOriginRef.current = 'camera';
-        setWatermarkAnalysis(null);
+        setExternalWarning(null);
         setMediaFile(file);
+        setImageFiles([file]);
+        setImagePreviews([objUrl]);
         setMediaType('image');
         setMediaDuration(0);
         setPreviewUrl(objUrl);
@@ -488,12 +520,14 @@ export function CreateMomentModal({
       const outExt = mimeTypeToExtension(outMime);
       const blob = new Blob(chunks, { type: outMime });
       if (blob.size > 0) {
-        const file = new File([blob], `moment_${Date.now()}.${outExt}`, {
+        const file = new File([blob], `chronicle_${Date.now()}.${outExt}`, {
           type: outMime,
         });
         const objUrl = URL.createObjectURL(blob);
         mediaOriginRef.current = 'camera';
-        setWatermarkAnalysis(null);
+        setExternalWarning(null);
+        setImageFiles([]);
+        setImagePreviews([]);
         setMediaFile(file);
         setMediaType('video');
         setMediaDuration(Math.max(1, recordDurationRef.current));
@@ -527,57 +561,108 @@ export function CreateMomentModal({
     }
   };
 
-  const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const clearBlockedExternalVideo = (sourceLabel: string, objectUrlToRevoke?: string) => {
+    if (objectUrlToRevoke && objectUrlToRevoke.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(objectUrlToRevoke);
+      } catch {
+        // ignore revoke error
+      }
+    }
+    stopAudioTrimPreview();
+    setMediaFile(null);
+    setImageFiles([]);
+    setImagePreviews([]);
+    setMediaType(null);
+    setMediaDuration(0);
+    setPreviewUrl('');
+    setExternalWarning(
+      `${sourceLabel} video detected and automatically deleted. Chronicles only accepts original camera recordings or clean unwatermarked videos.`
+    );
+    showToast(`${sourceLabel} video removed automatically`, 'error');
+  };
 
-    const lowerName = file.name.toLowerCase();
+  const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const pickedList = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (pickedList.length === 0) return;
+
+    const firstFile = pickedList[0];
+    const lowerName = firstFile.name.toLowerCase();
     const isVideoFile =
-      file.type.startsWith('video/') ||
+      firstFile.type.startsWith('video/') ||
       /\.(mp4|mov|webm|m4v|3gp|mkv|avi)$/i.test(lowerName);
-    const isImageFile =
-      file.type.startsWith('image/') ||
-      /\.(jpe?g|png|webp|gif|heic|heif|bmp|avif)$/i.test(lowerName);
+    const imageCandidates = pickedList.filter(
+      (f) =>
+        f.type.startsWith('image/') ||
+        /\.(jpe?g|png|webp|gif|heic|heif|bmp|avif)$/i.test(f.name.toLowerCase())
+    );
 
     if (isVideoFile) {
+      setExternalWarning(null);
       mediaOriginRef.current = 'upload';
-      setWatermarkAnalysis(null);
-      const meta = await getVideoMetadata(file);
+      const nameSource = detectExternalAppByFilename(firstFile.name);
+      if (nameSource) {
+        clearBlockedExternalVideo(nameSource);
+        return;
+      }
+
+      const meta = await getVideoMetadata(firstFile);
       if (meta.duration > MAX_VIDEO_SECONDS) {
         showToast('Video too long - max is 15 minutes. Please trim it.', 'info');
-        const trimUrl = URL.createObjectURL(file);
-        setTrimTarget({ file, url: trimUrl, duration: meta.duration });
+        const trimUrl = URL.createObjectURL(firstFile);
+        setTrimTarget({ file: firstFile, url: trimUrl, duration: meta.duration });
         setTrimStart(0);
         setTrimEnd(Math.min(meta.duration, MAX_VIDEO_SECONDS));
         return;
       }
-      setMediaFile(file);
+
+      const vidObjUrl = URL.createObjectURL(firstFile);
+      setImageFiles([]);
+      setImagePreviews([]);
+      setMediaFile(firstFile);
       setMediaType('video');
       setMediaDuration(meta.duration || 0);
-      setPreviewUrl(URL.createObjectURL(file));
+      setPreviewUrl(vidObjUrl);
 
-      // Scan asynchronously for third-party app watermarks (TikTok, Reels, CapCut, Shorts, etc.)
-      analyzeExternalAppVideo(file)
+      // Scan for external app watermarks (TikTok, Reels, CapCut, Shorts, etc.) — auto-delete if detected
+      analyzeExternalAppVideo(firstFile)
         .then((analysis) => {
-          setWatermarkAnalysis(analysis);
+          if (analysis.hasExternalWatermark || analysis.matchedSourceName) {
+            clearBlockedExternalVideo(
+              analysis.matchedSourceName || 'External Social App',
+              vidObjUrl
+            );
+          }
         })
         .catch(() => {});
-    } else if (isImageFile) {
+    } else if (imageCandidates.length > 0) {
+      setExternalWarning(null);
       mediaOriginRef.current = 'upload';
-      setWatermarkAnalysis(null);
-      let processed = file;
-      try {
-        processed = await compressImage(file, { lowDataMode, isSlowNetwork });
-      } catch {
-        processed = file;
-      }
-      setMediaFile(processed);
+      const remainingSlots = Math.max(0, 9 - (mediaType === 'image' ? imageFiles.length : 0));
+      const slice = imageCandidates.slice(0, remainingSlots || 9);
+      const compressedList = await Promise.all(
+        slice.map(async (imgFile) => {
+          try {
+            return await compressImage(imgFile, { lowDataMode, isSlowNetwork });
+          } catch {
+            return imgFile;
+          }
+        })
+      );
+      const nextUrls = compressedList.map((f) => URL.createObjectURL(f));
+      const baseFiles = mediaType === 'image' && imageFiles.length < 9 ? imageFiles : [];
+      const baseUrls = mediaType === 'image' && imagePreviews.length < 9 ? imagePreviews : [];
+      const mergedFiles = [...baseFiles, ...compressedList].slice(0, 9);
+      const mergedUrls = [...baseUrls, ...nextUrls].slice(0, 9);
+      setImageFiles(mergedFiles);
+      setImagePreviews(mergedUrls);
+      setMediaFile(mergedFiles[0] || null);
       setMediaType('image');
       setMediaDuration(0);
-      setPreviewUrl(URL.createObjectURL(processed));
+      setPreviewUrl(mergedUrls[0] || '');
     } else {
-      showToast('Please select a photo or video file', 'error');
+      showToast('Please select photo or video files', 'error');
     }
   };
 
@@ -682,6 +767,21 @@ export function CreateMomentModal({
       mediaDataUrl = previewUrl;
     }
 
+    let mediaItems: string[] | undefined;
+    if (mediaType === 'image' && imageFiles.length > 1) {
+      const encoded: string[] = [];
+      for (const f of imageFiles.slice(0, 9)) {
+        if (f.size <= 1.2 * 1024 * 1024) {
+          try {
+            encoded.push(await blobToDataUrl(f));
+          } catch {
+            // skip oversized draft item
+          }
+        }
+      }
+      if (encoded.length > 0) mediaItems = encoded;
+    }
+
     const existing = loadMomentDrafts(activeUserId);
     const nextDraft: MomentDraft = {
       id: activeDraftIdRef.current,
@@ -694,6 +794,7 @@ export function CreateMomentModal({
       category,
       mediaType,
       mediaDataUrl,
+      mediaItems,
       fileName: mediaFile?.name || initialDraft?.fileName || null,
       duration: mediaDuration || undefined,
       updatedAt: new Date().toISOString(),
@@ -704,6 +805,7 @@ export function CreateMomentModal({
       saveMomentDrafts(activeUserId, merged);
     } catch {
       nextDraft.mediaDataUrl = null;
+      nextDraft.mediaItems = undefined;
       try {
         saveMomentDrafts(
           activeUserId,
@@ -775,12 +877,13 @@ export function CreateMomentModal({
   const handlePublish = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeUserId) {
-      showToast('Please sign in before posting a Moment.', 'info');
+      showToast('Please sign in before posting a Chronicle.', 'info');
       return;
     }
     const preTags = parseHashtags(hashtagsText);
     const hasPublishableInput = Boolean(
       mediaFile ||
+        imageFiles.length > 0 ||
         previewUrl ||
         caption.trim() ||
         overlayTextValue.trim() ||
@@ -789,7 +892,7 @@ export function CreateMomentModal({
     if (!hasPublishableInput) {
       await buildAndPersistDraft(true, true);
       wasPublishedRef.current = true;
-      showToast('Saved quietly to Drafts — add a video or caption to post', 'info');
+      showToast('Saved quietly to Drafts — add media or a caption to post', 'info');
       onClose();
       return;
     }
@@ -798,16 +901,17 @@ export function CreateMomentModal({
     setSubmitting(true);
     try {
       let uploadedUrl: string | null = null;
+      let uploadedMediaField: string | null = null;
       let fileToUpload = mediaFile;
 
       // Recover File from previewUrl if resuming a draft or blob preview where File wasn't hydrated
-      if (!fileToUpload && previewUrl) {
+      if (!fileToUpload && previewUrl && imageFiles.length === 0) {
         try {
           if (previewUrl.startsWith('data:')) {
             fileToUpload = dataUrlToFile(
               previewUrl,
               initialDraft?.fileName ||
-                (mediaType === 'video' ? `moment_${Date.now()}.webm` : `moment_${Date.now()}.jpg`)
+                (mediaType === 'video' ? `chronicle_${Date.now()}.webm` : `chronicle_${Date.now()}.jpg`)
             );
           } else {
             const resp = await fetch(previewUrl);
@@ -816,7 +920,7 @@ export function CreateMomentModal({
               const fallbackExt = mediaType === 'video' ? 'mp4' : 'jpg';
               fileToUpload = new File(
                 [recoveredBlob],
-                initialDraft?.fileName || `moment_${Date.now()}.${fallbackExt}`,
+                initialDraft?.fileName || `chronicle_${Date.now()}.${fallbackExt}`,
                 { type: recoveredBlob.type || (mediaType === 'video' ? 'video/mp4' : 'image/jpeg') }
               );
             }
@@ -826,126 +930,112 @@ export function CreateMomentModal({
         }
       }
 
+      // Enforce external video block right before upload — auto-delete if external app video detected
+      if (fileToUpload && mediaType === 'video' && mediaOriginRef.current === 'upload') {
+        const nameSource = detectExternalAppByFilename(fileToUpload.name);
+        if (nameSource) {
+          clearBlockedExternalVideo(nameSource, previewUrl);
+          return;
+        }
+        const check = await analyzeExternalAppVideo(fileToUpload).catch(() => null);
+        if (check?.hasExternalWatermark || check?.matchedSourceName) {
+          clearBlockedExternalVideo(check.matchedSourceName || 'External Social App', previewUrl);
+          return;
+        }
+      }
+
       const videoHasAudio =
         fileToUpload && mediaType === 'video' && !selectedTrack
           ? await detectVideoHasAudio(fileToUpload).catch(() => true)
           : true;
 
-      // Bake TikTok-style photo edits (filters, stickers, text overlays)
-      if (fileToUpload && mediaType === 'image') {
-        try {
-          fileToUpload = await renderEditedImageFile(fileToUpload, {
-            filterCss: activeFilterCss,
-            overlayText: activeOverlayPayload,
-            stickers: editorStickers,
-            lowDataMode,
-            isSlowNetwork,
-          });
-        } catch {
-          // Upload original image file if canvas decode fails on a device codec
-        }
-      }
-
-      const slowThreshold = lowDataMode || isSlowNetwork ? 6 * 1024 * 1024 : 16 * 1024 * 1024;
       const hasVideoEdits =
         activeFilterCss !== 'none' || Boolean(activeOverlayPayload) || editorStickers.length > 0;
-      const creatorTag =
-        getUsernameHandle(profile) || (profile?.name ? `@${profile.name.replace(/\s+/g, '')}` : '');
 
-      // Automatically strip external app watermarks on ANY uploaded video regardless of source,
-      // replace with LetChat FLOW sign, and mux selected sound/music directly WITH the video file.
-      let activeAnalysis = watermarkAnalysis;
-      if (fileToUpload && mediaType === 'video' && mediaOriginRef.current === 'upload' && !activeAnalysis) {
-        activeAnalysis = await analyzeExternalAppVideo(fileToUpload).catch(() => null);
-      }
-
-      const isUploadOrigin = mediaOriginRef.current === 'upload';
-      const hasSelectedAudio = Boolean(selectedTrack?.previewUrl);
-      const shouldProcessBrandingOrAudio = Boolean(
-        fileToUpload &&
-          mediaType === 'video' &&
-          (isUploadOrigin || hasSelectedAudio)
-      );
-
-      if (fileToUpload && mediaType === 'video' && shouldProcessBrandingOrAudio) {
-        try {
-          setCompressStageText(
-            isUploadOrigin && hasSelectedAudio
-              ? 'Removing external logo & saving sound with video...'
-              : isUploadOrigin
-                ? activeAnalysis?.matchedSourceName
-                  ? `Removing ${activeAnalysis.matchedSourceName} logo & adding LetChat FLOW sign...`
-                  : 'Removing external logo & adding LetChat FLOW sign...'
-                : 'Saving sound with video...'
-          );
-          setCompressPct(1);
-          fileToUpload = await processUploadedVideoBranding(fileToUpload, {
-            creatorHandle: creatorTag,
-            analysis: activeAnalysis,
-            stripExternalLogo: isUploadOrigin,
-            attachLetChatSign: isUploadOrigin,
-            externalAudioUrl: selectedTrack?.previewUrl || null,
-            audioTrimStart,
-            audioTrimEnd,
-            mixOriginalAudio: mixVideoOriginalAudio,
-            maxHeight: lowDataMode || isSlowNetwork ? 480 : 720,
-            filterCss: activeFilterCss,
-            overlayText: activeOverlayPayload,
-            stickers: editorStickers,
-            onProgress: (pct) => setCompressPct(pct),
-          });
-        } catch {
-          // Fall back gracefully to original clip on unsupported browser codecs
-        } finally {
-          setCompressPct(null);
-        }
-      } else if (
-        fileToUpload &&
-        mediaType === 'video' &&
-        (hasVideoEdits || (fileToUpload.size > slowThreshold && mediaDuration <= 90))
-      ) {
-        try {
-          setCompressStageText('Applying edits & optimizing...');
-          setCompressPct(1);
-          fileToUpload = await compressVideoForNetwork(
-            fileToUpload,
-            {
-              lowDataMode,
-              isSlowNetwork,
+      if (mediaType === 'image' && imageFiles.length > 1) {
+        // Multi-photo WeChat-style Chronicle upload (up to 9 images concurrently)
+        setUploadPct(5);
+        setUploadEtaText('');
+        const batchUrls = await Promise.all(
+          imageFiles.slice(0, 9).map(async (img, idx) => {
+            const ext = (img.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+            const storagePath = `moments/${activeUserId}/${Date.now()}_${idx}.${ext}`;
+            return uploadWithProgress('letchat-media', storagePath, img, (pct) => {
+              if (idx === 0) setUploadPct(pct);
+            });
+          })
+        );
+        uploadedUrl = batchUrls[0] || null;
+        uploadedMediaField = JSON.stringify(batchUrls);
+        setUploadPct(null);
+        setUploadEtaText('');
+      } else {
+        // Bake photo edits only for single picture
+        if (fileToUpload && mediaType === 'image') {
+          try {
+            fileToUpload = await renderEditedImageFile(fileToUpload, {
               filterCss: activeFilterCss,
               overlayText: activeOverlayPayload,
               stickers: editorStickers,
-            },
-            (pct) => setCompressPct(pct)
-          );
-        } catch {
-          // Fall back gracefully to original video
-        } finally {
-          setCompressPct(null);
+              lowDataMode,
+              isSlowNetwork,
+            });
+          } catch {
+            // Upload original image file if canvas decode fails on a device codec
+          }
         }
-      }
 
-      if (fileToUpload) {
-        const rawExt = (fileToUpload.name.split('.').pop() || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-        const safeExt =
-          mediaType === 'video'
-            ? ['mp4', 'webm', 'mov', 'm4v'].includes(rawExt)
-              ? rawExt
-              : fileToUpload.type.includes('mp4')
-                ? 'mp4'
-                : 'webm'
-            : ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(rawExt)
-              ? rawExt
-              : 'jpg';
-        const storagePath = `moments/${activeUserId}/${Date.now()}.${safeExt}`;
-        setUploadPct(1);
-        setUploadEtaText('');
-        uploadedUrl = await uploadWithProgress('letchat-media', storagePath, fileToUpload, (pct, meta) => {
-          setUploadPct(pct);
-          setUploadEtaText(formatEta(meta?.etaSeconds));
-        });
-        setUploadPct(null);
-        setUploadEtaText('');
+        // Fast direct upload for videos: skip slow foreground canvas re-encoding unless user edited or file > 35MB
+        const hugeThreshold = 35 * 1024 * 1024;
+        if (
+          fileToUpload &&
+          mediaType === 'video' &&
+          (hasVideoEdits || (fileToUpload.size > hugeThreshold && mediaDuration <= 90))
+        ) {
+          try {
+            setCompressStageText('Applying edits...');
+            setCompressPct(1);
+            fileToUpload = await compressVideoForNetwork(
+              fileToUpload,
+              {
+                lowDataMode,
+                isSlowNetwork,
+                filterCss: activeFilterCss,
+                overlayText: activeOverlayPayload,
+                stickers: editorStickers,
+              },
+              (pct) => setCompressPct(pct)
+            );
+          } catch {
+            // Fall back gracefully to original video
+          } finally {
+            setCompressPct(null);
+          }
+        }
+
+        if (fileToUpload) {
+          const rawExt = (fileToUpload.name.split('.').pop() || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const safeExt =
+            mediaType === 'video'
+              ? ['mp4', 'webm', 'mov', 'm4v'].includes(rawExt)
+                ? rawExt
+                : fileToUpload.type.includes('mp4')
+                  ? 'mp4'
+                  : 'webm'
+              : ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(rawExt)
+                ? rawExt
+                : 'jpg';
+          const storagePath = `moments/${activeUserId}/${Date.now()}.${safeExt}`;
+          setUploadPct(1);
+          setUploadEtaText('');
+          uploadedUrl = await uploadWithProgress('letchat-media', storagePath, fileToUpload, (pct, meta) => {
+            setUploadPct(pct);
+            setUploadEtaText(formatEta(meta?.etaSeconds));
+          });
+          uploadedMediaField = uploadedUrl;
+          setUploadPct(null);
+          setUploadEtaText('');
+        }
       }
 
       const isTrimmedAudio =
@@ -971,11 +1061,10 @@ export function CreateMomentModal({
         activeOverlayPayload?.text ||
         (tags.length > 0 ? tags.map((t) => `#${t}`).join(' ') : '');
 
-      // Never insert an empty row into moments (prevents moments_content_present violation)
       if (!uploadedUrl && !effectiveText) {
         await buildAndPersistDraft(true, true);
         wasPublishedRef.current = true;
-        showToast('Saved quietly to Drafts — add a video, photo, or caption to post', 'info');
+        showToast('Saved quietly to Drafts — add media or a caption to post', 'info');
         onClose();
         return;
       }
@@ -990,7 +1079,7 @@ export function CreateMomentModal({
         user_id: activeUserId,
         caption: effectiveText,
         text: effectiveText,
-        media_url: uploadedUrl,
+        media_url: uploadedMediaField || uploadedUrl,
         video_url: mediaType === 'video' ? uploadedUrl : null,
         image_url: mediaType === 'image' ? uploadedUrl : null,
         category,
@@ -1010,7 +1099,6 @@ export function CreateMomentModal({
         .select('*, author:profiles(*)')
         .single();
 
-      // Ensure profile row exists if FK user_id constraint triggers
       if (error && error.code === '23503' && error.message?.includes('user_id')) {
         await supabase
           .from('profiles')
@@ -1033,13 +1121,12 @@ export function CreateMomentModal({
         error = afterProf.error;
       }
 
-      // Graceful fallback if Supabase schema lacks optional columns, sound_id FK, or join cache
       if (error) {
         const compatiblePayload = {
           user_id: activeUserId,
           caption: effectiveText,
           text: effectiveText,
-          media_url: uploadedUrl,
+          media_url: uploadedMediaField || uploadedUrl,
           video_url: mediaType === 'video' ? uploadedUrl : null,
           image_url: mediaType === 'image' ? uploadedUrl : null,
           category,
@@ -1063,7 +1150,7 @@ export function CreateMomentModal({
             user_id: activeUserId,
             caption: effectiveText,
             text: effectiveText,
-            media_url: uploadedUrl,
+            media_url: uploadedMediaField || uploadedUrl,
             video_url: mediaType === 'video' ? uploadedUrl : null,
             image_url: mediaType === 'image' ? uploadedUrl : null,
             category,
@@ -1084,58 +1171,20 @@ export function CreateMomentModal({
         if (errMsg.includes('moments_content_present')) {
           await buildAndPersistDraft(true, true);
           wasPublishedRef.current = true;
-          showToast('Saved quietly to Drafts — add a video, photo, or caption to post', 'info');
+          showToast('Saved quietly to Drafts — add media or a caption to post', 'info');
           onClose();
           return;
         }
-        showToast(error?.message || 'Failed to publish Moment', 'error');
+        showToast(error?.message || 'Failed to publish Chronicle', 'error');
         return;
       }
 
       const publishedRow = data as unknown as MomentItem;
-      let createdSoundId = publishedRow.sound_id || validSoundUuid || null;
-      let createdAudioUrl = publishedRow.audio_url || resolvedInitialAudioUrl;
-      let finalMusicName = publishedRow.music_name || resolvedMusicName;
-
-      if (validSoundUuid) {
-        useOriginalSound(supabase, validSoundUuid, publishedRow.id, {
-          id: activeUserId,
-          username: profile?.username || 'user',
-        }).catch(() => {});
-      } else if (mediaType === 'video' && uploadedUrl && !selectedTrack) {
-        // Auto-sync the posted video's sound directly into the App Music Box
-        const extracted = await createOriginalSound(supabase, {
-          videoUrl: uploadedUrl,
-          userId: activeUserId,
-          username: profile?.username || 'creator',
-          momentId: publishedRow.id,
-          coverUrl: profile?.avatar_url || null,
-          isMuted: !videoHasAudio,
-          customTitle:
-            resolvedMusicName !== 'Original Sound' ? resolvedMusicName : undefined,
-        }).catch(() => null);
-        if (extracted) {
-          createdSoundId = extracted.id;
-          createdAudioUrl = trimmedAudioUrl || extracted.audio_url;
-          finalMusicName = extracted.title || finalMusicName;
-          const patchFields: Record<string, unknown> = {
-            audio_url: createdAudioUrl,
-            music_name: finalMusicName,
-          };
-          if (isValidUuid(extracted.id)) patchFields.sound_id = extracted.id;
-          supabase
-            .from('moments')
-            .update(patchFields)
-            .eq('id', publishedRow.id)
-            .then(() => {});
-        }
-      }
-
       const hydratedMoment: MomentItem = {
         ...publishedRow,
-        sound_id: createdSoundId,
-        audio_url: createdAudioUrl,
-        music_name: finalMusicName,
+        sound_id: publishedRow.sound_id || validSoundUuid || null,
+        audio_url: publishedRow.audio_url || resolvedInitialAudioUrl,
+        music_name: publishedRow.music_name || resolvedMusicName,
         author: publishedRow.author || profile || undefined,
       };
 
@@ -1147,7 +1196,40 @@ export function CreateMomentModal({
       saveMomentDrafts(activeUserId, remaining);
       onDraftSaved();
 
-      showToast('Moment posted!', 'success');
+      // Run sound extraction/attribution asynchronously in the background so posting is instant
+      if (validSoundUuid) {
+        void useOriginalSound(supabase, validSoundUuid, publishedRow.id, {
+          id: activeUserId,
+          username: profile?.username || 'user',
+        }).catch(() => {});
+      } else if (mediaType === 'video' && uploadedUrl && !selectedTrack) {
+        void createOriginalSound(supabase, {
+          videoUrl: uploadedUrl,
+          userId: activeUserId,
+          username: profile?.username || 'creator',
+          momentId: publishedRow.id,
+          coverUrl: profile?.avatar_url || null,
+          isMuted: !videoHasAudio,
+          customTitle:
+            resolvedMusicName !== 'Original Sound' ? resolvedMusicName : undefined,
+        })
+          .then((extracted) => {
+            if (!extracted) return;
+            const patchFields: Record<string, unknown> = {
+              audio_url: trimmedAudioUrl || extracted.audio_url,
+              music_name: extracted.title || resolvedMusicName,
+            };
+            if (isValidUuid(extracted.id)) patchFields.sound_id = extracted.id;
+            supabase
+              .from('moments')
+              .update(patchFields)
+              .eq('id', publishedRow.id)
+              .then(() => {});
+          })
+          .catch(() => {});
+      }
+
+      showToast('Chronicle posted!', 'success');
       onPublished(hydratedMoment);
       onClose();
     } catch (err) {
@@ -1165,7 +1247,7 @@ export function CreateMomentModal({
       <div className="h-14 px-4 border-b border-white/10 flex items-center justify-between bg-[#0A0A0A]/95 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <h3 className="font-extrabold text-base truncate">
-            {initialDraft ? 'Edit Draft Moment' : 'Create Moment'}
+            {initialDraft ? 'Edit Draft Chronicle' : 'Create Chronicle'}
           </h3>
           {autoSaveStatus !== 'idle' && (
             <span className="text-[11px] font-semibold text-[#00E5FF] whitespace-nowrap shrink-0">
@@ -1182,8 +1264,8 @@ export function CreateMomentModal({
             }
             onClose();
           }}
-          className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center shrink-0"
-          aria-label="Close Create Moment"
+          className="min-w-[44px] min-h-[44px] rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+          aria-label="Close Create Chronicle"
         >
           <X size={18} />
         </button>
@@ -1191,6 +1273,31 @@ export function CreateMomentModal({
 
       <form onSubmit={handlePublish} className="flex-1 overflow-y-auto p-4 space-y-4">
         <div className="max-w-lg mx-auto space-y-4 pb-8">
+          {/* External App Video Warning Sign */}
+          {externalWarning && (
+            <div
+              role="alert"
+              className="p-4 rounded-2xl bg-red-950/75 border-2 border-amber-400/80 text-white flex items-start gap-3 shadow-xl"
+            >
+              <div className="w-10 h-10 rounded-xl bg-amber-400/20 border border-amber-400/60 flex items-center justify-center text-amber-300 shrink-0">
+                <AlertTriangle size={22} />
+              </div>
+              <div className="flex-1 min-w-0 space-y-1">
+                <p className="text-sm font-extrabold text-amber-300">
+                  Warning: External Source Video Blocked
+                </p>
+                <p className="text-xs text-zinc-100 leading-relaxed">{externalWarning}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExternalWarning(null)}
+                className="min-w-[36px] min-h-[36px] rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center text-zinc-200 shrink-0"
+                aria-label="Dismiss warning"
+              >
+                <X size={15} />
+              </button>
+            </div>
+          )}
           {/* Mode Switcher */}
           {!previewUrl && (
             <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-white/[0.05] border border-white/10">
@@ -1327,6 +1434,8 @@ export function CreateMomentModal({
                   onClick={() => {
                     stopAudioTrimPreview();
                     setMediaFile(null);
+                    setImageFiles([]);
+                    setImagePreviews([]);
                     setMediaType(null);
                     setMediaDuration(0);
                     setPreviewUrl('');
@@ -1335,9 +1444,9 @@ export function CreateMomentModal({
                     setOverlayTextValue('');
                     setEditorStickers([]);
                   }}
-                  className="absolute top-3 right-3 px-3 py-1.5 rounded-full bg-black/75 border border-white/20 text-xs font-bold text-white flex items-center gap-1"
+                  className="absolute top-3 right-3 px-3 min-h-[36px] rounded-xl bg-black/75 border border-white/20 text-xs font-bold text-white flex items-center gap-1"
                 >
-                  <X size={13} /> Retake / Change
+                  <X size={13} /> Retake / Clear
                 </button>
 
                 {selectedTrack && (
@@ -1734,7 +1843,7 @@ export function CreateMomentModal({
                   className="min-h-[48px] px-3 py-3 rounded-2xl bg-[#F59E0B]/20 hover:bg-[#F59E0B]/30 border border-[#F59E0B]/45 text-white font-bold text-xs flex items-center justify-center gap-2 transition"
                 >
                   <ImageIcon size={17} className="text-[#FDE047]" />
-                  <span>Choose Picture</span>
+                  <span>Choose Pictures (up to 9)</span>
                 </button>
               </div>
               <button
@@ -1742,8 +1851,8 @@ export function CreateMomentModal({
                 onClick={() => fileInputRef.current?.click()}
                 className="w-full py-8 rounded-3xl border-2 border-dashed border-white/15 hover:border-[#00E5FF]/60 bg-[#121218] flex flex-col items-center justify-center gap-2 transition"
               >
-                <p className="font-bold text-sm">Or tap here to browse all files</p>
-                <p className="text-xs text-zinc-400">Videos (up to 15 min) &amp; Pictures · MP4, MOV, WebM, JPG, PNG</p>
+                <p className="font-bold text-sm">Or tap here to browse photos &amp; videos</p>
+                <p className="text-xs text-zinc-400">Up to 9 Pictures or Original Videos (up to 15 min)</p>
               </button>
             </div>
           )}
@@ -1751,6 +1860,7 @@ export function CreateMomentModal({
             ref={fileInputRef}
             type="file"
             accept="video/*,image/*"
+            multiple
             className="hidden"
             onChange={handleFilePick}
           />
@@ -1765,18 +1875,65 @@ export function CreateMomentModal({
             ref={imageInputRef}
             type="file"
             accept="image/*"
+            multiple
             className="hidden"
             onChange={handleFilePick}
           />
 
-          {mediaType === 'video' && mediaOriginRef.current === 'upload' && (
-            <div className="px-3.5 py-2.5 rounded-2xl bg-[#7C3AED]/15 border border-[#00E5FF]/35 flex items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-zinc-100">
-                {watermarkAnalysis?.matchedSourceName
-                  ? `${watermarkAnalysis.matchedSourceName} logo detected`
-                  : 'Uploaded video'}{' '}
-                — any external app logo is automatically removed &amp; replaced with LetChat FLOW sign on post.
-              </span>
+          {/* Multi-Picture WeChat-Style Strip when uploading images */}
+          {mediaType === 'image' && imagePreviews.length > 0 && (
+            <div className="p-3 rounded-2xl bg-white/[0.04] border border-white/10 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-zinc-200">
+                  Selected Pictures ({imagePreviews.length}/9)
+                </span>
+                {imagePreviews.length < 9 && (
+                  <button
+                    type="button"
+                    onClick={() => imageInputRef.current?.click()}
+                    className="text-xs font-bold text-[#00E5FF] hover:underline"
+                  >
+                    + Add More Photos
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-5 gap-2">
+                {imagePreviews.map((imgUrl, idx) => (
+                  <div
+                    key={`${imgUrl}-${idx}`}
+                    className="relative aspect-square rounded-xl overflow-hidden border border-white/15 bg-black"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setPreviewUrl(imgUrl)}
+                      className="w-full h-full block"
+                    >
+                      <img src={imgUrl} alt={`Photo ${idx + 1}`} className="w-full h-full object-cover" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextFiles = imageFiles.filter((_, i) => i !== idx);
+                        const nextUrls = imagePreviews.filter((_, i) => i !== idx);
+                        setImageFiles(nextFiles);
+                        setImagePreviews(nextUrls);
+                        if (nextUrls.length === 0) {
+                          setMediaFile(null);
+                          setMediaType(null);
+                          setPreviewUrl('');
+                        } else {
+                          setMediaFile(nextFiles[0] || null);
+                          setPreviewUrl(nextUrls[0]);
+                        }
+                      }}
+                      className="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/80 text-white flex items-center justify-center"
+                      aria-label={`Remove photo ${idx + 1}`}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -1786,7 +1943,7 @@ export function CreateMomentModal({
                 <span>
                   {compressPct !== null
                     ? compressStageText
-                    : `Uploading Moment...${uploadEtaText ? ` (${uploadEtaText})` : ''}`}
+                    : `Uploading Chronicle...${uploadEtaText ? ` (${uploadEtaText})` : ''}`}
                 </span>
                 <span>{compressPct !== null ? compressPct : uploadPct}%</span>
               </div>
@@ -1816,7 +1973,7 @@ export function CreateMomentModal({
                   onClick={() =>
                     openKeyboard({
                       id: 'moment-caption',
-                      label: 'Moment Caption',
+                      label: 'Chronicle Caption',
                       placeholder: 'Write a caption...',
                       text: caption,
                       onChange: (next) => setCaption(next.slice(0, 300)),
@@ -1834,7 +1991,7 @@ export function CreateMomentModal({
               maxLength={300}
               value={caption}
               onChange={(e) => setCaption(e.target.value)}
-              placeholder="Write a caption for your Moment..."
+              placeholder="Share what's on your mind for your Chronicle..."
               className="w-full px-3.5 py-2.5 rounded-2xl bg-white/[0.06] border border-white/10 text-sm text-white outline-none focus:border-[#00E5FF] resize-none"
             />
           </div>
@@ -2105,7 +2262,7 @@ export function CreateMomentModal({
               className="min-h-[46px] rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-lg shadow-[#7C3AED]/25 disabled:opacity-50"
             >
               <Send size={16} />
-              {submitting ? 'Posting...' : 'Post Moment'}
+              {submitting ? 'Posting...' : 'Post Chronicle'}
             </button>
           </div>
         </div>
@@ -2235,7 +2392,7 @@ export function CreateMomentModal({
             previewVideoRef.current.currentTime = 0;
             previewVideoRef.current.play().catch(() => {});
           }
-          showToast(`Added "${track.title}" to your Moment`, 'success');
+          showToast(`Added "${track.title}" to your Chronicle`, 'success');
         }}
       />
     </div>
@@ -2307,7 +2464,7 @@ export default function MyMomentsView({
     setConfirmDeleteId(null);
     setSelectedMoment(null);
     onDeleted(id);
-    showToast('Moment deleted', 'success');
+    showToast('Chronicle deleted', 'success');
   };
 
   const handleDeleteDraft = (draftId: string) => {
@@ -2327,13 +2484,13 @@ export default function MyMomentsView({
           <button
             type="button"
             onClick={onBack}
-            className="w-9 h-9 rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center"
-            aria-label="Back to Moments"
+            className="min-w-[44px] min-h-[44px] rounded-xl bg-white/[0.06] hover:bg-white/10 flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+            aria-label="Back to Chronicles"
           >
             <ArrowLeft size={18} />
           </button>
           <div>
-            <h2 className="font-extrabold text-base leading-tight">My Moments</h2>
+            <h2 className="font-extrabold text-base leading-tight">My Chronicles</h2>
             <p className="text-[11px] text-zinc-400 flex items-center gap-1">
               <span>{getUsernameHandle(profile)}</span>
               <VerifiedNameBadge isVerified={profile?.is_verified} username={profile?.username} size={12} />
@@ -2344,10 +2501,10 @@ export default function MyMomentsView({
         <button
           type="button"
           onClick={() => onOpenCreate(null)}
-          className="px-3.5 min-h-[38px] rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-bold text-xs flex items-center gap-1.5"
+          className="px-3.5 min-h-[44px] rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-bold text-xs flex items-center gap-1.5"
         >
           <Plus size={15} />
-          New Moment
+          New Chronicle
         </button>
       </div>
 
@@ -2356,7 +2513,7 @@ export default function MyMomentsView({
         <button
           type="button"
           onClick={() => setSubTab('posted')}
-          className={`px-4 py-1.5 rounded-full text-xs font-bold transition ${
+          className={`px-4 min-h-[38px] rounded-xl text-xs font-bold transition ${
             subTab === 'posted'
               ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white'
               : 'bg-white/[0.06] text-zinc-300'
@@ -2367,7 +2524,7 @@ export default function MyMomentsView({
         <button
           type="button"
           onClick={() => setSubTab('drafts')}
-          className={`px-4 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 transition ${
+          className={`px-4 min-h-[38px] rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
             subTab === 'drafts'
               ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white'
               : 'bg-white/[0.06] text-zinc-300'
@@ -2384,22 +2541,23 @@ export default function MyMomentsView({
           sortedMoments.length === 0 ? (
             <div className="max-w-sm mx-auto mt-12 rounded-3xl border border-white/10 bg-[#121218] p-7 text-center space-y-3">
               <Video size={28} className="mx-auto text-[#00E5FF]" />
-              <p className="font-bold text-sm">You haven&apos;t posted any Moments yet</p>
+              <p className="font-bold text-sm">You haven&apos;t posted any Chronicles yet</p>
               <p className="text-xs text-zinc-400">
-                Record up to a 15-minute video or upload a photo to share with FLOW.
+                Share photos (up to 9) or record original videos up to 15 minutes.
               </p>
               <button
                 type="button"
                 onClick={() => onOpenCreate(null)}
-                className="px-4 min-h-[40px] rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-bold text-xs inline-flex items-center gap-1.5"
+                className="px-4 min-h-[44px] rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white font-bold text-xs inline-flex items-center gap-1.5"
               >
-                <Plus size={15} /> Create First Moment
+                <Plus size={15} /> Create First Chronicle
               </button>
             </div>
           ) : (
             <div className="grid grid-cols-3 gap-1.5 max-w-3xl mx-auto">
               {sortedMoments.map((m) => {
-                const mediaSrc = m.video_url || m.media_url || m.image_url;
+                const imgs = extractChronicleImages(m);
+                const mediaSrc = m.video_url || imgs[0] || m.image_url;
                 const isVid = Boolean(m.video_url);
                 const cCount = commentCounts[m.id] || 0;
                 return (
@@ -2407,7 +2565,7 @@ export default function MyMomentsView({
                     key={m.id}
                     type="button"
                     onClick={() => setSelectedMoment(m)}
-                    className="relative aspect-[9/14] rounded-2xl overflow-hidden bg-[#121218] border border-white/10 text-left group"
+                    className="relative aspect-[4/5] rounded-2xl overflow-hidden bg-[#121218] border border-white/10 text-left group"
                   >
                     {isVid && mediaSrc ? (
                       <video
@@ -2420,7 +2578,7 @@ export default function MyMomentsView({
                     ) : mediaSrc ? (
                       <img
                         src={mediaSrc}
-                        alt={m.caption || 'Moment'}
+                        alt={m.caption || 'Chronicle'}
                         className="w-full h-full object-cover"
                       />
                     ) : (
@@ -2561,20 +2719,20 @@ export default function MyMomentsView({
               </button>
             </div>
 
-            <div className="bg-black aspect-[9/12] max-h-[380px] flex items-center justify-center">
+            <div className="bg-black max-h-[400px] flex items-center justify-center">
               {selectedMoment.video_url ? (
                 <video
                   src={selectedMoment.video_url}
                   controls
                   autoPlay
                   playsInline
-                  className="w-full h-full object-contain"
+                  className="w-full max-h-[400px] object-contain"
                 />
-              ) : selectedMoment.media_url || selectedMoment.image_url ? (
+              ) : extractChronicleImages(selectedMoment).length > 0 ? (
                 <img
-                  src={selectedMoment.media_url || selectedMoment.image_url || ''}
-                  alt={selectedMoment.caption || 'Moment'}
-                  className="w-full h-full object-contain"
+                  src={extractChronicleImages(selectedMoment)[0]}
+                  alt={selectedMoment.caption || 'Chronicle'}
+                  className="w-full max-h-[400px] object-contain"
                 />
               ) : (
                 <p className="p-6 text-center text-sm font-semibold">
@@ -2592,19 +2750,19 @@ export default function MyMomentsView({
 
               {confirmDeleteId === selectedMoment.id ? (
                 <div className="p-3 rounded-2xl bg-red-500/15 border border-red-500/30 flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-red-300">Delete this Moment?</span>
+                  <span className="text-xs font-bold text-red-300">Delete this Chronicle?</span>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => setConfirmDeleteId(null)}
-                      className="px-3 py-1.5 rounded-xl bg-white/10 text-xs font-bold"
+                      className="px-3 min-h-[36px] rounded-xl bg-white/10 text-xs font-bold"
                     >
                       Cancel
                     </button>
                     <button
                       type="button"
                       onClick={() => handleDeleteMoment(selectedMoment.id)}
-                      className="px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold"
+                      className="px-3 min-h-[36px] rounded-xl bg-red-600 text-white text-xs font-bold"
                     >
                       Delete
                     </button>
@@ -2615,24 +2773,24 @@ export default function MyMomentsView({
                   <button
                     type="button"
                     onClick={() => handleTogglePin(selectedMoment)}
-                    className="min-h-[42px] rounded-2xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/15 text-xs font-bold flex items-center justify-center gap-1.5"
+                    className="min-h-[44px] rounded-2xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/15 text-xs font-bold flex items-center justify-center gap-1.5"
                   >
                     {selectedMoment.is_pinned ? (
                       <>
-                        <PinOff size={15} className="text-[#00E5FF]" /> Unpin Video
+                        <PinOff size={15} className="text-[#00E5FF]" /> Unpin Post
                       </>
                     ) : (
                       <>
-                        <Pin size={15} className="text-[#00E5FF]" /> Pin Video
+                        <Pin size={15} className="text-[#00E5FF]" /> Pin Post
                       </>
                     )}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmDeleteId(selectedMoment.id)}
-                    className="min-h-[42px] rounded-2xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-400 text-xs font-bold flex items-center justify-center gap-1.5"
+                    className="min-h-[44px] rounded-2xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-400 text-xs font-bold flex items-center justify-center gap-1.5"
                   >
-                    <Trash2 size={15} /> Delete Video
+                    <Trash2 size={15} /> Delete Post
                   </button>
                 </div>
               )}

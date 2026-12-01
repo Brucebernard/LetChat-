@@ -8,7 +8,7 @@ export interface Profile {
   full_name?: string;
   bio: string;
   about?: string;
-  phone?: string | null;
+  date_of_birth?: string | null;
   avatar_url: string;
   status_text?: string;
   role: 'user' | 'admin' | string;
@@ -114,6 +114,7 @@ export interface MomentDraft {
   category: string;
   mediaType: 'image' | 'video' | null;
   mediaDataUrl: string | null;
+  mediaItems?: string[];
   fileName: string | null;
   duration?: number;
   updatedAt: string;

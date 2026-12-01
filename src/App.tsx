@@ -41,7 +41,7 @@ interface IncomingGroupCallState {
 }
 
 export default function App() {
-  const { session, profile, loading, needsProfileSetup } = useAuth();
+  const { session, profile, loading, needsProfileSetup, isPasswordRecovery } = useAuth();
   const { showToast } = useToast();
   const [activeTab, setActiveTab] = useState<BottomTab>('Chats');
   const [showBottomTabs, setShowBottomTabs] = useState<boolean>(true);
@@ -482,13 +482,13 @@ export default function App() {
               FLOW
             </span>
           </div>
-          <p className="text-xs text-zinc-400">Encrypted Messaging · Moments · Chatrooms · HD Calls</p>
+          <p className="text-xs text-zinc-400">Encrypted Messaging · Chronicles · Chatrooms · HD Calls</p>
         </div>
       </div>
     );
   }
 
-  if (!session || !profile || needsProfileSetup) {
+  if (!session || !profile || needsProfileSetup || isPasswordRecovery) {
     return <AuthScreen />;
   }
 
@@ -520,7 +520,7 @@ export default function App() {
 
   const navItems: { id: BottomTab; label: string; icon: typeof MessageCircle }[] = [
     { id: 'Chats', label: 'Chats', icon: MessageCircle },
-    { id: 'Moments', label: 'Moments', icon: Compass },
+    { id: 'Moments', label: 'Chronicles', icon: Compass },
     { id: 'Chatroom', label: 'Chatroom', icon: Users },
     { id: 'Calls', label: 'Calls', icon: Phone },
     { id: 'Profile', label: 'Profile', icon: User },
