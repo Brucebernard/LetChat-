@@ -10,6 +10,7 @@ import {
   Palette,
   RefreshCw,
   Shield,
+  Sparkles,
   Sun,
   Volume2,
   VolumeX,
@@ -215,10 +216,14 @@ export default function ChatSettingsModal({ open, onClose }: ChatSettingsModalPr
             </div>
           </div>
 
-          {/* 4. Appearance (Dark Mode / Light Mode / System) */}
+          {/* 4. Appearance (Glassy Dark / Light Glassy / Dark / Light / System) */}
           <div className="p-4 space-y-2.5">
             <div className="flex items-center gap-3">
-              {themeMode === 'light' ? (
+              {themeMode === 'glassy_light' ? (
+                <Sparkles size={18} className="text-sky-400" />
+              ) : themeMode === 'glassy_dark' ? (
+                <Sparkles size={18} className="text-[#00E5FF]" />
+              ) : themeMode === 'light' ? (
                 <Sun size={18} className="text-amber-400" />
               ) : themeMode === 'system' ? (
                 <Monitor size={18} className="text-[#00E5FF]" />
@@ -228,13 +233,15 @@ export default function ChatSettingsModal({ open, onClose }: ChatSettingsModalPr
               <div>
                 <p className="font-bold">Appearance</p>
                 <p className="text-[11px] text-zinc-400">
-                  Switch between Dark Mode, Light Mode, or System
+                  Switch between Glassy Dark, Light Glassy, Dark, Light, or System
                 </p>
               </div>
             </div>
-            <div className="grid grid-cols-3 gap-2 pl-7">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pl-7">
               {(
                 [
+                  { id: 'glassy_dark', label: 'Glassy Dark', Icon: Sparkles },
+                  { id: 'glassy_light', label: 'Light Glassy', Icon: Sun },
                   { id: 'dark', label: 'Dark Mode', Icon: Moon },
                   { id: 'light', label: 'Light Mode', Icon: Sun },
                   { id: 'system', label: 'System', Icon: Monitor },
@@ -246,7 +253,7 @@ export default function ChatSettingsModal({ open, onClose }: ChatSettingsModalPr
                     key={id}
                     type="button"
                     onClick={() => setThemeMode(id)}
-                    className={`min-h-[38px] px-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+                    className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition whitespace-nowrap ${
                       active
                         ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] border-transparent text-white shadow-md shadow-[#7C3AED]/25'
                         : 'border-white/10 bg-white/[0.03] text-zinc-300 hover:bg-white/[0.08]'

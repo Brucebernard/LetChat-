@@ -6,14 +6,18 @@ export type ResolvedTheme = 'dark' | 'light';
 interface ThemeContextValue {
   theme: ResolvedTheme;
   themeMode: AppThemeMode;
+  isGlassy: boolean;
   setTheme: (mode: AppThemeMode) => void;
   setThemeMode: (mode: AppThemeMode) => void;
   toggleTheme: () => void;
 }
 
+const VALID_MODES: AppThemeMode[] = ['dark', 'light', 'glassy_dark', 'glassy_light', 'system'];
+
 const ThemeContext = createContext<ThemeContextValue>({
   theme: 'dark',
-  themeMode: 'dark',
+  themeMode: 'glassy_dark',
+  isGlassy: true,
   setTheme: () => {},
   setThemeMode: () => {},
   toggleTheme: () => {},
@@ -26,8 +30,8 @@ function getSystemTheme(): ResolvedTheme {
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [themeMode, setThemeModeState] = useState<AppThemeMode>(() => {
-    const saved = localStorage.getItem('letchat_theme_mode');
-    return saved === 'light' || saved === 'system' ? saved : 'dark';
+    const saved = localStorage.getItem('letchat_theme_mode') as AppThemeMode | null;
+    return saved && VALID_MODES.includes(saved) ? saved : 'glassy_dark';
   });
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(getSystemTheme);
 
@@ -39,11 +43,19 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     return () => mq.removeEventListener?.('change', onChange);
   }, []);
 
-  const resolvedTheme: ResolvedTheme = themeMode === 'system' ? systemTheme : themeMode;
+  const resolvedTheme: ResolvedTheme =
+    themeMode === 'system'
+      ? systemTheme
+      : themeMode === 'light' || themeMode === 'glassy_light'
+        ? 'light'
+        : 'dark';
+
+  const isGlassy = themeMode === 'glassy_dark' || themeMode === 'glassy_light';
 
   useEffect(() => {
     localStorage.setItem('letchat_theme_mode', themeMode);
     const root = document.documentElement;
+
     if (resolvedTheme === 'light') {
       root.classList.remove('dark');
       root.classList.add('light');
@@ -53,14 +65,22 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       root.classList.add('dark');
       root.style.colorScheme = 'dark';
     }
-  }, [themeMode, resolvedTheme]);
+
+    root.classList.toggle('glassy', isGlassy);
+    root.classList.toggle('glassy-dark', themeMode === 'glassy_dark');
+    root.classList.toggle('glassy-light', themeMode === 'glassy_light');
+  }, [themeMode, resolvedTheme, isGlassy]);
 
   const setThemeMode = (mode: AppThemeMode) => {
     setThemeModeState(mode);
   };
 
   const toggleTheme = () => {
-    setThemeModeState((prev) => (prev === 'light' ? 'dark' : 'light'));
+    setThemeModeState((prev) => {
+      if (prev === 'glassy_dark') return 'glassy_light';
+      if (prev === 'glassy_light') return 'glassy_dark';
+      return prev === 'light' ? 'dark' : 'light';
+    });
   };
 
   return (
@@ -68,6 +88,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       value={{
         theme: resolvedTheme,
         themeMode,
+        isGlassy,
         setTheme: setThemeMode,
         setThemeMode,
         toggleTheme,

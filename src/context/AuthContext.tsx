@@ -224,15 +224,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setProfile(normalized);
       setNeedsProfileSetup(isProfileIncomplete(normalized));
 
-      const updateFields: Record<string, unknown> = { last_seen: new Date().toISOString() };
       if (owner && !Boolean((data as Record<string, unknown>).is_verified)) {
-        updateFields.is_verified = true;
+        supabase
+          .from('profiles')
+          .update({ is_verified: true })
+          .eq('id', user.id)
+          .then(() => {});
       }
-      supabase
-        .from('profiles')
-        .update(updateFields)
-        .eq('id', user.id)
-        .then(() => {});
       return normalized;
     }
 
@@ -276,7 +274,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         avatar_url: metaAvatar || '',
         role: 'user',
         is_verified: owner,
-        last_seen: new Date().toISOString(),
       };
 
       let { data: created, error: createErr } = await supabase
@@ -344,30 +341,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       listener.subscription.unsubscribe();
     };
   }, []);
-
-  useEffect(() => {
-    if (!profile?.id) return;
-    const touchLastSeen = () => {
-      supabase
-        .from('profiles')
-        .update({ last_seen: new Date().toISOString() })
-        .eq('id', profile.id)
-        .then(() => {});
-    };
-
-    const timer = setInterval(touchLastSeen, 60_000);
-    const onVisibility = () => {
-      if (!document.hidden) touchLastSeen();
-    };
-    window.addEventListener('focus', touchLastSeen);
-    document.addEventListener('visibilitychange', onVisibility);
-
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener('focus', touchLastSeen);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [profile?.id]);
 
   const sendSignupVerificationCode = async ({
     fullName,
@@ -642,7 +615,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       avatar_url: avatarUrl,
       role: profile?.role || 'user',
       is_verified: owner || cleanUsername === 'brucebernard635',
-      last_seen: new Date().toISOString(),
     };
 
     const { data: upserted, error } = await supabase

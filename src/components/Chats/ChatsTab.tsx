@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../supabaseClient';
 import { useAuth } from '../../context/AuthContext';
+import { useTheme } from '../../context/ThemeContext';
 import { useToast } from '../../context/ToastContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useUserProfile } from '../../context/UserProfileContext';
@@ -69,6 +70,7 @@ export default function ChatsTab({
   onPendingPeerHandled,
 }: ChatsTabProps) {
   const { profile } = useAuth();
+  const { theme } = useTheme();
   const { showToast } = useToast();
   const { openKeyboard, syncFieldText } = useFlowKeyboard();
   const { openUserProfile } = useUserProfile();
@@ -457,10 +459,8 @@ export default function ChatsTab({
           setConfirmDeleteChat(false);
           setMenuChat(item);
         }}
-        className={`w-full flex items-center gap-3 p-3 rounded-2xl border text-left transition cursor-pointer select-none ${
-          active
-            ? 'bg-[#7C3AED]/15 border-[#7C3AED]/50'
-            : 'bg-white/[0.03] border-white/[0.07] hover:bg-white/[0.06]'
+        className={`liquid-glass-card w-full flex items-center gap-3.5 p-3.5 text-left cursor-pointer select-none ${
+          active ? 'liquid-glass-card-active' : ''
         }`}
       >
         {/* Tap Photo -> Open Profile Details */}
@@ -472,25 +472,25 @@ export default function ChatsTab({
               openUserProfile(item.peer, 'details');
             }
           }}
-          className="relative shrink-0 cursor-pointer rounded-2xl"
+          className="relative shrink-0 cursor-pointer rounded-[18px]"
           aria-label={`View ${item.title} profile`}
         >
           <ProfileAvatar
             profile={item.peer}
             fallbackName={item.title}
             sizeClass="w-12 h-12 text-sm"
-            roundedClass="rounded-2xl"
+            roundedClass="rounded-[18px]"
             badgeSize={14}
           />
           {item.isOnline && !isBlocked && (
-            <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-[#00E5FF] border-2 border-[#0A0A0A]" />
+            <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-[#00E5FF] border-2 border-white/40 shadow-[0_0_8px_rgba(0,229,255,0.7)]" />
           )}
         </button>
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="font-bold text-sm text-white truncate">
+              <span className="font-bold text-[15px] text-white liquid-glass-title truncate tracking-[0.01em]">
                 {item.title}
               </span>
               <VerifiedNameBadge
@@ -504,7 +504,7 @@ export default function ChatsTab({
                 </span>
               )}
               {isMuted && (
-                <VolumeX size={12} className="text-zinc-400 shrink-0" aria-label="Muted" />
+                <VolumeX size={12} className="text-white/60 liquid-glass-meta shrink-0" aria-label="Muted" />
               )}
               {isBlocked && (
                 <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 text-[9px] font-bold shrink-0">
@@ -513,15 +513,15 @@ export default function ChatsTab({
               )}
               {!isBlocked &&
                 (item.isOnline ? (
-                  <span className="text-[10px] font-semibold text-[#00E5FF] shrink-0">Online</span>
+                  <span className="text-[10px] font-semibold liquid-glass-accent shrink-0">Online</span>
                 ) : item.peer?.last_seen || item.peer?.created_at ? (
-                  <span className="text-[10px] text-zinc-500 shrink-0 truncate max-w-[90px]">
+                  <span className="text-[10px] text-white/65 liquid-glass-meta shrink-0 truncate max-w-[90px]">
                     {formatLastSeenShort(item.peer?.last_seen || item.peer?.created_at)}
                   </span>
                 ) : null)}
             </div>
             {item.lastMsg && (
-              <span className="text-[10px] text-zinc-500 tabular-nums shrink-0">
+              <span className="text-[11px] text-white/70 liquid-glass-meta tabular-nums shrink-0 font-medium">
                 {new Date(item.lastMsg.created_at).toLocaleTimeString([], {
                   hour: '2-digit',
                   minute: '2-digit',
@@ -530,24 +530,24 @@ export default function ChatsTab({
             )}
           </div>
 
-          <div className="flex items-center justify-between mt-0.5">
+          <div className="flex items-center justify-between gap-2 mt-0.5">
             {draft ? (
-              <p className="text-xs text-zinc-300 truncate">
+              <p className="text-[13px] text-white/85 liquid-glass-preview truncate">
                 <span className="text-rose-400 font-semibold">[Draft] </span>
                 {draft}
               </p>
             ) : (
-              <p className="text-xs text-zinc-400 truncate">
+              <p className="text-[13px] text-white/80 liquid-glass-preview truncate">
                 {formatMessagePreview(item.lastMsg)}
               </p>
             )}
             {item.unread > 0 && !isMuted && (
-              <span className="ml-2 px-2 py-0.5 rounded-full bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white text-[10px] font-extrabold tabular-nums">
+              <span className="ml-2 min-w-[22px] h-[22px] px-2 rounded-full liquid-glass-badge-green text-white text-[11px] font-extrabold tabular-nums inline-flex items-center justify-center shrink-0">
                 {item.unread}
               </span>
             )}
             {item.unread > 0 && isMuted && (
-              <span className="ml-2 px-2 py-0.5 rounded-full bg-white/15 text-zinc-300 text-[10px] font-bold tabular-nums">
+              <span className="ml-2 min-w-[22px] h-[22px] px-2 rounded-full bg-white/15 border border-white/20 backdrop-blur-md text-white/85 liquid-glass-meta text-[11px] font-bold tabular-nums inline-flex items-center justify-center shrink-0">
                 {item.unread}
               </span>
             )}
@@ -558,11 +558,15 @@ export default function ChatsTab({
   };
 
   const listPane = (
-    <div className="h-full overflow-y-auto p-3 space-y-3 bg-[#0A0A0A] text-white">
-      {/* Search + Small Circle Flow AI Icon + QR + Friends Toolbar */}
+    <div
+      className={`h-full overflow-y-auto px-3.5 py-3 space-y-3.5 text-white ${
+        theme === 'light' ? 'liquid-glass-backdrop-light' : 'liquid-glass-backdrop-dark'
+      }`}
+    >
+      {/* Search + QR + Friends + Settings Toolbar */}
       <div className="flex items-center gap-2">
-        <div className="flex-1 flex items-center gap-2 bg-white/[0.06] border border-white/10 rounded-2xl px-3 min-h-[42px] focus-within:border-[#00E5FF]">
-          <Search size={16} className="text-zinc-400 shrink-0" />
+        <div className="flex-1 flex items-center gap-2 liquid-glass-control rounded-[20px] px-3.5 min-h-[44px] focus-within:border-[#00E5FF]/70 transition">
+          <Search size={16} className="text-white/70 liquid-glass-meta shrink-0" />
           <input
             value={search}
             onChange={(e) => {
@@ -570,7 +574,7 @@ export default function ChatsTab({
               syncFieldText('chats-search', e.target.value);
             }}
             placeholder="Search chats or messages..."
-            className="bg-transparent text-sm text-white placeholder:text-zinc-500 outline-none w-full"
+            className="liquid-glass-input bg-transparent text-sm outline-none w-full"
           />
           {search && (
             <button
@@ -595,7 +599,7 @@ export default function ChatsTab({
                 onSubmit: setSearch,
               })
             }
-            className="text-zinc-400 hover:text-[#00E5FF] p-0.5 shrink-0"
+            className="text-white/70 hover:text-[#00E5FF] p-0.5 shrink-0"
             title="Open FLOW Keyboard"
             aria-label="Open FLOW Keyboard"
           >
@@ -609,7 +613,7 @@ export default function ChatsTab({
             setFriendsModalView('scan');
             setFriendsModalOpen(true);
           }}
-          className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/10 text-[#00E5FF]"
+          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-[18px] liquid-glass-control hover:brightness-110 liquid-glass-accent transition"
           title="Scan QR Code"
         >
           <QrCode size={18} />
@@ -621,13 +625,13 @@ export default function ChatsTab({
             setFriendsModalView(incomingReqCount > 0 ? 'requests' : 'friends');
             setFriendsModalOpen(true);
           }}
-          className="relative min-h-[42px] px-3 flex items-center justify-center gap-1.5 rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#6D28D9] text-white text-xs font-bold hover:opacity-95"
+          className="relative min-h-[44px] px-3.5 flex items-center justify-center gap-1.5 rounded-[18px] bg-gradient-to-b from-[#8B5CF6]/90 to-[#6D28D9]/95 border border-white/25 shadow-[inset_0_1px_0_rgba(255,255,255,0.42),0_8px_20px_-6px_rgba(124,58,237,0.55)] backdrop-blur-xl text-white text-xs font-bold hover:brightness-110 transition"
           title="Friends & Requests"
         >
           <UserPlus size={16} />
           <span className="hidden sm:inline">Friends</span>
           {incomingReqCount > 0 && (
-            <span className="absolute -top-1.5 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#00E5FF] text-[#0A0A0A] text-[10px] font-extrabold flex items-center justify-center shadow">
+            <span className="absolute -top-1.5 -right-1 min-w-[18px] h-[18px] px-1 rounded-full liquid-glass-badge-green text-[10px] font-extrabold flex items-center justify-center">
               {incomingReqCount}
             </span>
           )}
@@ -637,7 +641,7 @@ export default function ChatsTab({
         <button
           type="button"
           onClick={() => setShowChatSettings(true)}
-          className="min-h-[42px] min-w-[38px] flex items-center justify-center rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/10 text-zinc-200 shrink-0"
+          className="min-h-[44px] min-w-[40px] flex items-center justify-center rounded-[18px] liquid-glass-control hover:brightness-110 text-white shrink-0 transition"
           title="Chat & App Settings"
           aria-label="Chat Settings"
         >
@@ -646,19 +650,19 @@ export default function ChatsTab({
       </div>
 
       {!hasLoadedLive && visibleItems.length === 0 ? (
-        <div className="space-y-2.5">
+        <div className="space-y-3">
           {[1, 2, 3, 4, 5].map((n) => (
             <div
               key={n}
-              className="flex items-center gap-3 p-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] animate-pulse"
+              className="liquid-glass-card flex items-center gap-3.5 p-3.5 animate-pulse"
             >
-              <div className="w-12 h-12 rounded-2xl bg-white/10 shrink-0" />
+              <div className="w-12 h-12 rounded-[18px] bg-white/15 shrink-0" />
               <div className="flex-1 space-y-2 min-w-0">
                 <div className="flex items-center justify-between gap-4">
-                  <div className="h-3.5 w-32 rounded bg-white/10" />
-                  <div className="h-2.5 w-10 rounded bg-white/10" />
+                  <div className="h-3.5 w-32 rounded bg-white/15" />
+                  <div className="h-2.5 w-10 rounded bg-white/15" />
                 </div>
-                <div className="h-3 w-48 max-w-full rounded bg-white/[0.07]" />
+                <div className="h-3 w-48 max-w-full rounded bg-white/10" />
               </div>
             </div>
           ))}
@@ -704,17 +708,17 @@ export default function ChatsTab({
           )}
         </div>
       ) : (
-        <div className="space-y-3 pb-4">
+        <div className="space-y-3.5 pb-4">
           {/* Pinned Section */}
           {pinnedItems.length > 0 && (
-            <section className="space-y-2">
+            <section className="space-y-2.5">
               <div className="flex items-center gap-1.5 px-1">
                 <span className="text-xs">📌</span>
-                <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-[#00E5FF]">
+                <h2 className="text-[11px] font-extrabold uppercase tracking-wider liquid-glass-accent">
                   Pinned ({pinnedItems.length})
                 </h2>
               </div>
-              <div className="space-y-2">
+              <div className="space-y-3">
                 {pinnedItems.map((item) => renderChatRow(item, true))}
               </div>
             </section>
@@ -722,13 +726,13 @@ export default function ChatsTab({
 
           {/* Regular Chats Section */}
           {regularItems.length > 0 && (
-            <section className="space-y-2">
+            <section className="space-y-2.5">
               {pinnedItems.length > 0 && (
-                <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-zinc-400 px-1">
+                <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-white/70 liquid-glass-meta px-1">
                   All Chats
                 </h2>
               )}
-              <div className="space-y-2">
+              <div className="space-y-3">
                 {regularItems.map((item) => renderChatRow(item, false))}
               </div>
             </section>
@@ -736,11 +740,11 @@ export default function ChatsTab({
 
           {/* Archived Section */}
           {archivedItems.length > 0 && (
-            <section className="pt-1 space-y-2">
+            <section className="pt-1 space-y-2.5">
               <button
                 type="button"
                 onClick={() => setShowArchived((v) => !v)}
-                className="w-full px-3 py-2.5 rounded-2xl bg-white/[0.03] border border-white/10 flex items-center justify-between text-xs font-bold text-zinc-300 hover:bg-white/[0.06]"
+                className="liquid-glass-card w-full px-4 py-3 flex items-center justify-between text-xs font-bold text-white/90 liquid-glass-title"
               >
                 <span className="flex items-center gap-2">
                   <Archive size={14} className="text-[#00E5FF]" />
@@ -749,7 +753,7 @@ export default function ChatsTab({
                 {showArchived ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
               </button>
               {showArchived && (
-                <div className="space-y-2">
+                <div className="space-y-3">
                   {archivedItems.map((item) => renderChatRow(item, false))}
                 </div>
               )}
@@ -761,9 +765,13 @@ export default function ChatsTab({
   );
 
   return (
-    <div className="h-full flex bg-[#0A0A0A]">
+    <div
+      className={`h-full flex ${
+        theme === 'light' ? 'liquid-glass-backdrop-light' : 'liquid-glass-backdrop-dark'
+      }`}
+    >
       <div
-        className={`w-full lg:w-96 lg:border-r lg:border-white/10 ${
+        className={`w-full lg:w-96 lg:border-r lg:border-white/15 ${
           activeChat ? 'hidden lg:block' : 'block'
         }`}
       >

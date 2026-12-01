@@ -1937,7 +1937,11 @@ export default function ChatRoom({
           <button
             type="button"
             onClick={() => {
-              setShowMsgSearch((s) => !s);
+              setShowMsgSearch((s) => {
+                const next = !s;
+                if (next) setShowKeyboard(false);
+                return next;
+              });
               setMsgSearchQuery('');
             }}
             className="w-8 h-8 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
@@ -2518,7 +2522,7 @@ export default function ChatRoom({
                 {showKeyboard && (
                   <span
                     aria-hidden="true"
-                    className="inline-block w-[2px] h-[16px] mr-0.5 animate-pulse shrink-0"
+                    className="inline-block w-[2px] h-[16px] mr-0.5 shrink-0"
                     style={{ backgroundColor: activeTheme.accentColor }}
                   />
                 )}
@@ -2533,7 +2537,7 @@ export default function ChatRoom({
                 {showKeyboard && (
                   <span
                     aria-hidden="true"
-                    className="inline-block w-[2px] h-[16px] align-text-bottom animate-pulse mx-[0.5px]"
+                    className="inline-block w-[2px] h-[16px] align-text-bottom mx-[0.5px]"
                     style={{ backgroundColor: activeTheme.accentColor }}
                   />
                 )}

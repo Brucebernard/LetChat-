@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Bell, MessageCircle, Compass, Users, Phone, User, X } from 'lucide-react';
 import { useAuth } from './context/AuthContext';
+import { useTheme } from './context/ThemeContext';
 import type { AppNotificationRecord } from './utils/originalSoundService';
 import { useToast } from './context/ToastContext';
 import { supabase } from './supabaseClient';
@@ -42,6 +43,7 @@ interface IncomingGroupCallState {
 
 export default function App() {
   const { session, profile, loading, needsProfileSetup, isPasswordRecovery } = useAuth();
+  const { theme, isGlassy } = useTheme();
   const { showToast } = useToast();
   const [activeTab, setActiveTab] = useState<BottomTab>('Chats');
   const [showBottomTabs, setShowBottomTabs] = useState<boolean>(true);
@@ -173,9 +175,8 @@ export default function App() {
                 }
               }
             }
-            const orderedNormalized = normalized.reverse();
-            setCachedProfiles(orderedNormalized.map((m) => m.author).filter((a): a is Profile => Boolean(a)));
-            setCachedMoments(orderedNormalized);
+            setCachedProfiles(normalized.map((m) => m.author).filter((a): a is Profile => Boolean(a)));
+            setCachedMoments(normalized);
           })(),
         ]);
       } catch {
@@ -432,11 +433,11 @@ export default function App() {
     };
   }, [profile?.id]);
 
-  // Handle shared invite links /?ref=username or /?add=username
+  // Handle shared friend invite links /?add=username
   useEffect(() => {
     if (!profile) return;
     const params = new URLSearchParams(window.location.search);
-    const addUsername = (params.get('ref') || params.get('add'))?.trim().toLowerCase();
+    const addUsername = params.get('add')?.trim().toLowerCase();
     if (!addUsername || addUsername === profile.username?.toLowerCase()) return;
 
     (async () => {
@@ -527,14 +528,29 @@ export default function App() {
   ];
 
   const hideTopHeader = isDetailOpen || activeTab === 'Moments';
+  const useGlassShell = isGlassy || activeTab === 'Chats';
 
   return (
     <KeyboardProvider>
       <UserProfileProvider>
-        <div className="flow-theme-shell h-[100dvh] w-full flex flex-col bg-[#0A0A0A] text-white overflow-hidden">
+        <div
+          className={`flow-theme-shell h-[100dvh] w-full flex flex-col text-white overflow-hidden ${
+            useGlassShell
+              ? theme === 'light'
+                ? 'liquid-glass-backdrop-light'
+                : 'liquid-glass-backdrop-dark'
+              : 'bg-[#0A0A0A]'
+          }`}
+        >
           {/* Top Bar — hidden inside open chats/groups and full-bleed Moments */}
           {!hideTopHeader && (
-            <header className="h-14 px-4 border-b border-white/10 flex items-center justify-between gap-4 bg-[#0A0A0A]/90 backdrop-blur-xl shrink-0">
+            <header
+              className={`h-14 px-4 border-b flex items-center justify-between gap-4 shrink-0 ${
+                useGlassShell
+                  ? 'liquid-glass-bar border-white/15'
+                  : 'border-white/10 bg-[#0A0A0A]/90 backdrop-blur-xl'
+              }`}
+            >
               <div className="flex items-center gap-2.5">
                 <LetChatLogo size={32} />
                 <span className="font-extrabold text-lg tracking-tight text-white whitespace-nowrap">
@@ -561,7 +577,11 @@ export default function App() {
                     }
                   }
                 }}
-                className="relative w-9 h-9 rounded-full bg-white/[0.06] hover:bg-white/10 border border-white/10 flex items-center justify-center text-zinc-200"
+                className={`relative w-9 h-9 rounded-full flex items-center justify-center transition ${
+                  useGlassShell
+                    ? 'liquid-glass-control text-white hover:brightness-110'
+                    : 'bg-white/[0.06] hover:bg-white/10 border border-white/10 text-zinc-200'
+                }`}
                 aria-label="Notifications"
                 title="Notifications"
               >
@@ -638,6 +658,11 @@ export default function App() {
                   setIsDetailOpen(false);
                   setShowBottomTabs(true);
                 }}
+                onOpenProfile={() => {
+                  setActiveTab('Profile');
+                  setIsDetailOpen(false);
+                  setShowBottomTabs(true);
+                }}
                 onDetailViewChange={(isDetail) => setShowBottomTabs(!isDetail)}
               />
             )}
@@ -666,7 +691,13 @@ export default function App() {
 
           {/* Bottom Navigation — Hidden when Moments is open full-screen */}
           {showBottomTabs && activeTab !== 'Moments' && !activeCall && !incomingGroupCall && (
-            <nav className="h-16 border-t border-white/10 bg-[#0A0A0A]/95 backdrop-blur-xl grid grid-cols-5 shrink-0">
+            <nav
+              className={`h-16 border-t grid grid-cols-5 shrink-0 ${
+                useGlassShell
+                  ? 'liquid-glass-bar border-white/15'
+                  : 'border-white/10 bg-[#0A0A0A]/95 backdrop-blur-xl'
+              }`}
+            >
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;

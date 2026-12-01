@@ -1,4 +1,4 @@
-export type AppThemeMode = 'dark' | 'light' | 'system';
+export type AppThemeMode = 'dark' | 'light' | 'glassy_dark' | 'glassy_light' | 'system';
 
 export interface Profile {
   id: string;

@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, memo, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import LetChatKeyboard from '../components/Chats/LetChatKeyboard';
 import { useSettings } from './SettingsContext';
 
@@ -28,7 +28,7 @@ const KeyboardContext = createContext<KeyboardContextValue>({
   closeKeyboard: () => {},
 });
 
-// External dock store so typing NEVER re-renders KeyboardProvider or <App /> children!
+// External dock store so typing NEVER re-renders KeyboardProvider or <App /> children
 interface DockState {
   activeField: ActiveKeyboardField | null;
   cursorPos: number;
@@ -36,6 +36,7 @@ interface DockState {
 
 let dockState: DockState = { activeField: null, cursorPos: 0 };
 const dockListeners = new Set<() => void>();
+let writingFromDock = false;
 
 function notifyDockListeners() {
   for (const listener of dockListeners) listener();
@@ -72,21 +73,26 @@ function writeValueToReactElement(
   nextValue: string,
   nextCursor: number
 ) {
-  const proto =
-    el instanceof HTMLTextAreaElement
-      ? window.HTMLTextAreaElement.prototype
-      : window.HTMLInputElement.prototype;
-  const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
-  if (descriptor?.set) {
-    descriptor.set.call(el, nextValue);
-  } else {
-    el.value = nextValue;
-  }
-  el.dispatchEvent(new Event('input', { bubbles: true }));
+  writingFromDock = true;
   try {
-    el.setSelectionRange(nextCursor, nextCursor);
-  } catch {
-    // number/email inputs may not support setSelectionRange in all browsers
+    const proto =
+      el instanceof HTMLTextAreaElement
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (descriptor?.set) {
+      descriptor.set.call(el, nextValue);
+    } else {
+      el.value = nextValue;
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    try {
+      el.setSelectionRange(nextCursor, nextCursor);
+    } catch {
+      // number/email inputs may not support setSelectionRange in all browsers
+    }
+  } finally {
+    writingFromDock = false;
   }
 }
 
@@ -113,6 +119,7 @@ export function KeyboardProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const syncFieldText = useCallback((id: string, text: string) => {
+    if (writingFromDock) return;
     setDockState((prev) => {
       if (!prev.activeField || prev.activeField.id !== id) return prev;
       if (prev.activeField.text === text) return prev;
@@ -146,9 +153,85 @@ export function KeyboardProvider({ children }: { children: React.ReactNode }) {
   );
 }
 
+const DockPreviewBar = memo(function DockPreviewBar({
+  label,
+  placeholder,
+  text,
+  cursorPos,
+  isPassword,
+  sendLabel,
+  isLightDock,
+  onSend,
+}: {
+  label?: string;
+  placeholder?: string;
+  text: string;
+  cursorPos: number;
+  isPassword?: boolean;
+  sendLabel: string;
+  isLightDock: boolean;
+  onSend: () => void;
+}) {
+  const displayValue = isPassword ? '•'.repeat(text.length) : text;
+
+  return (
+    <div
+      className={`w-full max-w-[560px] mx-auto px-2.5 py-1 border-t flex items-center gap-2 shrink-0 ${
+        isLightDock
+          ? 'bg-[#ECEEF2] border-slate-300 text-slate-900'
+          : 'bg-[#1B2329] border-white/10 text-white'
+      }`}
+    >
+      <div className="flex-1 min-w-0">
+        {label && (
+          <p
+            className={`text-[9px] font-bold uppercase tracking-wider mb-0.5 truncate ${
+              isLightDock ? 'text-[#008069]' : 'text-[#00A884]'
+            }`}
+          >
+            {label}
+          </p>
+        )}
+        <div
+          className={`px-3 py-1 rounded-full text-xs min-h-[28px] max-h-10 overflow-y-auto whitespace-pre-wrap break-words flex items-center border ${
+            isLightDock
+              ? 'bg-white border-slate-300 text-slate-900'
+              : 'bg-[#2A3942] border-white/10 text-white'
+          }`}
+        >
+          {displayValue.length === 0 ? (
+            <span className={isLightDock ? 'text-slate-400' : 'text-zinc-400'}>
+              <span className="inline-block w-[2px] h-3.5 bg-[#00A884] align-middle mr-1" />
+              {placeholder || 'Type a message'}
+            </span>
+          ) : (
+            <span>
+              <span>{displayValue.slice(0, cursorPos)}</span>
+              <span className="inline-block w-[2px] h-3.5 bg-[#00A884] align-middle mx-[0.5px]" />
+              <span>{displayValue.slice(cursorPos)}</span>
+            </span>
+          )}
+        </div>
+      </div>
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.preventDefault();
+          onSend();
+        }}
+        className="px-3.5 min-h-[30px] rounded-full bg-[#00A884] hover:bg-[#029070] text-white text-xs font-bold shrink-0"
+      >
+        {sendLabel}
+      </button>
+    </div>
+  );
+});
+
 function GlobalFlowKeyboardDock() {
   const { keyboardTheme, keyboardSoundEnabled, keyboardVibrateEnabled } = useSettings();
   const [snapshot, setSnapshot] = useState<DockState>(dockState);
+  const textRef = useRef(dockState.activeField?.text || '');
+  textRef.current = snapshot.activeField?.text || '';
 
   useEffect(() => {
     const sync = () => setSnapshot(dockState);
@@ -158,10 +241,8 @@ function GlobalFlowKeyboardDock() {
     };
   }, []);
 
-  // Automatically apply LetChatKeyboard everywhere an <input> or <textarea> needs typing
   useEffect(() => {
     const attachDomElement = (el: HTMLInputElement | HTMLTextAreaElement) => {
-      // Suppress slow phone OS popup keyboard while still keeping desktop physical keyboard working
       if (el.inputMode !== 'none') {
         el.dataset.prevInputMode = el.inputMode || '';
         el.inputMode = 'none';
@@ -204,13 +285,17 @@ function GlobalFlowKeyboardDock() {
         cursorPos: Math.max(0, Math.min(rawVal.length, selStart)),
       }));
 
-      setTimeout(() => {
+      // Only scroll instantaneously if input is obscured by the keyboard dock
+      requestAnimationFrame(() => {
         try {
-          el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          const rect = el.getBoundingClientRect();
+          if (rect.bottom > window.innerHeight - 250) {
+            el.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+          }
         } catch {
           // ignore
         }
-      }, 60);
+      });
     };
 
     const handleFocusIn = (e: FocusEvent) => {
@@ -220,14 +305,13 @@ function GlobalFlowKeyboardDock() {
 
     const handlePointerUp = (e: PointerEvent) => {
       if (!isSupportedTextElement(e.target)) return;
-      // Re-open dock if user dismissed it and tapped the already-focused input again
       if (document.activeElement === e.target && !dockState.activeField) {
         attachDomElement(e.target);
       }
     };
 
-    // Keep physical desktop keyboard typing & cursor moves in sync with the dock
     const handleNativeSync = (e: Event) => {
+      if (writingFromDock) return;
       const target = e.target;
       const current = dockState.activeField;
       if (!current?.targetEl || current.targetEl !== target) return;
@@ -324,73 +408,36 @@ function GlobalFlowKeyboardDock() {
     [handleDismiss]
   );
 
+  const handlePreviewSend = useCallback(() => {
+    handleSend(textRef.current);
+  }, [handleSend]);
+
   const { activeField, cursorPos } = snapshot;
   if (!activeField) return null;
 
   const isLightDock = keyboardTheme === 'light';
-  const displayValue = activeField.isPassword
-    ? '•'.repeat(activeField.text.length)
-    : activeField.text;
 
   return (
     <div
       onMouseDown={(e) => {
-        // Keep underlying <input> focused when tapping buttons inside the dock/keyboard,
-        // while still allowing internal search inputs (e.g. GIF search) to receive focus.
         if (e.target instanceof HTMLElement && e.target.closest('input,textarea')) return;
         e.preventDefault();
       }}
+      style={{ contain: 'layout style paint', transform: 'translateZ(0)' }}
       className={`fixed inset-x-0 bottom-0 z-[80] w-full flex flex-col ${
         isLightDock ? 'bg-[#D6DAE0] text-slate-900' : 'bg-[#141A1E] text-white'
       }`}
     >
-      {/* Live Field Preview Bar docked flush directly on top of keyboard */}
-      <div
-        className={`w-full max-w-[560px] mx-auto px-2.5 py-1.5 border-t flex items-center gap-2 shrink-0 ${
-          isLightDock
-            ? 'bg-[#ECEEF2] border-slate-300 text-slate-900'
-            : 'bg-[#1B2329] border-white/10 text-white'
-        }`}
-      >
-        <div className="flex-1 min-w-0">
-          {activeField.label && (
-            <p
-              className={`text-[9px] font-bold uppercase tracking-wider mb-0.5 truncate ${
-                isLightDock ? 'text-[#008069]' : 'text-[#00A884]'
-              }`}
-            >
-              {activeField.label}
-            </p>
-          )}
-          <div
-            className={`px-3 py-1 rounded-full text-xs min-h-[30px] max-h-11 overflow-y-auto whitespace-pre-wrap break-words flex items-center border ${
-              isLightDock
-                ? 'bg-white border-slate-300 text-slate-900'
-                : 'bg-[#2A3942] border-white/10 text-white'
-            }`}
-          >
-            {displayValue.length === 0 ? (
-              <span className={isLightDock ? 'text-slate-400' : 'text-zinc-400'}>
-                <span className="inline-block w-[2px] h-3.5 bg-[#00A884] align-middle animate-pulse mr-1" />
-                {activeField.placeholder || 'Type a message'}
-              </span>
-            ) : (
-              <span>
-                <span>{displayValue.slice(0, cursorPos)}</span>
-                <span className="inline-block w-[2px] h-3.5 bg-[#00A884] align-middle animate-pulse mx-[0.5px]" />
-                <span>{displayValue.slice(cursorPos)}</span>
-              </span>
-            )}
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => handleSend(activeField.text)}
-          className="px-3.5 min-h-[32px] rounded-full bg-[#00A884] hover:bg-[#029070] text-white text-xs font-bold shrink-0 shadow-sm"
-        >
-          {activeField.sendLabel || 'Done'}
-        </button>
-      </div>
+      <DockPreviewBar
+        label={activeField.label}
+        placeholder={activeField.placeholder}
+        text={activeField.text}
+        cursorPos={cursorPos}
+        isPassword={activeField.isPassword}
+        sendLabel={activeField.sendLabel || 'Done'}
+        isLightDock={isLightDock}
+        onSend={handlePreviewSend}
+      />
 
       <LetChatKeyboard
         visible

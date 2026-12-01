@@ -62,7 +62,7 @@ import ReportModal from '../Modals/ReportModal';
 import PrivacyPolicyModal from '../Modals/PrivacyPolicyModal';
 import SearchMomentsView from './SearchMomentsView';
 import NewsMomentsView from './NewsMomentsView';
-import MyMomentsView, { CreateMomentModal } from './MyMomentsView';
+import { CreateMomentModal } from './MyMomentsView';
 import type { MusicTrack } from './MusicPickerSheet';
 import { parseAudioTrimBounds, stopTrack } from '../../lib/audiusPlayer';
 import {
@@ -88,6 +88,7 @@ type ChroniclesSubTab = 'forYou' | 'search' | 'news';
 
 interface MomentsTabProps {
   onBack?: () => void;
+  onOpenProfile?: () => void;
   onDetailViewChange?: (isDetail: boolean) => void;
 }
 
@@ -151,7 +152,7 @@ function formatVisibilityLabel(vis?: string): string {
   return 'Everyone';
 }
 
-export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabProps) {
+export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }: MomentsTabProps) {
   const { profile } = useAuth();
   const { showToast } = useToast();
   const { openKeyboard } = useFlowKeyboard();
@@ -179,7 +180,6 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   );
 
   // Modals / subviews
-  const [showMyMoments, setShowMyMoments] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [createInitialMode, setCreateInitialMode] = useState<'camera' | 'upload'>('upload');
   const [editingDraft, setEditingDraft] = useState<MomentDraft | null>(null);
@@ -218,9 +218,6 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   const tapTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const lastTapTimeRef = useRef<Record<string, number>>({});
   const cardRefs = useRef<Record<string, HTMLElement | null>>({});
-  const viewedIdsRef = useRef<Set<string>>(new Set());
-  const momentsRef = useRef<MomentItem[]>(moments);
-  momentsRef.current = moments;
 
   const purgeLegacyTestVideos = useCallback(async () => {
     if (!profile?.id) return;
@@ -387,9 +384,9 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
 
   useEffect(() => {
     onDetailViewChange?.(
-      showMyMoments || showCreateModal || Boolean(reportTarget) || showPrivacy || Boolean(lightbox)
+      showCreateModal || Boolean(reportTarget) || showPrivacy || Boolean(lightbox)
     );
-  }, [showMyMoments, showCreateModal, reportTarget, showPrivacy, lightbox, onDetailViewChange]);
+  }, [showCreateModal, reportTarget, showPrivacy, lightbox, onDetailViewChange]);
 
   useEffect(() => {
     const onFollowChanged = (evt: Event) => {
@@ -497,11 +494,6 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
     });
   }, [moments, profile?.id, acceptedFriendIds, pinnedAccountIds, blockedUserIds]);
 
-  const myMoments = useMemo(() => {
-    if (!profile?.id) return [];
-    return moments.filter((m) => m.user_id === profile.id && !isLegacyOrTestVideoRow(m));
-  }, [moments, profile?.id]);
-
   const videoMomentIds = useMemo(
     () => visibleMoments.filter((m) => Boolean(m.video_url)).map((m) => m.id),
     [visibleMoments]
@@ -509,7 +501,6 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
 
   const feedDisabled =
     subTab !== 'forYou' ||
-    showMyMoments ||
     showCreateModal ||
     Boolean(soundSheetMoment) ||
     Boolean(shareMoment) ||
@@ -520,6 +511,8 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   useEffect(() => {
     return () => {
       stopTrack();
+      Object.values(tapTimersRef.current).forEach((t) => clearTimeout(t));
+      tapTimersRef.current = {};
       if (soundSheetAudioRef.current) {
         soundSheetAudioRef.current.pause();
       }
@@ -662,23 +655,6 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
       // ignore if original_sounds table unavailable
     }
   };
-
-  // Track views_count when a video becomes active
-  useEffect(() => {
-    if (!activeVideoId || viewedIdsRef.current.has(activeVideoId)) return;
-    viewedIdsRef.current.add(activeVideoId);
-    const current = momentsRef.current.find((m) => m.id === activeVideoId);
-    if (!current) return;
-    const nextViews = (current.views_count || 0) + 1;
-    setMoments((prev) =>
-      prev.map((m) => (m.id === activeVideoId ? { ...m, views_count: nextViews } : m))
-    );
-    supabase
-      .from('moments')
-      .update({ views_count: nextViews })
-      .eq('id', activeVideoId)
-      .then(() => {});
-  }, [activeVideoId]);
 
   const toggleLike = async (momentId: string, forceLikeOnly = false) => {
     if (!profile?.id) return;
@@ -1099,8 +1075,6 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
   };
 
   const blockedSet = useMemo(() => new Set(blockedUserIds), [blockedUserIds]);
-  const myDisplayName = getDisplayName(profile) || 'Creator';
-  const myHandle = getUsernameHandle(profile);
 
   return (
     <div
@@ -1183,49 +1157,11 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
             className="h-full w-full overflow-y-auto overscroll-y-contain bg-[#09090D]"
           >
             <div className="max-w-2xl mx-auto px-3 sm:px-4 py-4 space-y-5 pb-10">
-              {/* WeChat-Inspired Chronicles Cover & Quick Composer Header */}
+              {/* Quick Share Bar: Photos (up to 9) or Video / Camera */}
               <section
-                aria-label="Chronicles header"
+                aria-label="Quick share composer"
                 className="rounded-3xl border border-white/10 bg-gradient-to-br from-[#161326] via-[#101018] to-[#0B1720] overflow-hidden shadow-xl"
               >
-                <div className="px-4 py-4 sm:px-5 sm:py-5 flex items-center justify-between gap-3 border-b border-white/[0.08]">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <ProfileAvatar
-                      profile={profile}
-                      fallbackName={myDisplayName}
-                      sizeClass="w-14 h-14 text-lg"
-                      roundedClass="rounded-2xl"
-                      ringClass="ring-2 ring-[#00E5FF]/50"
-                      badgeSize={15}
-                    />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-extrabold text-base text-white truncate">
-                          {myDisplayName}
-                        </span>
-                        <VerifiedNameBadge
-                          isVerified={profile?.is_verified}
-                          username={profile?.username}
-                          size={14}
-                        />
-                      </div>
-                      <p className="text-xs text-zinc-400 truncate">
-                        {myHandle ? `${myHandle} · ` : ''}
-                        {visibleMoments.length} {visibleMoments.length === 1 ? 'Chronicle' : 'Chronicles'}
-                      </p>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowMyMoments(true)}
-                    className="min-h-[44px] px-3.5 rounded-2xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/10 text-xs font-bold text-zinc-100 shrink-0 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
-                  >
-                    My Space
-                  </button>
-                </div>
-
-                {/* Quick Share Bar: Photos (up to 9) or Video / Camera */}
                 <div className="p-3 sm:p-4 bg-[#0D0D14]/70 flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
@@ -1346,7 +1282,11 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                         <div className="flex items-center gap-3 min-w-0 flex-1">
                           <button
                             type="button"
-                            onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
+                            onClick={() =>
+                              isOwn
+                                ? onOpenProfile?.()
+                                : openUserProfile(authorProfile || { id: m.user_id }, 'moments')
+                            }
                             className="shrink-0 rounded-2xl min-w-[44px] min-h-[44px] flex items-center justify-center hover:opacity-90 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
                             aria-label={`View ${creatorName} profile`}
                           >
@@ -1364,7 +1304,11 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <button
                                 type="button"
-                                onClick={() => openUserProfile(authorProfile || { id: m.user_id }, 'moments')}
+                                onClick={() =>
+                                  isOwn
+                                    ? onOpenProfile?.()
+                                    : openUserProfile(authorProfile || { id: m.user_id }, 'moments')
+                                }
                                 className="font-extrabold text-sm text-white hover:text-[#00E5FF] transition truncate text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] rounded"
                               >
                                 {creatorName}
@@ -1826,7 +1770,9 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        openUserProfile(c.user || { id: c.user_id }, 'moments')
+                                        c.user_id === profile?.id
+                                          ? onOpenProfile?.()
+                                          : openUserProfile(c.user || { id: c.user_id }, 'moments')
                                       }
                                       className="shrink-0 rounded-full hover:opacity-90 mt-0.5"
                                       aria-label={`View ${commentUserName} profile`}
@@ -1844,7 +1790,9 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
                                         <button
                                           type="button"
                                           onClick={() =>
-                                            openUserProfile(c.user || { id: c.user_id }, 'moments')
+                                            c.user_id === profile?.id
+                                              ? onOpenProfile?.()
+                                              : openUserProfile(c.user || { id: c.user_id }, 'moments')
                                           }
                                           className="inline-flex items-center gap-1 text-xs font-bold text-[#00E5FF] hover:underline truncate"
                                         >
@@ -2010,13 +1958,11 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
 
         <button
           type="button"
-          onClick={() => setShowMyMoments(true)}
-          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] text-[10px] sm:text-[11px] font-bold whitespace-nowrap transition ${
-            showMyMoments ? 'text-[#00E5FF]' : 'text-zinc-400 hover:text-white'
-          }`}
+          onClick={() => onOpenProfile?.()}
+          className="flex flex-col items-center justify-center gap-1 min-h-[44px] text-[10px] sm:text-[11px] font-bold whitespace-nowrap transition text-zinc-400 hover:text-white"
         >
-          <User size={19} strokeWidth={showMyMoments ? 2.4 : 1.8} />
-          <span>My Posts</span>
+          <User size={19} strokeWidth={1.8} />
+          <span>Profile</span>
         </button>
       </nav>
 
@@ -2119,22 +2065,6 @@ export default function MomentsTab({ onBack, onDetailViewChange }: MomentsTabPro
             </div>
           )}
         </div>
-      )}
-
-      {/* My Chronicles Space */}
-      {showMyMoments && (
-        <MyMomentsView
-          myMoments={myMoments}
-          commentCounts={commentCounts}
-          onBack={() => setShowMyMoments(false)}
-          onOpenCreate={(draft) => handleOpenCreateModal(draft)}
-          onDeleted={(id) => setMoments((prev) => prev.filter((m) => m.id !== id))}
-          onPinnedToggled={(id, nextPinned) =>
-            setMoments((prev) =>
-              prev.map((m) => (m.id === id ? { ...m, is_pinned: nextPinned } : m))
-            )
-          }
-        />
       )}
 
       {/* Create / Record Chronicle Modal */}

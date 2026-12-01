@@ -5,7 +5,6 @@ import {
   Pin,
   PinOff,
   Trash2,
-  Eye,
   Heart,
   MessageCircle,
   Video,
@@ -2599,10 +2598,7 @@ export default function MyMomentsView({
                       </span>
                     )}
 
-                    <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between text-[10px] font-bold text-white">
-                      <span className="flex items-center gap-0.5">
-                        <Eye size={10} /> {m.views_count || 0}
-                      </span>
+                    <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-end text-[10px] font-bold text-white">
                       <span className="flex items-center gap-1.5">
                         <span className="flex items-center gap-0.5">
                           <Heart size={10} /> {m.likes_count || 0}
@@ -2699,9 +2695,6 @@ export default function MyMomentsView({
           >
             <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
               <div className="flex items-center gap-3 text-xs font-bold text-zinc-300">
-                <span className="flex items-center gap-1">
-                  <Eye size={14} className="text-[#00E5FF]" /> {selectedMoment.views_count || 0}
-                </span>
                 <span className="flex items-center gap-1">
                   <Heart size={14} className="text-pink-400" /> {selectedMoment.likes_count || 0}
                 </span>

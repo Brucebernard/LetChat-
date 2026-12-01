@@ -16,20 +16,28 @@ import {
   AlertTriangle,
   Edit3,
   Film,
+  Monitor,
+  Moon,
   ShieldCheck,
+  Sparkles,
+  Sun,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { useTheme } from '../../context/ThemeContext';
 import { useFlowKeyboard } from '../../context/KeyboardContext';
 import { useToast } from '../../context/ToastContext';
 import { supabase, uploadWithProgress } from '../../supabaseClient';
 import { compressImage, copyToClipboard } from '../../utils/mediaUtils';
-import { getDisplayName, getUsernameHandle, isVerifiedAccount } from '../../utils/appCache';
+import { getCachedMoments, getDisplayName, getUsernameHandle, isVerifiedAccount, setCachedMoments } from '../../utils/appCache';
+import { fetchAllCommentCounts } from '../../utils/momentCommentsService';
+import { MomentDraft, MomentItem } from '../../types';
 import { ProfileAvatar, VerifiedNameBadge } from '../Common/VerifiedBadge';
 import RulesModal from '../Modals/RulesModal';
 import PrivacyPolicyModal from '../Modals/PrivacyPolicyModal';
 import SetupSqlModal from '../Modals/SetupSqlModal';
 import ShareAppModal from '../Modals/ShareAppModal';
 import FriendsModal, { FriendsModalView } from '../Friends/FriendsModal';
+import MyMomentsView, { CreateMomentModal } from '../Moments/MyMomentsView';
 
 interface ProfileTabProps {
   onOpenAdmin: () => void;
@@ -43,6 +51,7 @@ export default function ProfileTab({
   onDetailViewChange,
 }: ProfileTabProps) {
   const { profile, refreshProfile, signOut, deleteAccount } = useAuth();
+  const { themeMode, setThemeMode } = useTheme();
   const { openKeyboard, syncFieldText } = useFlowKeyboard();
   const { showToast } = useToast();
 
@@ -55,9 +64,15 @@ export default function ProfileTab({
   const [showSql, setShowSql] = useState(false);
   const [showShareApp, setShowShareApp] = useState(false);
   const [copiedAppLink, setCopiedAppLink] = useState(false);
-  const referralInputRef = useRef<HTMLInputElement | null>(null);
+  const inviteInputRef = useRef<HTMLInputElement | null>(null);
   const [showFriendsModal, setShowFriendsModal] = useState(false);
   const [friendsModalMode, setFriendsModalMode] = useState<FriendsModalView>('my-qr');
+
+  const [showMyMoments, setShowMyMoments] = useState(false);
+  const [myMoments, setMyMoments] = useState<MomentItem[]>([]);
+  const [commentCounts, setCommentCounts] = useState<Record<string, number>>({});
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [editingDraft, setEditingDraft] = useState<MomentDraft | null>(null);
 
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -82,7 +97,9 @@ export default function ProfileTab({
           showSql ||
           showShareApp ||
           showFriendsModal ||
-          showDeleteConfirm
+          showDeleteConfirm ||
+          showMyMoments ||
+          showCreateModal
       )
     );
   }, [
@@ -92,6 +109,8 @@ export default function ProfileTab({
     showShareApp,
     showFriendsModal,
     showDeleteConfirm,
+    showMyMoments,
+    showCreateModal,
     onDetailViewChange,
   ]);
 
@@ -178,25 +197,45 @@ export default function ProfileTab({
     }
   };
 
-  const referralUrl = (() => {
+  const openMyChronicles = async () => {
+    setShowMyMoments(true);
+    try {
+      const [{ data }, counts] = await Promise.all([
+        supabase
+          .from('moments')
+          .select('*')
+          .eq('user_id', profile.id)
+          .order('created_at', { ascending: false }),
+        fetchAllCommentCounts(supabase),
+      ]);
+      if (data) {
+        setMyMoments(data as MomentItem[]);
+      }
+      setCommentCounts(counts);
+    } catch {
+      // ignore load failure
+    }
+  };
+
+  const inviteUrl = (() => {
     const url = new URL(window.location.href);
     url.search = '';
     url.hash = '';
     if (profile.username) {
-      url.searchParams.set('ref', profile.username);
+      url.searchParams.set('add', profile.username);
     }
     return url.toString();
   })();
 
   const handleCopyAppLink = async () => {
-    const ok = await copyToClipboard(referralUrl);
+    const ok = await copyToClipboard(inviteUrl);
     if (ok) {
       setCopiedAppLink(true);
       showToast('App invite link copied!', 'success');
       setTimeout(() => setCopiedAppLink(false), 2000);
     } else {
-      referralInputRef.current?.focus();
-      referralInputRef.current?.select();
+      inviteInputRef.current?.focus();
+      inviteInputRef.current?.select();
       showToast('Link selected — press Ctrl+C to copy.', 'info');
     }
   };
@@ -353,6 +392,64 @@ export default function ProfileTab({
 
       {/* Settings List */}
       <div className="rounded-3xl border border-white/10 divide-y divide-white/10 bg-[#12121A]/90 backdrop-blur-xl text-sm overflow-hidden">
+        {/* Appearance Mode Switcher */}
+        <div className="p-4 space-y-2.5">
+          <div className="flex items-center gap-3">
+            <Sparkles size={18} className="text-[#00E5FF]" />
+            <div>
+              <p className="font-bold">Appearance Mode</p>
+              <p className="text-[11px] text-zinc-400">
+                Choose Glassy Dark, Light Glassy, Dark, Light, or System
+              </p>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            {(
+              [
+                { id: 'glassy_dark', label: 'Glassy Dark', Icon: Sparkles },
+                { id: 'glassy_light', label: 'Light Glassy', Icon: Sun },
+                { id: 'dark', label: 'Dark Mode', Icon: Moon },
+                { id: 'light', label: 'Light Mode', Icon: Sun },
+                { id: 'system', label: 'System', Icon: Monitor },
+              ] as const
+            ).map(({ id, label, Icon }) => {
+              const active = themeMode === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setThemeMode(id)}
+                  className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition whitespace-nowrap ${
+                    active
+                      ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] border-transparent text-white shadow-md shadow-[#7C3AED]/25'
+                      : 'border-white/10 bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <Icon size={13} />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={openMyChronicles}
+          className="w-full p-4 min-h-[56px] flex items-center justify-between hover:bg-white/[0.04] text-left transition"
+        >
+          <div className="flex items-center gap-3">
+            <Film size={18} className="text-[#7C3AED]" />
+            <div>
+              <p className="font-bold">My Chronicles &amp; Drafts</p>
+              <p className="text-[11px] text-zinc-400">
+                Manage your posted photos, videos, pins &amp; saved drafts
+              </p>
+            </div>
+          </div>
+          <span className="text-xs font-bold text-[#00E5FF] shrink-0">Open →</span>
+        </button>
+
         {onOpenMoments && (
           <button
             type="button"
@@ -421,12 +518,12 @@ export default function ProfileTab({
           </div>
           <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-black/40 border border-white/10">
             <input
-              ref={referralInputRef}
+              ref={inviteInputRef}
               type="text"
               readOnly
-              value={referralUrl}
+              value={inviteUrl}
               onClick={(e) => e.currentTarget.select()}
-              aria-label="Referral app link"
+              aria-label="Friend invite link"
               className="text-[11px] font-mono bg-transparent flex-1 min-w-0 outline-none select-all text-zinc-300"
             />
           </div>
@@ -555,6 +652,53 @@ export default function ProfileTab({
         onClose={() => setShowFriendsModal(false)}
         onAdded={() => showToast('Friend request updated!', 'success')}
       />
+      {showMyMoments && (
+        <MyMomentsView
+          myMoments={myMoments}
+          commentCounts={commentCounts}
+          onBack={() => setShowMyMoments(false)}
+          onOpenCreate={(draft) => {
+            setEditingDraft(draft || null);
+            setShowCreateModal(true);
+          }}
+          onDeleted={(id) => {
+            setMyMoments((prev) => prev.filter((m) => m.id !== id));
+            const cached = getCachedMoments();
+            if (cached) {
+              setCachedMoments(cached.filter((m) => m.id !== id));
+            }
+          }}
+          onPinnedToggled={(id, nextPinned) => {
+            setMyMoments((prev) =>
+              prev.map((m) => (m.id === id ? { ...m, is_pinned: nextPinned } : m))
+            );
+            const cached = getCachedMoments();
+            if (cached) {
+              setCachedMoments(
+                cached.map((m) => (m.id === id ? { ...m, is_pinned: nextPinned } : m))
+              );
+            }
+          }}
+        />
+      )}
+      {showCreateModal && (
+        <CreateMomentModal
+          initialDraft={editingDraft}
+          onClose={() => {
+            setShowCreateModal(false);
+            setEditingDraft(null);
+          }}
+          onPublished={(newMoment) => {
+            const hydrated: MomentItem = { ...newMoment, author: profile };
+            setMyMoments((prev) => [hydrated, ...prev.filter((m) => m.id !== hydrated.id)]);
+            const cached = getCachedMoments() || [];
+            setCachedMoments([hydrated, ...cached.filter((m) => m.id !== hydrated.id)]);
+          }}
+          onDraftSaved={() => {
+            openMyChronicles();
+          }}
+        />
+      )}
     </div>
   );
 }

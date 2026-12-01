@@ -173,7 +173,7 @@ export function getCachedMoments(): MomentItem[] | null {
 }
 
 export function setCachedMoments(moments: MomentItem[]): void {
-  const clean = moments.slice(-40);
+  const clean = moments.slice(0, 40);
   memMoments = clean;
   safeWriteJson('chronicles_feed_v2', clean);
   preloadImages(

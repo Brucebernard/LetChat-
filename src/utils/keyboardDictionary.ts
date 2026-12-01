@@ -1,7 +1,5 @@
-// Fast, zero-dependency predictive dictionary & autocorrect for LetChat FLOW Keyboard
-// Supports English, common chat contractions, Ghanaian/Twi expressions, fuzzy typo repair, and adaptive learning.
-
-const LEARNED_WORDS_KEY = 'letchat_learned_words_v1';
+// Ultra-fast O(1) predictive dictionary & autocorrect for LetChat FLOW Keyboard
+// Supports English, common chat contractions, Ghanaian/Twi expressions, and instant typo repair.
 
 export const AUTOCORRECT_MAP: Record<string, string> = {
   teh: 'the',
@@ -144,7 +142,6 @@ export const AUTOCORRECT_MAP: Record<string, string> = {
   akwaaba: 'Akwaaba',
 };
 
-// Ranked strictly from highest everyday conversational frequency downward so prefix lookups surface the most useful words first!
 const CORE_WORDS = (
   'I you the to and a of in is it that for on with as are was were be have has had this not but by from they we say her she or an will my one all would there their what so up out if about who get which go me when make can like time no just him know take people into year your good some could them see other than then now look only come its over think also back after use two how our work first well way even new want because any these give day most us ' +
   'hey hello hi morning afternoon evening night welcome thanks thank please sorry okay ok yes no sure fine great awesome cool nice love happy glad blessed ' +
@@ -152,7 +149,7 @@ const CORE_WORDS = (
   'am doing good well busy ready coming going waiting calling texting sending checking working resting eating sleeping watching listening ' +
   'brother sister friend friends family mom mother dad father baby bro sis boss darling babe dear honey sweetie guy guys girl boy man woman ' +
   'akwaaba maakye maaha maadwo medaase chale charley abeg yoo mepa kyɛw ɛte sɛn me ho yɛ dɔ wo yie paa nyame nhyira wo ' +
-  'accra kumasi tamale takoradi tema ghana nigeria lagos abuja london paris dubai accra ' +
+  'accra kumasi tamale takoradi tema ghana nigeria lagos abuja london paris dubai ' +
   'jollof waakye banku fufu kelewele tilapia momo cedis ' +
   'able above accept according account across act action activity actually add address admit adult affect again against age agency agent ago agree ahead air allow almost alone along already although always among amount analysis animal another answer anyone anything anywhere appear apply approach area argue arm around arrive art article artist ask assume attack attention attorney audience author authority available avoid away ' +
   'baby back bad bag ball bank bar base beat beautiful became because become bed before begin behavior behind believe benefit best better between beyond big bill billion bit black blood blue board body book born both box boy break bring brother budget build building business buy ' +
@@ -174,10 +171,10 @@ const CORE_WORDS = (
   'safe same save say scene school science scientist score sea season seat second section security see seek seem sell send senior sense series serious serve service set seven several sex sexual shake share she shoot short shot should shoulder show side sign significant similar simple simply since sing single sister sit site situation six size skill skin small smile so social society soldier some somebody someone something sometimes son song soon sort sound source south southern space speak special specific speech spend sport spring staff stage stand standard star start state statement station stay step still stock stop store story strategy street strong structure student study stuff style subject success successful such suddenly suffer suggest summer support suppose sure surface system ' +
   'table take talk task tax teach team technology television tell ten tend term test than thank that the their them themselves then theory there these they thing think third this those though thought thousand threat three through throughout throw thus time to today together tonight too top total touch toward town trade traditional training travel treat treatment tree trial trip trouble true truth try turn TV two type ' +
   'under understand union unit until up upon us use usually ' +
-  'value various very victim view violence visit voice vote ' +
+  'value various very view visit voice vote ' +
   'wait walk wall want war watch water way we weapon wear week weight well west western what whatever when where whether which while white who whole whom whose why wide wife will win wind window wish with within without woman wonder word work worker world worry would write writer wrong ' +
   'yard yeah year yes yet you young your yourself ' +
-  'amazing awesome birthday blessing breakfast celebration concert downloaded downloading editing filter followers following forward forwarded group chatroom heartbeat highlights instagram livestream loading location meetup moments notification online offline playlist podcast profile recording replied reply ringtone screenshot selfie sticker stickers status story stream streaming subscribe support trending upload uploaded verified vibe vibes voice note voicemail wallpaper whatsapp weekend wonderful'
+  'amazing awesome birthday blessing breakfast celebration concert editing filter followers following forward forwarded group chatroom highlights livestream meetup moments notification playlist podcast reply ringtone screenshot selfie sticker stickers status story stream streaming support trending upload uploaded verified vibe vibes voice note voicemail wallpaper weekend wonderful'
 )
   .trim()
   .split(/\s+/);
@@ -261,25 +258,41 @@ const NEXT_WORD_MAP: Record<string, string[]> = {
   that: ['is', 'sounds', 'was'],
 };
 
-const DEFAULT_START_SUGGESTIONS = ['Hey', 'Hello', 'Good'];
+interface DictEntry {
+  word: string;
+  lower: string;
+  baseScore: number;
+}
 
-const prefix1Map = new Map<string, string[]>();
-const prefix2Map = new Map<string, string[]>();
-const wordFreqMap = new Map<string, number>();
-const topFuzzyPool: string[] = [];
+const DEFAULT_START_SUGGESTIONS: DictionarySuggestion[] = [
+  { word: 'Hey' },
+  { word: 'Hello' },
+  { word: 'Good' },
+];
+const DEFAULT_NEXT_SUGGESTIONS: DictionarySuggestion[] = [
+  { word: 'the' },
+  { word: 'and' },
+  { word: 'you' },
+];
 
-// Build unrestricted O(1) prefix buckets (NO arbitrary cap throwing away words!)
+const prefix1Map = new Map<string, DictEntry[]>();
+const prefix2Map = new Map<string, DictEntry[]>();
+const fuzzyByLenAndFirst = new Map<string, DictEntry[]>();
+const seenCore = new Set<string>();
+
+// Build pre-lowercased, pre-sorted O(1) prefix buckets once at module load
 CORE_WORDS.forEach((rawWord, idx) => {
-  const w = rawWord.trim();
-  if (!w) return;
-  const lower = w.toLowerCase();
-  if (wordFreqMap.has(lower)) return;
-  const baseScore = Math.max(10, 5000 - idx);
-  wordFreqMap.set(lower, baseScore);
+  const word = rawWord.trim();
+  if (!word) return;
+  const lower = word.toLowerCase();
+  if (seenCore.has(lower)) return;
+  seenCore.add(lower);
 
-  if (topFuzzyPool.length < 700 && lower.length >= 3) {
-    topFuzzyPool.push(w);
-  }
+  const entry: DictEntry = {
+    word,
+    lower,
+    baseScore: Math.max(10, 5000 - idx),
+  };
 
   const p1 = lower[0];
   let b1 = prefix1Map.get(p1);
@@ -287,7 +300,7 @@ CORE_WORDS.forEach((rawWord, idx) => {
     b1 = [];
     prefix1Map.set(p1, b1);
   }
-  b1.push(w);
+  b1.push(entry);
 
   if (lower.length >= 2) {
     const p2 = lower.slice(0, 2);
@@ -296,84 +309,37 @@ CORE_WORDS.forEach((rawWord, idx) => {
       b2 = [];
       prefix2Map.set(p2, b2);
     }
-    b2.push(w);
+    b2.push(entry);
+  }
+
+  if (lower.length >= 3 && idx < 900) {
+    const fKey = `${lower.length}:${p1}`;
+    let fb = fuzzyByLenAndFirst.get(fKey);
+    if (!fb) {
+      fb = [];
+      fuzzyByLenAndFirst.set(fKey, fb);
+    }
+    fb.push(entry);
   }
 });
 
-// Learned personal words from localStorage (instant boost)
-const learnedWords = new Map<string, number>();
-try {
-  if (typeof localStorage !== 'undefined') {
-    const raw = localStorage.getItem(LEARNED_WORDS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, number>;
-      if (parsed && typeof parsed === 'object') {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === 'number' && k.length >= 2) {
-            learnedWords.set(k.toLowerCase(), v);
-          }
-        }
-      }
-    }
-  }
-} catch {
-  // ignore localStorage read errors
+// Bounded O(1) lookup cache (instant microsecond hits during typing)
+const MAX_CACHE_ENTRIES = 600;
+const suggestionCache = new Map<string, DictionarySuggestion[]>();
+
+export function learnDictionaryWord(_word: string): void {
+  // Intentionally no-op: no persistent keystroke/word history tracking on device
 }
 
-let persistTimer: ReturnType<typeof setTimeout> | null = null;
-
-export function learnDictionaryWord(word: string): void {
-  const clean = word.replace(/^[^A-Za-zÀ-ÿ'ɛɔƐƆ]+|[^A-Za-zÀ-ÿ'ɛɔƐƆ]+$/g, '').trim();
-  if (clean.length < 2 || clean.length > 28) return;
-  const lower = clean.toLowerCase();
-  const nextCount = Math.min(500, (learnedWords.get(lower) || 0) + 1);
-  learnedWords.set(lower, nextCount);
-
-  if (!wordFreqMap.has(lower)) {
-    wordFreqMap.set(lower, 1000 + nextCount * 25);
-    const p1 = lower[0];
-    const b1 = prefix1Map.get(p1) || [];
-    b1.unshift(clean);
-    prefix1Map.set(p1, b1);
-
-    if (lower.length >= 2) {
-      const p2 = lower.slice(0, 2);
-      const b2 = prefix2Map.get(p2) || [];
-      b2.unshift(clean);
-      prefix2Map.set(p2, b2);
-    }
-  }
-
-  if (typeof localStorage !== 'undefined') {
-    if (persistTimer) clearTimeout(persistTimer);
-    persistTimer = setTimeout(() => {
-      try {
-        const entries = Array.from(learnedWords.entries())
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 200);
-        localStorage.setItem(LEARNED_WORDS_KEY, JSON.stringify(Object.fromEntries(entries)));
-      } catch {
-        // ignore quota errors
-      }
-    }, 350);
-  }
-}
-
-export function learnWordsFromMessage(text: string): void {
-  if (!text) return;
-  const words = text.trim().split(/\s+/);
-  for (let i = 0; i < words.length && i < 24; i++) {
-    learnDictionaryWord(words[i]);
-  }
+export function learnWordsFromMessage(_text: string): void {
+  // Intentionally no-op: no persistent keystroke/word history tracking on device
 }
 
 function isEditDistanceOne(a: string, b: string): boolean {
   const la = a.length;
   const lb = b.length;
-  if (Math.abs(la - lb) > 1) return false;
-  if (a === b) return false;
+  if (Math.abs(la - lb) > 1 || a === b) return false;
 
-  // Check adjacent character swap (extremely common mobile typo: teh/the, hwo/how)
   if (la === lb) {
     let diff = 0;
     let firstDiff = -1;
@@ -387,18 +353,14 @@ function isEditDistanceOne(a: string, b: string): boolean {
       }
     }
     if (diff === 1) return true;
-    if (
+    return (
       diff === 2 &&
       secondDiff === firstDiff + 1 &&
       a[firstDiff] === b[secondDiff] &&
       a[secondDiff] === b[firstDiff]
-    ) {
-      return true;
-    }
-    return false;
+    );
   }
 
-  // Insertion / deletion of 1 character
   const shorter = la < lb ? a : b;
   const longer = la < lb ? b : a;
   let i = 0;
@@ -435,25 +397,36 @@ export function getDictionarySuggestions(
   limit = 3
 ): DictionaryResult {
   const safeCursor = Math.max(0, Math.min(cursorPos, text.length));
-  const before = text.slice(0, safeCursor);
+  if (safeCursor === 0) {
+    return {
+      currentWord: '',
+      wordStartIndex: 0,
+      suggestions: DEFAULT_START_SUGGESTIONS.slice(0, limit),
+    };
+  }
+
+  // Only inspect the trailing 64 chars before cursor (O(1) regardless of message length)
+  const sliceStart = Math.max(0, safeCursor - 64);
+  const before = text.slice(sliceStart, safeCursor);
 
   if (!before.trim()) {
     return {
       currentWord: '',
       wordStartIndex: safeCursor,
-      suggestions: DEFAULT_START_SUGGESTIONS.slice(0, limit).map((word) => ({ word })),
+      suggestions: DEFAULT_START_SUGGESTIONS.slice(0, limit),
     };
   }
 
-  // After whitespace -> predict next word using rich conversational bigrams
   if (/\s$/.test(before)) {
     const prevMatch = before.trimEnd().match(/([A-Za-zÀ-ÿ'ɛɔƐƆ]+)[?.!,:;]*$/);
     const prevWord = prevMatch ? prevMatch[1].toLowerCase() : '';
-    const nextWords = NEXT_WORD_MAP[prevWord] || ['the', 'and', 'you'];
+    const mapped = prevWord ? NEXT_WORD_MAP[prevWord] : undefined;
     return {
       currentWord: '',
       wordStartIndex: safeCursor,
-      suggestions: nextWords.slice(0, limit).map((word) => ({ word })),
+      suggestions: mapped
+        ? mapped.slice(0, limit).map((word) => ({ word }))
+        : DEFAULT_NEXT_SUGGESTIONS.slice(0, limit),
     };
   }
 
@@ -462,7 +435,7 @@ export function getDictionarySuggestions(
     return {
       currentWord: '',
       wordStartIndex: safeCursor,
-      suggestions: DEFAULT_START_SUGGESTIONS.slice(0, limit).map((word) => ({ word })),
+      suggestions: DEFAULT_START_SUGGESTIONS.slice(0, limit),
     };
   }
 
@@ -472,6 +445,16 @@ export function getDictionarySuggestions(
   const startsUpper =
     currentWord[0] === currentWord[0].toUpperCase() &&
     currentWord[0] !== currentWord[0].toLowerCase();
+
+  const cacheKey = `${startsUpper ? '1' : '0'}:${limit}:${lower}`;
+  const cached = suggestionCache.get(cacheKey);
+  if (cached) {
+    return {
+      currentWord,
+      wordStartIndex,
+      suggestions: cached,
+    };
+  }
 
   const out: DictionarySuggestion[] = [];
   const added = new Set<string>();
@@ -488,61 +471,75 @@ export function getDictionarySuggestions(
     }
   };
 
-  // 1. Direct autocorrect match (always top priority if exact typo/shorthand matches)
+  // 1. Direct autocorrect shorthand/typo
   const correction = AUTOCORRECT_MAP[lower];
   if (correction && correction.toLowerCase() !== lower) {
     pushUnique(correction, true);
   }
 
-  // 2. O(1) Bucketed Prefix Match ranked by conversational frequency + user-learned boost
+  // 2. O(1) pre-lowercased prefix lookup (already ordered by descending conversational frequency)
   const bucket =
-    lower.length >= 2 ? prefix2Map.get(lower.slice(0, 2)) || [] : prefix1Map.get(lower[0]) || [];
+    lower.length >= 2 ? prefix2Map.get(lower.slice(0, 2)) : prefix1Map.get(lower[0]);
 
-  const matches: Array<{ word: string; score: number }> = [];
-  for (let i = 0; i < bucket.length; i++) {
-    const cand = bucket[i];
-    const candLower = cand.toLowerCase();
-    if (candLower.startsWith(lower)) {
-      const learnedBoost = (learnedWords.get(candLower) || 0) * 600;
-      const exactBonus = candLower === lower ? 250 : 0;
-      const base = wordFreqMap.get(candLower) || 10;
-      matches.push({ word: cand, score: base + learnedBoost + exactBonus });
+  if (bucket) {
+    let exactMatch: string | null = null;
+    const prefixHits: string[] = [];
+    for (let i = 0; i < bucket.length; i++) {
+      const entry = bucket[i];
+      if (entry.lower === lower) {
+        exactMatch = entry.word;
+      } else if (entry.lower.startsWith(lower)) {
+        prefixHits.push(entry.word);
+        if (prefixHits.length >= limit + 1 && exactMatch) break;
+      }
+    }
+    if (exactMatch && out.length < limit) {
+      pushUnique(exactMatch, false);
+    }
+    for (let i = 0; i < prefixHits.length && out.length < limit; i++) {
+      pushUnique(prefixHits[i], false);
     }
   }
 
-  if (matches.length > 1) {
-    matches.sort((a, b) => b.score - a.score);
-  }
-
-  for (let i = 0; i < matches.length && out.length < limit; i++) {
-    pushUnique(matches[i].word, false);
-  }
-
-  // 3. Fast fuzzy/edit-distance-1 typo repair if word is >= 3 chars and exact prefixes didn't fill strip
+  // 3. Fast length-bucketed edit-distance-1 typo repair (max ~40 checks)
   if (lower.length >= 3 && out.length < limit) {
-    const firstChar = lower[0];
-    for (let i = 0; i < topFuzzyPool.length && out.length < limit; i++) {
-      const cand = topFuzzyPool[i];
-      const candLower = cand.toLowerCase();
-      if (Math.abs(candLower.length - lower.length) > 1) continue;
-      // Fast filter: must share first or second letter
-      if (candLower[0] !== firstChar && candLower[1] !== firstChar && candLower[0] !== lower[1]) {
-        continue;
-      }
-      if (isEditDistanceOne(lower, candLower)) {
-        pushUnique(cand, true);
+    const len = lower.length;
+    const first = lower[0];
+    const second = lower[1];
+    const candidateBuckets = [
+      fuzzyByLenAndFirst.get(`${len}:${first}`),
+      fuzzyByLenAndFirst.get(`${len - 1}:${first}`),
+      fuzzyByLenAndFirst.get(`${len + 1}:${first}`),
+      fuzzyByLenAndFirst.get(`${len}:${second}`),
+    ];
+
+    let checks = 0;
+    for (let bIdx = 0; bIdx < candidateBuckets.length && out.length < limit; bIdx++) {
+      const list = candidateBuckets[bIdx];
+      if (!list) continue;
+      for (let i = 0; i < list.length && out.length < limit && checks < 45; i++) {
+        checks++;
+        if (isEditDistanceOne(lower, list[i].lower)) {
+          pushUnique(list[i].word, true);
+        }
       }
     }
   }
 
-  // 4. Keep user's verbatim typed token available when needed
   if (out.length === 0 || (out.length < limit && !added.has(lower))) {
     out.push({ word: currentWord, isCorrection: false });
   }
 
+  const finalSuggestions = out.slice(0, limit);
+  if (suggestionCache.size >= MAX_CACHE_ENTRIES) {
+    const firstKey = suggestionCache.keys().next().value;
+    if (firstKey) suggestionCache.delete(firstKey);
+  }
+  suggestionCache.set(cacheKey, finalSuggestions);
+
   return {
     currentWord,
     wordStartIndex,
-    suggestions: out.slice(0, limit),
+    suggestions: finalSuggestions,
   };
 }

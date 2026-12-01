@@ -523,20 +523,18 @@ export function playRecordStartBeep(): void {
 let lastKeypressSoundAt = 0;
 
 export function playKeypressSound(enabled = true): void {
-  if (!enabled) return;
+  if (!enabled || !audioCtx || audioCtx.state !== 'running') return;
   const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  if (nowMs - lastKeypressSoundAt < 22) return;
+  if (nowMs - lastKeypressSoundAt < 24) return;
   lastKeypressSoundAt = nowMs;
 
-  const ctx = audioCtx || getAudioContext();
-  if (!ctx || ctx.state !== 'running') return;
   try {
-    scheduleNote(ctx, {
+    scheduleNote(audioCtx, {
       freq: 520,
       endFreq: 220,
       startOffset: 0,
-      duration: 0.025,
-      peak: 0.075,
+      duration: 0.022,
+      peak: 0.07,
       type: 'triangle',
     });
   } catch {
