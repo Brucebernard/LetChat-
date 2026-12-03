@@ -1142,6 +1142,7 @@ export default function UserProfileModal({
                     {getDisplayName(selectedMoment.author || resolvedProfile)}
                   </span>
                   <VerifiedNameBadge
+                    isVerified={(selectedMoment.author || resolvedProfile).is_verified}
                     username={(selectedMoment.author || resolvedProfile).username}
                     size={13}
                   />

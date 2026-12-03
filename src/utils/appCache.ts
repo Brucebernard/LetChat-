@@ -9,6 +9,27 @@ const preloadedImageUrls = new Set<string>();
 
 export const OWNER_VERIFIED_USERNAME = 'brucebernard635';
 
+const SEED_PLACEHOLDER_USERNAMES = new Set([
+  'letchat',
+  'letchat_seed',
+  'letchat_official',
+  'letchat_app',
+]);
+
+export function isSeedPlaceholderProfile(profile?: Partial<Profile> | null): boolean {
+  if (!profile) return false;
+  const cleanUser = String(profile.username || '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase();
+  const cleanName = String(profile.display_name || profile.full_name || profile.name || '')
+    .trim()
+    .toLowerCase();
+  if (SEED_PLACEHOLDER_USERNAMES.has(cleanUser)) return true;
+  if (cleanName === 'letchat' && (!cleanUser || cleanUser.startsWith('letchat'))) return true;
+  return false;
+}
+
 export function isVerifiedHandle(username?: string | null): boolean {
   if (!username) return false;
   const cleanUser = username.trim().replace(/^@+/, '').toLowerCase();
@@ -17,7 +38,7 @@ export function isVerifiedHandle(username?: string | null): boolean {
 
 export function isVerifiedAccount(profile?: Partial<Profile> | null): boolean {
   if (!profile) return false;
-  return isVerifiedHandle(profile.username);
+  return Boolean(profile.is_verified) || isVerifiedHandle(profile.username);
 }
 
 export function preloadImages(urls: Array<string | null | undefined>): void {

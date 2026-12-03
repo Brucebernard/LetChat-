@@ -100,9 +100,12 @@ export function MyQRCode({ username }: { username: string }) {
       : null;
 
   const origin =
-    typeof window !== 'undefined' && window.location?.origin
+    typeof window !== 'undefined' &&
+    window.location?.origin &&
+    !window.location.hostname.includes('localhost') &&
+    window.location.hostname !== '127.0.0.1'
       ? window.location.origin
-      : 'https://letchat.app';
+      : 'https://let-chat-ten.vercel.app';
   const qrValue = `${origin}/?add=${encodeURIComponent(username)}`;
 
   const copyLink = async () => {

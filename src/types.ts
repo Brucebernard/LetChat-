@@ -6,6 +6,7 @@ export interface Profile {
   display_name?: string;
   name: string;
   full_name?: string;
+  email?: string;
   bio: string;
   about?: string;
   date_of_birth?: string | null;
@@ -17,6 +18,118 @@ export interface Profile {
   is_muted?: boolean;
   last_seen?: string;
   created_at?: string;
+}
+
+export type PrivacyAudience = 'everyone' | 'friends' | 'nobody';
+
+export interface PrivacySettings {
+  lastSeen: PrivacyAudience;
+  profilePhoto: PrivacyAudience;
+  aboutVisibility: PrivacyAudience;
+  readReceipts: boolean;
+  onlineStatus: boolean;
+  disappearTimer: 'off' | '24h' | '7d' | '90d';
+  appLockEnabled: boolean;
+}
+
+export interface NotificationSettings {
+  messageAlerts: boolean;
+  groupAlerts: boolean;
+  callRingtone: boolean;
+  chronicleAlerts: boolean;
+  inAppSounds: boolean;
+  vibrate: boolean;
+  messagePreview: boolean;
+  reactionAlerts: boolean;
+}
+
+export interface ChatsBackupSettings {
+  enterToSend: boolean;
+  mediaVisibility: boolean;
+  autoBackupFrequency: 'off' | 'daily' | 'weekly' | 'monthly';
+  includeVideosInBackup: boolean;
+  lastBackupAt: string | null;
+  fontSize: 'small' | 'medium' | 'large';
+  chatWallpaper: 'liquid_emerald' | 'midnight_glass' | 'aurora_teal' | 'classic_dark';
+}
+
+export interface StorageSettings {
+  autoDownloadWifi: boolean;
+  autoDownloadMobile: boolean;
+  autoDownloadVideos: boolean;
+  highQualityUploads: boolean;
+  lowDataCalls: boolean;
+  cacheClearedAt: string | null;
+}
+
+export interface AccessibilitySettings {
+  highContrastGlass: boolean;
+  reducedMotion: boolean;
+  largeText: boolean;
+  captionsEnabled: boolean;
+  keyboardShortcuts: boolean;
+}
+
+export interface LinkedDeviceEntry {
+  id: string;
+  name: string;
+  platform: string;
+  lastActiveAt: string;
+  isCurrent?: boolean;
+}
+
+export interface CustomListEntry {
+  id: string;
+  name: string;
+  description: string;
+  memberCount: number;
+}
+
+export interface BroadcastEntry {
+  id: string;
+  name: string;
+  recipientsCount: number;
+  lastMessage: string;
+  createdAt: string;
+}
+
+export interface EventEntry {
+  id: string;
+  title: string;
+  dateIso: string;
+  location: string;
+  reminderEnabled: boolean;
+}
+
+export interface ParentalControlsSettings {
+  age18Lock: boolean;
+  filterSensitiveChronicles: boolean;
+  blockUnknownDms: boolean;
+  dailyLimitMinutes: number;
+}
+
+export interface UserSettingsExtra {
+  subscriptionTier: 'flow_free' | 'flow_plus' | 'flow_pro';
+  linkedDevices: LinkedDeviceEntry[];
+  customLists: CustomListEntry[];
+  broadcasts: BroadcastEntry[];
+  events: EventEntry[];
+  parentalControls: ParentalControlsSettings;
+  autoCheckUpdates: boolean;
+  lastUpdateCheckAt: string | null;
+}
+
+export interface UserSettings {
+  user_id: string;
+  theme: AppThemeMode;
+  privacy: PrivacySettings;
+  notifications: NotificationSettings;
+  chats_backup: ChatsBackupSettings;
+  storage: StorageSettings;
+  language: string;
+  accessibility: AccessibilitySettings;
+  extra: UserSettingsExtra;
+  updated_at?: string;
 }
 
 export interface FriendRecord {

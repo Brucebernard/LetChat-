@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Share2, Copy, Check, X } from 'lucide-react';
-import { useAuth } from '../../context/AuthContext';
+import { APP_PUBLIC_ORIGIN, useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { copyToClipboard } from '../../utils/mediaUtils';
 import LetChatLogo from '../LetChatLogo';
@@ -20,7 +20,13 @@ export default function ShareAppModal({ open, onClose }: ShareAppModalProps) {
 
   if (!open) return null;
 
-  const baseUrl = window.location.origin;
+  const baseUrl =
+    typeof window !== 'undefined' &&
+    window.location?.origin &&
+    !window.location.hostname.includes('localhost') &&
+    window.location.hostname !== '127.0.0.1'
+      ? window.location.origin
+      : APP_PUBLIC_ORIGIN;
   const shareUrl =
     includeInvite && profile?.username
       ? `${baseUrl}/?add=${encodeURIComponent(profile.username)}`

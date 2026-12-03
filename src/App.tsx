@@ -7,6 +7,7 @@ import { useToast } from './context/ToastContext';
 import { supabase } from './supabaseClient';
 import LetChatLogo from './components/LetChatLogo';
 import AuthScreen from './components/Auth/AuthScreen';
+import AuthCallbackView from './components/Auth/AuthCallbackView';
 import ChatsTab from './components/Chats/ChatsTab';
 import MomentsTab from './components/Moments/MomentsTab';
 import ChatroomTab from './components/Chatroom/ChatroomTab';
@@ -51,6 +52,9 @@ export default function App() {
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(
     () => window.location.pathname === '/admin'
   );
+  const [isAuthCallbackRoute, setIsAuthCallbackRoute] = useState<boolean>(
+    () => window.location.pathname.replace(/\/+$/, '') === '/auth/callback'
+  );
   const [activeCall, setActiveCall] = useState<CallSession | null>(null);
   const [incomingGroupCall, setIncomingGroupCall] = useState<IncomingGroupCallState | null>(null);
   const [pendingChatPeer, setPendingChatPeer] = useState<Profile | null>(null);
@@ -60,10 +64,24 @@ export default function App() {
   const groupIdsRef = useRef<Set<string>>(new Set());
   const senderNameCacheRef = useRef<Record<string, string>>({});
   const previousTabRef = useRef<BottomTab>('Chats');
+  const prevAuthenticatedProfileIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     preloadMessageSounds();
   }, []);
+
+  useEffect(() => {
+    const currentId = profile?.id || null;
+    if (currentId && prevAuthenticatedProfileIdRef.current !== currentId) {
+      previousTabRef.current = 'Chats';
+      setActiveTab('Chats');
+      setIsDetailOpen(false);
+      setShowBottomTabs(true);
+      setIsAdminRoute(false);
+      setIsAuthCallbackRoute(false);
+    }
+    prevAuthenticatedProfileIdRef.current = currentId;
+  }, [profile?.id]);
 
   // Preload Chats, Moments, and News in the background so tab switches render instantaneously
   useEffect(() => {
@@ -80,13 +98,20 @@ export default function App() {
             const unreadMap: Record<string, number> = {};
             const peerIds = new Set<string>();
             for (const m of msgs) {
-              if (!m.chat_id || m.chat_id.startsWith('grp_')) continue;
-              if (!lastMap[m.chat_id]) lastMap[m.chat_id] = m;
+              if (m.chat_id?.startsWith('grp_')) continue;
               const pid = m.sender_id === profile.id ? m.receiver_id : m.sender_id;
+              const canonicalCid =
+                pid && pid !== profile.id ? getDmChatId(profile.id, pid) : m.chat_id || '';
+              if (!canonicalCid) continue;
+
+              const prev = lastMap[canonicalCid];
+              if (!prev || new Date(m.created_at).getTime() >= new Date(prev.created_at).getTime()) {
+                lastMap[canonicalCid] = m;
+              }
               if (pid && pid !== profile.id) peerIds.add(pid);
               const read = Boolean(m.is_read) || Boolean(m.read_at) || (m.read_by || []).includes(profile.id);
               if (m.sender_id !== profile.id && !read) {
-                unreadMap[m.chat_id] = (unreadMap[m.chat_id] || 0) + 1;
+                unreadMap[canonicalCid] = (unreadMap[canonicalCid] || 0) + 1;
               }
             }
             if (peerIds.size === 0) return;
@@ -200,8 +225,20 @@ export default function App() {
 
   useEffect(() => {
     const onPop = () => setIsAdminRoute(window.location.pathname === '/admin');
+    const onLandOnChats = () => {
+      previousTabRef.current = 'Chats';
+      setActiveTab('Chats');
+      setIsDetailOpen(false);
+      setShowBottomTabs(true);
+      setIsAdminRoute(false);
+      setIsAuthCallbackRoute(false);
+    };
     window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
+    window.addEventListener('flow:land-on-chats', onLandOnChats);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('flow:land-on-chats', onLandOnChats);
+    };
   }, []);
 
   // Listen globally for incoming 1-to-1 and Chatroom group messages
@@ -462,6 +499,16 @@ export default function App() {
     })();
   }, [profile, showToast]);
 
+  if (isAuthCallbackRoute) {
+    return (
+      <AuthCallbackView
+        onComplete={() => {
+          setIsAuthCallbackRoute(false);
+        }}
+      />
+    );
+  }
+
   if (loading) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-[#0A0A0A] text-white gap-4 relative overflow-hidden">
@@ -667,13 +714,28 @@ export default function App() {
             {activeTab === 'Profile' && (
               <ProfileTab
                 onOpenAdmin={openAdmin}
+                onOpenChats={() => {
+                  previousTabRef.current = 'Chats';
+                  setActiveTab('Chats');
+                  setIsDetailOpen(false);
+                  setShowBottomTabs(true);
+                }}
+                onOpenChatroom={() => {
+                  previousTabRef.current = 'Chatroom';
+                  setActiveTab('Chatroom');
+                  setIsDetailOpen(false);
+                  setShowBottomTabs(true);
+                }}
                 onOpenMoments={() => {
                   previousTabRef.current = 'Profile';
                   setActiveTab('Moments');
                   setIsDetailOpen(false);
                   setShowBottomTabs(true);
                 }}
-                onDetailViewChange={(isDetail) => setShowBottomTabs(!isDetail)}
+                onDetailViewChange={(isDetail) => {
+                  setIsDetailOpen(isDetail);
+                  setShowBottomTabs(!isDetail);
+                }}
               />
             )}
           </main>

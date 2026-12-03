@@ -1,5 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Search, ShieldAlert, Trash2, Ban, CheckCircle2, UserCheck, VolumeX } from 'lucide-react';
+import {
+  ArrowLeft,
+  BadgeCheck,
+  Search,
+  ShieldAlert,
+  Trash2,
+  Ban,
+  CheckCircle2,
+  UserCheck,
+  VolumeX,
+} from 'lucide-react';
 import { supabase } from '../../supabaseClient';
 import {
   deleteCompatibleMessage,
@@ -9,6 +19,8 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { AdminLogRow, Message, Profile, ReportRow } from '../../types';
+import { getDisplayName, isSeedPlaceholderProfile, isVerifiedHandle } from '../../utils/appCache';
+import { VerifiedNameBadge } from '../Common/VerifiedBadge';
 
 const ADMIN_TABS = ['Reports', 'Flagged Messages', 'All Users', 'Blocked Users'] as const;
 type AdminTab = (typeof ADMIN_TABS)[number];
@@ -18,9 +30,9 @@ interface AdminDashboardProps {
 }
 
 export default function AdminDashboard({ onBack }: AdminDashboardProps) {
-  const { profile } = useAuth();
+  const { session, profile, refreshProfile } = useAuth();
   const { showToast } = useToast();
-  const [tab, setTab] = useState<AdminTab>('Reports');
+  const [tab, setTab] = useState<AdminTab>('All Users');
   const [reports, setReports] = useState<ReportRow[]>([]);
   const [flaggedMessages, setFlaggedMessages] = useState<Message[]>([]);
   const [users, setUsers] = useState<Profile[]>([]);
@@ -28,8 +40,12 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
   const [msgCounts, setMsgCounts] = useState<Record<string, number>>({});
   const [repCounts, setRepCounts] = useState<Record<string, number>>({});
   const [userSearch, setUserSearch] = useState('');
+  const [busyVerifyId, setBusyVerifyId] = useState<string | null>(null);
 
-  const isAdmin = profile?.role === 'admin';
+  const isAdmin =
+    profile?.role === 'admin' ||
+    isVerifiedHandle(profile?.username) ||
+    session?.user?.email?.trim().toLowerCase() === 'brucebernard635@gmail.com';
 
   const loadAdminData = async () => {
     if (!isAdmin) return;
@@ -58,7 +74,7 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
 
     setReports((rData || []) as ReportRow[]);
     setFlaggedMessages((fData || []) as Message[]);
-    setUsers((uData || []) as Profile[]);
+    setUsers(((uData || []) as Profile[]).filter((u) => !isSeedPlaceholderProfile(u)));
     setLogs((lData || []) as AdminLogRow[]);
 
     const mc: Record<string, number> = {};
@@ -178,6 +194,74 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
     loadAdminData();
   };
 
+  const toggleVerifyBadge = async (u: Profile) => {
+    if (busyVerifyId) return;
+    const nextVerified = !Boolean(u.is_verified);
+    setBusyVerifyId(u.id);
+    try {
+      let updatedViaServer = false;
+      if (session?.access_token) {
+        try {
+          const res = await fetch('/api/admin/toggle-verified', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            body: JSON.stringify({ targetUserId: u.id, isVerified: nextVerified }),
+          });
+          const body = (await res.json().catch(() => ({}))) as {
+            handledByServer?: boolean;
+            error?: string;
+          };
+          if (res.ok && body.handledByServer) {
+            updatedViaServer = true;
+          } else if (!res.ok) {
+            throw new Error(body.error || 'Failed to update verification badge');
+          }
+        } catch (err) {
+          if (
+            err instanceof Error &&
+            !err.message.includes('Failed to fetch') &&
+            !err.message.includes('NetworkError')
+          ) {
+            throw err;
+          }
+        }
+      }
+
+      if (!updatedViaServer) {
+        const { error } = await supabase
+          .from('profiles')
+          .update({ is_verified: nextVerified })
+          .eq('id', u.id);
+        if (error) throw new Error(error.message);
+      }
+
+      setUsers((prev) =>
+        prev.map((row) => (row.id === u.id ? { ...row, is_verified: nextVerified } : row))
+      );
+      await logAction(
+        nextVerified ? 'grant_verified_badge' : 'revoke_verified_badge',
+        u.id,
+        nextVerified ? 'Granted blue verification badge' : 'Removed blue verification badge'
+      );
+      if (u.id === profile?.id) {
+        await refreshProfile();
+      }
+      showToast(
+        nextVerified
+          ? `Blue verification badge granted to @${u.username}`
+          : `Verification badge removed from @${u.username}`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update badge', 'error');
+    } finally {
+      setBusyVerifyId(null);
+    }
+  };
+
   const unbanUser = async (u: Profile) => {
     await supabase.from('profiles').update({ is_banned: false }).eq('id', u.id);
     await logAction('unban_user', u.id, 'Unbanned by admin');
@@ -207,12 +291,17 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
     loadAdminData();
   };
 
-  const filteredUsers = users.filter(
-    (u) =>
-      !u.is_banned &&
-      (u.username?.toLowerCase().includes(userSearch.toLowerCase()) ||
-        u.name?.toLowerCase().includes(userSearch.toLowerCase()))
-  );
+  const filteredUsers = users.filter((u) => {
+    if (u.is_banned) return false;
+    const q = userSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      u.username?.toLowerCase().includes(q) ||
+      u.name?.toLowerCase().includes(q) ||
+      u.full_name?.toLowerCase().includes(q) ||
+      u.display_name?.toLowerCase().includes(q)
+    );
+  });
   const blockedUsers = users.filter((u) => u.is_banned);
 
   return (
@@ -366,14 +455,22 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
             </div>
 
             <div className="space-y-2">
-              {filteredUsers.map((u) => (
+              {filteredUsers.map((u) => {
+                const label = getDisplayName(u) || u.name || u.username;
+                const hasBadge = Boolean(u.is_verified) || isVerifiedHandle(u.username);
+                return (
                 <div
                   key={u.id}
                   className="rounded-2xl border border-slate-200 dark:border-zinc-800 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs"
                 >
                   <div>
-                    <p className="font-bold text-sm">
-                      {u.name} (@{u.username}) {u.role === 'admin' ? '· Admin' : ''}
+                    <p className="font-bold text-sm flex items-center gap-1.5 flex-wrap">
+                      <span>{label}</span>
+                      <VerifiedNameBadge isVerified={hasBadge} username={u.username} size={15} />
+                      <span className="text-zinc-400 font-semibold text-xs">(@{u.username})</span>
+                      {u.role === 'admin' && (
+                        <span className="text-[11px] text-[#00E5FF] font-semibold">· Admin</span>
+                      )}
                     </p>
                     <p className="text-slate-500 dark:text-zinc-400 tabular-nums">
                       Joined: {u.created_at ? new Date(u.created_at).toLocaleDateString() : '—'} ·{' '}
@@ -381,6 +478,19 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busyVerifyId === u.id}
+                      onClick={() => toggleVerifyBadge(u)}
+                      className={`px-3 min-h-[34px] rounded-lg font-bold flex items-center gap-1 transition disabled:opacity-50 ${
+                        hasBadge
+                          ? 'bg-[#1D9BF0]/20 border border-[#1D9BF0]/50 text-[#60B8FF] hover:bg-[#1D9BF0]/30'
+                          : 'bg-[#1D9BF0] text-white hover:brightness-110'
+                      }`}
+                    >
+                      <BadgeCheck size={14} />
+                      {hasBadge ? 'Remove Badge' : 'Give Blue Badge'}
+                    </button>
                     {u.role !== 'admin' && (
                       <button
                         type="button"
@@ -406,7 +516,8 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
                     )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}

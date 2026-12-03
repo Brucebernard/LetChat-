@@ -3,6 +3,96 @@ import fs from 'fs';
 import path from 'path';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import nodemailer from 'nodemailer';
+
+const LETCHAT_CONFIRM_EMAIL_SUBJECT = 'LetChat FLOW - Your 6-Digit Verification Code';
+const LETCHAT_LOGIN_CODE_SUBJECT = 'LetChat FLOW - Your 6-Digit Sign-In Code';
+const RESEND_SMTP_SETTINGS = {
+  host: 'smtp.resend.com',
+  port: 465,
+  secure: true,
+  username: 'resend',
+} as const;
+
+function escapeHtmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function buildVerificationCodeEmailHtml(params: {
+  code: string;
+  headline?: string;
+  description?: string;
+}): string {
+  const safeCode = escapeHtmlText(params.code);
+  const safeHeadline = escapeHtmlText(
+    params.headline || 'Your 6-Digit LetChat Verification Code'
+  );
+  const safeDesc = escapeHtmlText(
+    params.description ||
+      'Enter this 6-digit verification code in LetChat to verify your email and open your Chats.'
+  );
+  return `<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>${safeHeadline}</title>
+  </head>
+  <body style="margin:0;padding:0;background-color:#06090F;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#FFFFFF;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#06090F;padding:36px 16px;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:520px;background:linear-gradient(180deg,#121A24 0%,#0B1017 100%);background-color:#0E151D;border:1px solid rgba(16,185,129,0.38);border-radius:24px;overflow:hidden;box-shadow:0 20px 44px rgba(0,0,0,0.55);">
+            <tr>
+              <td style="height:3px;background:linear-gradient(90deg,#059669,#34D399,#10B981);font-size:0;line-height:0;">&nbsp;</td>
+            </tr>
+            <tr>
+              <td align="center" style="padding:36px 32px 18px 32px;">
+                <div style="display:inline-block;padding:8px 16px;border-radius:999px;background-color:rgba(16,185,129,0.14);border:1px solid rgba(52,211,153,0.42);color:#34D399;font-size:12px;font-weight:800;letter-spacing:1.6px;text-transform:uppercase;">
+                  LetChat FLOW
+                </div>
+                <h1 style="margin:20px 0 10px 0;font-size:24px;line-height:1.3;font-weight:800;color:#FFFFFF;letter-spacing:-0.3px;">
+                  ${safeHeadline}
+                </h1>
+                <p style="margin:0;font-size:15px;line-height:1.6;color:#CBD5E1;">
+                  ${safeDesc}
+                </p>
+              </td>
+            </tr>
+            <tr>
+              <td align="center" style="padding:14px 32px 26px 32px;">
+                <div style="display:inline-block;padding:20px 34px;border-radius:20px;background:linear-gradient(135deg,rgba(16,185,129,0.18) 0%,rgba(5,150,105,0.28) 100%);border:2px solid rgba(52,211,153,0.6);box-shadow:0 12px 28px rgba(16,185,129,0.24);">
+                  <span style="font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;font-size:36px;line-height:1.1;font-weight:900;letter-spacing:10px;color:#34D399;">
+                    ${safeCode}
+                  </span>
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:0 32px 26px 32px;">
+                <div style="padding:14px 16px;border-radius:14px;background-color:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.09);font-size:13px;line-height:1.5;color:#94A3B8;text-align:center;">
+                  Return to LetChat and enter this <strong style="color:#FFFFFF;">6-digit verification code</strong> to open your Chats.
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td align="center" style="padding:16px 32px 28px 32px;border-top:1px solid rgba(255,255,255,0.08);font-size:12px;line-height:1.5;color:#64748B;">
+                LetChat FLOW · 18+ Private Messaging<br />
+                If you did not request this code, you can safely ignore this email.
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const SUPABASE_URL =
@@ -1153,6 +1243,1092 @@ async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
     }
   });
 
+  // =====================================================================
+  // Resend Custom SMTP + Supabase Auth Email Confirmation Endpoints
+  // =====================================================================
+  const emailConfirmCooldownMap = new Map<string, number>();
+  const ipConfirmWindowMap = new Map<string, { count: number; resetAt: number }>();
+  const EMAIL_CONFIRM_COOLDOWN_MS = 45_000;
+  const IP_WINDOW_MS = 15 * 60 * 1000;
+  const IP_MAX_EMAIL_REQS = 15;
+
+  function checkEmailSendRateLimit(req: Request, cleanEmail: string): string | null {
+    const now = Date.now();
+    const lastForEmail = emailConfirmCooldownMap.get(cleanEmail) || 0;
+    const waitMs = EMAIL_CONFIRM_COOLDOWN_MS - (now - lastForEmail);
+    if (waitMs > 0) {
+      return `Please wait ${Math.ceil(waitMs / 1000)} seconds before requesting another email.`;
+    }
+    const clientIp = String(
+      (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() ||
+        req.socket.remoteAddress ||
+        'unknown'
+    );
+    const ipEntry = ipConfirmWindowMap.get(clientIp);
+    if (ipEntry && now < ipEntry.resetAt) {
+      if (ipEntry.count >= IP_MAX_EMAIL_REQS) {
+        return 'Too many confirmation email requests. Please try again in a few minutes.';
+      }
+      ipEntry.count += 1;
+    } else {
+      ipConfirmWindowMap.set(clientIp, { count: 1, resetAt: now + IP_WINDOW_MS });
+    }
+    return null;
+  }
+
+  const PRODUCTION_APP_ORIGIN = (
+    process.env.APP_PUBLIC_URL || 'https://let-chat-ten.vercel.app'
+  ).replace(/\/+$/, '');
+  const DEFAULT_AUTH_CALLBACK_URL = `${PRODUCTION_APP_ORIGIN}/auth/callback`;
+
+  function resolveSafeRedirectUrl(req: Request, rawRedirectTo?: unknown): string {
+    const allowedOrigins = new Set<string>([PRODUCTION_APP_ORIGIN]);
+    const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').trim();
+    if (
+      forwardedHost &&
+      !forwardedHost.toLowerCase().includes('localhost') &&
+      !forwardedHost.startsWith('127.0.0.1')
+    ) {
+      const proto = forwardedProto === 'http' || forwardedProto === 'https' ? forwardedProto : 'https';
+      allowedOrigins.add(`${proto}://${forwardedHost}`);
+    }
+
+    if (typeof rawRedirectTo === 'string' && rawRedirectTo.trim()) {
+      try {
+        const parsed = new URL(rawRedirectTo.trim());
+        if (
+          (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+          allowedOrigins.has(parsed.origin)
+        ) {
+          return `${parsed.origin}/auth/callback`;
+        }
+      } catch {
+        // Ignore invalid redirect URL and fall back to DEFAULT_AUTH_CALLBACK_URL
+      }
+    }
+    return DEFAULT_AUTH_CALLBACK_URL;
+  }
+
+  const BLOCKED_SYNTHETIC_DOMAINS = new Set([
+    'letchat.app',
+    'letchat.local',
+    'example.com',
+    'example.org',
+    'example.net',
+    'test.com',
+    'localhost',
+  ]);
+
+  function isValidServerEmail(raw: string): boolean {
+    const clean = raw.trim();
+    return clean.includes('@') && clean.includes('.') && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean);
+  }
+
+  function isBlockedSyntheticServerEmail(raw: string): boolean {
+    const clean = raw.trim().toLowerCase();
+    const atIdx = clean.lastIndexOf('@');
+    if (atIdx < 0) return false;
+    const domain = clean.slice(atIdx + 1);
+    return BLOCKED_SYNTHETIC_DOMAINS.has(domain) || domain.endsWith('.letchat.app');
+  }
+
+  function isAtLeast18Server(dobString: string): boolean {
+    const match = dobString.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match) return false;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (year < 1900 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+    const checkDate = new Date(Date.UTC(year, month - 1, day));
+    if (
+      checkDate.getUTCFullYear() !== year ||
+      checkDate.getUTCMonth() !== month - 1 ||
+      checkDate.getUTCDate() !== day
+    ) {
+      return false;
+    }
+    const now = new Date();
+    let age = now.getFullYear() - year;
+    const mDiff = now.getMonth() + 1 - month;
+    if (mDiff < 0 || (mDiff === 0 && now.getDate() < day)) age -= 1;
+    return age >= 18;
+  }
+
+  async function sendVerificationCodeViaResend(params: {
+    to: string;
+    code: string;
+    subject?: string;
+    headline?: string;
+    description?: string;
+  }): Promise<void> {
+    const smtpHost = (process.env.SMTP_HOST || RESEND_SMTP_SETTINGS.host).trim();
+    const smtpPort = Number(process.env.SMTP_PORT || RESEND_SMTP_SETTINGS.port) || 465;
+    const smtpUser = (process.env.SMTP_USER || RESEND_SMTP_SETTINGS.username).trim();
+    const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+    const smtpPass = (process.env.SMTP_PASS || resendApiKey).trim();
+    const fromAddress = (
+      process.env.RESEND_FROM_EMAIL || 'LetChat <onboarding@resend.dev>'
+    ).trim();
+
+    if (!smtpPass) {
+      throw new Error('Resend SMTP credentials are not configured.');
+    }
+
+    const emailSubject = params.subject || LETCHAT_CONFIRM_EMAIL_SUBJECT;
+    const html = buildVerificationCodeEmailHtml({
+      code: params.code,
+      headline: params.headline,
+      description: params.description,
+    });
+    const text = `${emailSubject}\n\nYour 6-digit verification code for LetChat FLOW is: ${params.code}\n\nEnter this code in the LetChat app to continue straight to Chats.\n`;
+
+    try {
+      const transporter = nodemailer.createTransport({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpPort === 465,
+        auth: {
+          user: smtpUser,
+          pass: smtpPass,
+        },
+        connectionTimeout: 8000,
+        greetingTimeout: 8000,
+        socketTimeout: 10000,
+      });
+
+      await transporter.sendMail({
+        from: fromAddress,
+        to: params.to,
+        subject: emailSubject,
+        html,
+        text,
+      });
+      return;
+    } catch (smtpErr) {
+      if (!resendApiKey) {
+        throw smtpErr;
+      }
+    }
+
+    const apiRes = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromAddress,
+        to: [params.to],
+        subject: emailSubject,
+        html,
+        text,
+      }),
+    });
+    if (!apiRes.ok) {
+      const detail = await apiRes.text().catch(() => '');
+      throw new Error(`Resend delivery failed (${apiRes.status}): ${detail || 'Check Resend API key and sender domain.'}`);
+    }
+  }
+
+  function extractOtpCode(payload: {
+    email_otp?: string;
+    properties?: { email_otp?: string };
+  }): string {
+    const raw = String(payload.properties?.email_otp || payload.email_otp || '').trim();
+    return /^\d{6}$/.test(raw) ? raw : '';
+  }
+
+  app.get('/api/auth/smtp-status', (_req: Request, res: Response) => {
+    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    const smtpPass = (process.env.SMTP_PASS || process.env.RESEND_API_KEY || '').trim();
+    res.json({
+      customSmtpConfigured: Boolean(serviceRoleKey && smtpPass),
+      smtpHost: RESEND_SMTP_SETTINGS.host,
+      smtpPort: RESEND_SMTP_SETTINGS.port,
+    });
+  });
+
+  app.post('/api/auth/signup-confirm', async (req: Request, res: Response) => {
+    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    const mailSecret = (process.env.SMTP_PASS || process.env.RESEND_API_KEY || '').trim();
+    if (!serviceRoleKey || !mailSecret) {
+      res.json({ handledByServer: false });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      fullName?: string;
+      email?: string;
+      password?: string;
+      dateOfBirth?: string;
+      username?: string;
+      redirectTo?: string;
+    };
+
+    const cleanName = String(body.fullName || '').trim();
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    const dateOfBirth = String(body.dateOfBirth || '').trim();
+    const cleanUsername = String(body.username || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_]/g, '')
+      .slice(0, 24);
+
+    if (!cleanName) {
+      res.status(400).json({ error: 'Full name is required.' });
+      return;
+    }
+    if (!isValidServerEmail(cleanEmail)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (isBlockedSyntheticServerEmail(cleanEmail)) {
+      res.status(400).json({
+        error: 'Please use a real email address (like Gmail, Yahoo, or iCloud). Fake @letchat.app emails are not allowed.',
+      });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters.' });
+      return;
+    }
+    if (!isAtLeast18Server(dateOfBirth)) {
+      res.status(400).json({ error: 'You must be at least 18 years old to create a LetChat account.' });
+      return;
+    }
+
+    const rateErr = checkEmailSendRateLimit(req, cleanEmail);
+    if (rateErr) {
+      res.status(429).json({ error: rateErr });
+      return;
+    }
+
+    const safeRedirectTo = resolveSafeRedirectUrl(req, body.redirectTo);
+
+    try {
+      const linkRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/generate_link`, {
+        method: 'POST',
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          type: 'signup',
+          email: cleanEmail,
+          password,
+          data: {
+            username: cleanUsername || undefined,
+            display_name: cleanName,
+            name: cleanName,
+            full_name: cleanName,
+            date_of_birth: dateOfBirth,
+          },
+          redirect_to: safeRedirectTo,
+        }),
+      });
+
+      const linkPayload = (await linkRes.json().catch(() => ({}))) as {
+        msg?: string;
+        message?: string;
+        error?: string;
+        error_description?: string;
+        email_otp?: string;
+        properties?: { email_otp?: string };
+      };
+
+      if (!linkRes.ok) {
+        const rawErr =
+          linkPayload.msg ||
+          linkPayload.message ||
+          linkPayload.error_description ||
+          linkPayload.error ||
+          'Unable to create verification code.';
+        if (/already.*registered|already.*exists|email_exists/i.test(rawErr)) {
+          res.status(409).json({
+            error: 'An account with this email already exists. Please log in instead.',
+          });
+          return;
+        }
+        res.status(400).json({ error: rawErr });
+        return;
+      }
+
+      const otpCode = extractOtpCode(linkPayload);
+      if (!otpCode) {
+        res.status(502).json({ error: 'Supabase did not return a 6-digit verification code.' });
+        return;
+      }
+
+      await sendVerificationCodeViaResend({
+        to: cleanEmail,
+        code: otpCode,
+        subject: LETCHAT_CONFIRM_EMAIL_SUBJECT,
+        headline: 'Welcome to LetChat - Verify Your Email',
+        description:
+          'Enter this 6-digit verification code in LetChat to activate your account and land straight in Chats.',
+      });
+
+      emailConfirmCooldownMap.set(cleanEmail, Date.now());
+      res.json({ handledByServer: true, sent: true });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to send verification code via Resend.',
+      });
+    }
+  });
+
+  app.post('/api/auth/resend-confirmation', async (req: Request, res: Response) => {
+    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    const mailSecret = (process.env.SMTP_PASS || process.env.RESEND_API_KEY || '').trim();
+    if (!serviceRoleKey || !mailSecret) {
+      res.json({ handledByServer: false });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      email?: string;
+      redirectTo?: string;
+    };
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    if (!isValidServerEmail(cleanEmail)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const rateErr = checkEmailSendRateLimit(req, cleanEmail);
+    if (rateErr) {
+      res.status(429).json({ error: rateErr });
+      return;
+    }
+
+    const safeRedirectTo = resolveSafeRedirectUrl(req, body.redirectTo);
+
+    try {
+      const linkRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/generate_link`, {
+        method: 'POST',
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          type: 'magiclink',
+          email: cleanEmail,
+          redirect_to: safeRedirectTo,
+        }),
+      });
+
+      const linkPayload = (await linkRes.json().catch(() => ({}))) as {
+        msg?: string;
+        message?: string;
+        error?: string;
+        email_otp?: string;
+        email_confirmed_at?: string | null;
+        user?: { email_confirmed_at?: string | null };
+        properties?: { email_otp?: string };
+      };
+
+      if (!linkRes.ok) {
+        const rawErr =
+          linkPayload.msg ||
+          linkPayload.message ||
+          linkPayload.error ||
+          'Unable to generate verification code.';
+        res.status(400).json({ error: rawErr });
+        return;
+      }
+
+      if (linkPayload.email_confirmed_at || linkPayload.user?.email_confirmed_at) {
+        res.json({ handledByServer: true, alreadyConfirmed: true, sent: false });
+        return;
+      }
+
+      const otpCode = extractOtpCode(linkPayload);
+      if (!otpCode) {
+        res.status(502).json({ error: 'Supabase did not return a 6-digit verification code.' });
+        return;
+      }
+
+      await sendVerificationCodeViaResend({
+        to: cleanEmail,
+        code: otpCode,
+        subject: LETCHAT_CONFIRM_EMAIL_SUBJECT,
+        headline: 'Your 6-Digit LetChat Verification Code',
+        description:
+          'Enter this 6-digit verification code in LetChat to verify your email and open your Chats.',
+      });
+
+      emailConfirmCooldownMap.set(cleanEmail, Date.now());
+      res.json({ handledByServer: true, sent: true });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to resend verification code via Resend.',
+      });
+    }
+  });
+
+  const handleSendLoginCode = async (req: Request, res: Response) => {
+    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    const mailSecret = (process.env.SMTP_PASS || process.env.RESEND_API_KEY || '').trim();
+    if (!serviceRoleKey || !mailSecret) {
+      res.json({ handledByServer: false });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      email?: string;
+      redirectTo?: string;
+    };
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    if (!isValidServerEmail(cleanEmail)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (isBlockedSyntheticServerEmail(cleanEmail)) {
+      res.status(400).json({
+        error: 'Verification codes require a real email address (Gmail, Yahoo, iCloud).',
+      });
+      return;
+    }
+
+    const rateErr = checkEmailSendRateLimit(req, cleanEmail);
+    if (rateErr) {
+      res.status(429).json({ error: rateErr });
+      return;
+    }
+
+    const safeRedirectTo = resolveSafeRedirectUrl(req, body.redirectTo);
+
+    try {
+      const linkRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/generate_link`, {
+        method: 'POST',
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          type: 'magiclink',
+          email: cleanEmail,
+          redirect_to: safeRedirectTo,
+        }),
+      });
+
+      const linkPayload = (await linkRes.json().catch(() => ({}))) as {
+        msg?: string;
+        message?: string;
+        error?: string;
+        email_otp?: string;
+        properties?: { email_otp?: string };
+      };
+
+      if (!linkRes.ok) {
+        const rawErr =
+          linkPayload.msg ||
+          linkPayload.message ||
+          linkPayload.error ||
+          'Unable to generate sign-in code.';
+        res.status(400).json({ error: rawErr });
+        return;
+      }
+
+      const otpCode = extractOtpCode(linkPayload);
+      if (!otpCode) {
+        res.status(502).json({ error: 'Supabase did not return a 6-digit verification code.' });
+        return;
+      }
+
+      await sendVerificationCodeViaResend({
+        to: cleanEmail,
+        code: otpCode,
+        subject: LETCHAT_LOGIN_CODE_SUBJECT,
+        headline: 'Your 6-Digit Sign-In Code',
+        description:
+          'Enter this 6-digit verification code on the LetChat sign-in screen to open your Chats right away.',
+      });
+
+      emailConfirmCooldownMap.set(cleanEmail, Date.now());
+      res.json({ handledByServer: true, sent: true });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to send 6-digit code via Resend.',
+      });
+    }
+  };
+
+  app.post('/api/auth/send-login-code', handleSendLoginCode);
+  app.post('/api/auth/magic-link', handleSendLoginCode);
+
+  app.post('/api/account/change-email', requireSupabaseUser, async (req: Request, res: Response) => {
+    const authUser = res.locals.supabaseUser as { id?: string; email?: string } | undefined;
+    if (!authUser?.id) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = (req.body || {}) as { newEmail?: string; redirectTo?: string };
+    const cleanNewEmail = String(body.newEmail || '').trim().toLowerCase();
+    if (!isValidServerEmail(cleanNewEmail) || isBlockedSyntheticServerEmail(cleanNewEmail)) {
+      res.status(400).json({
+        error: 'Please enter a valid real email address (e.g. Gmail, Yahoo, iCloud).',
+      });
+      return;
+    }
+
+    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    if (!serviceRoleKey) {
+      res.json({ handledByServer: false });
+      return;
+    }
+
+    const rawUserId = String(authUser.id).trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawUserId)) {
+      res.status(400).json({ error: 'Invalid user identifier.' });
+      return;
+    }
+
+    const currentEmail = String(authUser.email || '').trim().toLowerCase();
+    const safeRedirectTo = resolveSafeRedirectUrl(req, body.redirectTo);
+
+    try {
+      // If migrating off a legacy @letchat.app placeholder email, migrate directly if not taken
+      if (isBlockedSyntheticServerEmail(currentEmail)) {
+        const updateRes = await fetch(
+          `${SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(rawUserId)}`,
+          {
+            method: 'PUT',
+            headers: {
+              apikey: serviceRoleKey,
+              Authorization: `Bearer ${serviceRoleKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              email: cleanNewEmail,
+              email_confirm: true,
+              user_metadata: {
+                email: cleanNewEmail,
+                email_verified: true,
+              },
+            }),
+          }
+        );
+        if (!updateRes.ok) {
+          const errBody = (await updateRes.json().catch(() => ({}))) as {
+            msg?: string;
+            message?: string;
+            error?: string;
+          };
+          res.status(400).json({
+            error:
+              errBody.msg ||
+              errBody.message ||
+              errBody.error ||
+              'Unable to migrate email address.',
+          });
+          return;
+        }
+
+        const patchBody: Record<string, unknown> = { email: cleanNewEmail };
+        if (cleanNewEmail === 'brucebernard635@gmail.com') {
+          patchBody.is_verified = true;
+          patchBody.role = 'admin';
+        }
+        const patchRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(rawUserId)}`,
+          {
+            method: 'PATCH',
+            headers: {
+              apikey: serviceRoleKey,
+              Authorization: `Bearer ${serviceRoleKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(patchBody),
+          }
+        ).catch(() => null);
+
+        if (patchRes && !patchRes.ok && cleanNewEmail === 'brucebernard635@gmail.com') {
+          await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(rawUserId)}`, {
+            method: 'PATCH',
+            headers: {
+              apikey: serviceRoleKey,
+              Authorization: `Bearer ${serviceRoleKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ is_verified: true, role: 'admin' }),
+          }).catch(() => undefined);
+        }
+
+        res.json({ handledByServer: true, migratedDirectly: true });
+        return;
+      }
+
+      const mailSecret = (process.env.SMTP_PASS || process.env.RESEND_API_KEY || '').trim();
+      if (!mailSecret) {
+        res.json({ handledByServer: false });
+        return;
+      }
+
+      const linkRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/generate_link`, {
+        method: 'POST',
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          type: 'email_change_new',
+          email: currentEmail,
+          new_email: cleanNewEmail,
+          redirect_to: safeRedirectTo,
+        }),
+      });
+
+      if (!linkRes.ok) {
+        res.json({ handledByServer: false });
+        return;
+      }
+
+      const linkPayload = (await linkRes.json().catch(() => ({}))) as {
+        email_otp?: string;
+        properties?: { email_otp?: string };
+      };
+      const otpCode = extractOtpCode(linkPayload);
+      if (!otpCode) {
+        res.json({ handledByServer: false });
+        return;
+      }
+
+      await sendVerificationCodeViaResend({
+        to: cleanNewEmail,
+        code: otpCode,
+        subject: 'LetChat FLOW - Confirm Your New Email Code',
+        headline: 'Your 6-Digit Email Change Code',
+        description: 'Enter this 6-digit verification code in LetChat to confirm your new email address.',
+      });
+      res.json({ handledByServer: true, migratedDirectly: false });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to update email address.',
+      });
+    }
+  });
+
+  app.post('/api/admin/toggle-verified', requireSupabaseUser, async (req: Request, res: Response) => {
+    const authUser = res.locals.supabaseUser as { id?: string; email?: string } | undefined;
+    if (!authUser?.id) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    const callerBearer = req.headers.authorization?.slice(7).trim() || '';
+    const authKey = serviceRoleKey || callerBearer;
+    const apiKey = serviceRoleKey || SUPABASE_ANON_KEY;
+
+    const callerId = String(authUser.id).trim();
+    const callerEmail = String(authUser.email || '').trim().toLowerCase();
+
+    // Verify caller has admin role (or is the owner account)
+    let callerIsAdmin = callerEmail === 'brucebernard635@gmail.com';
+    if (!callerIsAdmin) {
+      const roleRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(callerId)}&select=role,username&limit=1`,
+        {
+          headers: {
+            apikey: apiKey,
+            Authorization: `Bearer ${authKey}`,
+          },
+        }
+      ).catch(() => null);
+      if (roleRes?.ok) {
+        const rows = (await roleRes.json().catch(() => [])) as Array<{
+          role?: string;
+          username?: string;
+        }>;
+        const first = rows?.[0];
+        if (first?.role === 'admin' || first?.username?.toLowerCase() === 'brucebernard635') {
+          callerIsAdmin = true;
+        }
+      }
+    }
+
+    if (!callerIsAdmin) {
+      res.status(403).json({ error: 'Admin privileges required.' });
+      return;
+    }
+
+    const body = (req.body || {}) as { targetUserId?: string; isVerified?: boolean };
+    const targetUserId = String(body.targetUserId || '').trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetUserId)) {
+      res.status(400).json({ error: 'Valid target user ID is required.' });
+      return;
+    }
+    if (typeof body.isVerified !== 'boolean') {
+      res.status(400).json({ error: 'isVerified boolean is required.' });
+      return;
+    }
+
+    if (!serviceRoleKey) {
+      res.json({ handledByServer: false });
+      return;
+    }
+
+    try {
+      const patchRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(targetUserId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ is_verified: body.isVerified }),
+        }
+      );
+      if (!patchRes.ok) {
+        const detail = await patchRes.text().catch(() => '');
+        res.status(400).json({ error: detail || 'Failed to update verification badge.' });
+        return;
+      }
+      res.json({ handledByServer: true, isVerified: body.isVerified });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to update verification badge.',
+      });
+    }
+  });
+
+  const SEED_PLACEHOLDER_NAMES = new Set(['letchat', 'letchat_seed', 'letchat_official', 'letchat_app']);
+
+  async function linkAndRepairOwnerAccount(
+    serviceRoleKey: string
+  ): Promise<{ ok: boolean; profileId?: string }> {
+    const headers = {
+      apikey: serviceRoleKey,
+      Authorization: `Bearer ${serviceRoleKey}`,
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      const listRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/users?page=1&per_page=1000`, {
+        headers,
+      });
+      if (!listRes.ok) return { ok: false };
+      const listPayload = (await listRes.json().catch(() => ({}))) as {
+        users?: Array<{
+          id: string;
+          email?: string;
+          email_confirmed_at?: string | null;
+          user_metadata?: Record<string, unknown>;
+        }>;
+      };
+      const allUsers = listPayload.users || [];
+      const legacyUser = allUsers.find(
+        (u) => u.email?.trim().toLowerCase() === 'brucebernard635@letchat.app'
+      );
+      let gmailUser = allUsers.find(
+        (u) => u.email?.trim().toLowerCase() === 'brucebernard635@gmail.com'
+      );
+
+      // Case A: Only legacy @letchat.app auth user exists -> update email directly to @gmail.com
+      if (legacyUser && !gmailUser) {
+        const migrateRes = await fetch(
+          `${SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(legacyUser.id)}`,
+          {
+            method: 'PUT',
+            headers,
+            body: JSON.stringify({
+              email: 'brucebernard635@gmail.com',
+              email_confirm: true,
+              user_metadata: {
+                ...(legacyUser.user_metadata || {}),
+                email: 'brucebernard635@gmail.com',
+                email_verified: true,
+                display_name: 'Bruce Bernard',
+                full_name: 'Bruce Bernard',
+                name: 'Bruce Bernard',
+              },
+            }),
+          }
+        );
+        if (migrateRes.ok) {
+          gmailUser = { ...legacyUser, email: 'brucebernard635@gmail.com' };
+          console.log('Migrated legacy owner account to brucebernard635@gmail.com');
+        }
+      } else if (gmailUser && !gmailUser.email_confirmed_at) {
+        await fetch(
+          `${SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(gmailUser.id)}`,
+          {
+            method: 'PUT',
+            headers,
+            body: JSON.stringify({ email_confirm: true }),
+          }
+        );
+      }
+
+      if (!gmailUser?.id) return { ok: false };
+
+      const targetId = gmailUser.id;
+      const isDualAccount = Boolean(legacyUser?.id && legacyUser.id !== targetId);
+
+      // Load both profiles (plus any profile currently holding brucebernard635/brucebernard) to preserve bio/avatar
+      const fetchProfileById = async (id: string) => {
+        const r = await fetch(
+          `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(id)}&select=*&limit=1`,
+          { headers }
+        ).catch(() => null);
+        if (!r?.ok) return null;
+        const rows = (await r.json().catch(() => [])) as Array<Record<string, unknown>>;
+        return rows[0] || null;
+      };
+
+      const gmailProfile = await fetchProfileById(targetId);
+      const legacyProfile = isDualAccount && legacyUser?.id ? await fetchProfileById(legacyUser.id) : null;
+
+      // Also check if another unmerged row holds username=brucebernard635
+      const holderRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/profiles?username=ilike.brucebernard635&select=*&limit=1`,
+        { headers }
+      ).catch(() => null);
+      const holderRows = holderRes?.ok
+        ? ((await holderRes.json().catch(() => [])) as Array<Record<string, unknown>>)
+        : [];
+      const holderProfile = holderRows[0] && String(holderRows[0].id) !== targetId ? holderRows[0] : null;
+
+      const isNotSeed = (row: Record<string, unknown> | null) => {
+        if (!row) return false;
+        const u = String(row.username || '').trim().toLowerCase();
+        const n = String(row.display_name || row.full_name || row.name || '').trim().toLowerCase();
+        return !SEED_PLACEHOLDER_NAMES.has(u) && n !== 'letchat';
+      };
+
+      const validLegacy = isNotSeed(legacyProfile) ? legacyProfile : isNotSeed(holderProfile) ? holderProfile : null;
+      const validGmail = isNotSeed(gmailProfile) ? gmailProfile : null;
+
+      const preservedBio =
+        String(validLegacy?.bio || validLegacy?.about || '').trim() ||
+        String(validGmail?.bio || validGmail?.about || '').trim();
+      const preservedAbout =
+        String(validLegacy?.about || validLegacy?.bio || '').trim() ||
+        String(validGmail?.about || validGmail?.bio || '').trim();
+      const preservedStatus =
+        String(validLegacy?.status_text || '').trim() ||
+        String(validGmail?.status_text || '').trim() ||
+        preservedAbout ||
+        'On LetChat FLOW';
+      const preservedAvatar =
+        String(validLegacy?.avatar_url || '').trim() ||
+        String(validGmail?.avatar_url || '').trim();
+      const preservedDob =
+        String(validLegacy?.date_of_birth || '').trim() ||
+        String(validGmail?.date_of_birth || '').trim();
+
+      // Collect all legacy profile/auth IDs (legacy @letchat.app auth user + any unmerged brucebernard635* profile)
+      const legacyIds = new Set<string>();
+      if (legacyUser?.id && legacyUser.id !== targetId) legacyIds.add(legacyUser.id);
+      if (holderProfile?.id && String(holderProfile.id) !== targetId) legacyIds.add(String(holderProfile.id));
+
+      const altLegacyRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/profiles?or=(username.ilike.brucebernard635_legacy_*,username.ilike.brucebernard635_old_*,email.ilike.brucebernard635@letchat.app)&id=neq.${encodeURIComponent(targetId)}&select=id,bio,about,status_text,avatar_url,date_of_birth`,
+        { headers }
+      ).catch(() => null);
+      if (altLegacyRes?.ok) {
+        const altRows = (await altLegacyRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        for (const r of altRows) {
+          if (r.id && String(r.id) !== targetId) legacyIds.add(String(r.id));
+        }
+      }
+
+      // Case B: Transfer ALL relational data from every legacyId -> targetId before removing duplicate profile
+      for (const rawOldId of legacyIds) {
+        const oldId = encodeURIComponent(rawOldId);
+        const transfers: Array<{ path: string; body: Record<string, unknown> }> = [
+          { path: `messages?sender_id=eq.${oldId}`, body: { sender_id: targetId } },
+          { path: `messages?receiver_id=eq.${oldId}`, body: { receiver_id: targetId } },
+          { path: `messages?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `chats?created_by=eq.${oldId}`, body: { created_by: targetId } },
+          { path: `conversations?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `conversations?created_by=eq.${oldId}`, body: { created_by: targetId } },
+          { path: `chat_participants?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `chat_participants?member_id=eq.${oldId}`, body: { member_id: targetId } },
+          { path: `moments?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `moments?author_id=eq.${oldId}`, body: { author_id: targetId } },
+          { path: `chronicles?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `chronicles?author_id=eq.${oldId}`, body: { author_id: targetId } },
+          { path: `posts?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `posts?author_id=eq.${oldId}`, body: { author_id: targetId } },
+          { path: `comments?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `moment_comments?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `calls?caller_id=eq.${oldId}`, body: { caller_id: targetId } },
+          { path: `calls?receiver_id=eq.${oldId}`, body: { receiver_id: targetId } },
+          { path: `groups?created_by=eq.${oldId}`, body: { created_by: targetId } },
+          { path: `group_messages?sender_id=eq.${oldId}`, body: { sender_id: targetId } },
+          { path: `friends?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `friends?friend_id=eq.${oldId}`, body: { friend_id: targetId } },
+          { path: `follows?follower_id=eq.${oldId}`, body: { follower_id: targetId } },
+          { path: `follows?following_id=eq.${oldId}`, body: { following_id: targetId } },
+          { path: `moment_likes?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `moment_saves?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `group_members?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `chat_members?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `original_sounds?creator_id=eq.${oldId}`, body: { creator_id: targetId } },
+          { path: `notifications?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `user_settings?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `stickers?user_id=eq.${oldId}`, body: { user_id: targetId } },
+          { path: `sticker_favourites?user_id=eq.${oldId}`, body: { user_id: targetId } },
+        ];
+        for (const t of transfers) {
+          await fetch(`${SUPABASE_URL}/rest/v1/${t.path}`, {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify(t.body),
+          }).catch(() => null);
+        }
+
+        // Remove duplicate legacy profile ONLY after transferring its data
+        await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${oldId}`, {
+          method: 'DELETE',
+          headers,
+        }).catch(() => null);
+      }
+
+      // Recompute canonical DM `chat_id` (`dm_<sorted>`) on all messages involving targetId so Chats list shows every conversation
+      const msgScanRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/messages?or=(sender_id.eq.${encodeURIComponent(targetId)},receiver_id.eq.${encodeURIComponent(targetId)})&select=id,chat_id,sender_id,receiver_id&limit=1000`,
+        { headers }
+      ).catch(() => null);
+      if (msgScanRes?.ok) {
+        const msgRows = (await msgScanRes.json().catch(() => [])) as Array<{
+          id?: string;
+          chat_id?: string;
+          sender_id?: string;
+          receiver_id?: string;
+        }>;
+        const dmPairs = new Map<string, { peerId: string; expectedCid: string }>();
+        for (const m of msgRows) {
+          if (m.chat_id?.startsWith('grp_') || !m.sender_id || !m.receiver_id) continue;
+          const peerId = m.sender_id === targetId ? m.receiver_id : m.sender_id;
+          if (!peerId || peerId === targetId) continue;
+          const expectedCid = `dm_${[targetId, peerId].sort().join('_')}`;
+          if (m.chat_id !== expectedCid) {
+            dmPairs.set(expectedCid, { peerId, expectedCid });
+          }
+        }
+        for (const { peerId, expectedCid } of dmPairs.values()) {
+          await fetch(`${SUPABASE_URL}/rest/v1/chats?on_conflict=id`, {
+            method: 'POST',
+            headers: { ...headers, Prefer: 'resolution=ignore-duplicates' },
+            body: JSON.stringify({ id: expectedCid, is_group: false, created_by: targetId }),
+          }).catch(() => null);
+
+          await fetch(`${SUPABASE_URL}/rest/v1/chat_members?on_conflict=chat_id,user_id`, {
+            method: 'POST',
+            headers: { ...headers, Prefer: 'resolution=ignore-duplicates' },
+            body: JSON.stringify([
+              { chat_id: expectedCid, user_id: targetId },
+              { chat_id: expectedCid, user_id: peerId },
+            ]),
+          }).catch(() => null);
+
+          await fetch(
+            `${SUPABASE_URL}/rest/v1/messages?or=(and(sender_id.eq.${encodeURIComponent(targetId)},receiver_id.eq.${encodeURIComponent(peerId)}),and(sender_id.eq.${encodeURIComponent(peerId)},receiver_id.eq.${encodeURIComponent(targetId)}))&chat_id=not.like.grp_*`,
+            {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify({ chat_id: expectedCid }),
+            }
+          ).catch(() => null);
+        }
+      }
+
+      // Delete any fake "LetChat @letchat" seed profiles not belonging to a real user (or other than targetId)
+      await fetch(
+        `${SUPABASE_URL}/rest/v1/profiles?username=in.(letchat,letchat_seed,letchat_official,letchat_app)&id=neq.${encodeURIComponent(targetId)}`,
+        {
+          method: 'DELETE',
+          headers,
+        }
+      ).catch(() => null);
+
+      // Upsert canonical Bruce Bernard profile on targetId
+      const upsertBody: Record<string, unknown> = {
+        id: targetId,
+        username: 'brucebernard635',
+        display_name: 'Bruce Bernard',
+        full_name: 'Bruce Bernard',
+        name: 'Bruce Bernard',
+        email: 'brucebernard635@gmail.com',
+        bio: preservedBio,
+        about: preservedAbout,
+        status_text: preservedStatus,
+        avatar_url: preservedAvatar,
+        is_verified: true,
+        role: 'admin',
+      };
+      if (preservedDob) {
+        upsertBody.date_of_birth = preservedDob;
+      }
+
+      const upsertRes = await fetch(`${SUPABASE_URL}/rest/v1/profiles?on_conflict=id`, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          Prefer: 'resolution=merge-duplicates',
+        },
+        body: JSON.stringify(upsertBody),
+      });
+
+      if (!upsertRes.ok) {
+        const { email: _ignoreEmail, ...fallbackBody } = upsertBody;
+        await fetch(`${SUPABASE_URL}/rest/v1/profiles?on_conflict=id`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            Prefer: 'resolution=merge-duplicates',
+          },
+          body: JSON.stringify(fallbackBody),
+        }).catch(() => null);
+      }
+
+      return { ok: true, profileId: targetId };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  app.post('/api/auth/link-owner-account', requireSupabaseUser, async (_req: Request, res: Response) => {
+    const authUser = res.locals.supabaseUser as { id?: string; email?: string } | undefined;
+    const callerEmail = String(authUser?.email || '').trim().toLowerCase();
+    if (
+      callerEmail !== 'brucebernard635@gmail.com' &&
+      callerEmail !== 'brucebernard635@letchat.app'
+    ) {
+      res.status(403).json({ error: 'Only the owner account may invoke owner account linking.' });
+      return;
+    }
+
+    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    if (!serviceRoleKey) {
+      res.json({ handledByServer: false });
+      return;
+    }
+
+    const result = await linkAndRepairOwnerAccount(serviceRoleKey);
+    res.json({ handledByServer: result.ok, profileId: result.profileId });
+  });
+
+  app.get('/health', (_req: Request, res: Response) => {
+    res.status(200).json({ ok: true, status: 'healthy' });
+  });
+
+  app.get('/healthz', (_req: Request, res: Response) => {
+    res.status(200).send('ok');
+  });
+
   app.get('/pwabuilder-sw.js', (_req: Request, res: Response) => {
     const publicSw = path.resolve(process.cwd(), 'public', 'pwabuilder-sw.js');
     const distSw = path.resolve(process.cwd(), 'dist', 'pwabuilder-sw.js');
@@ -1167,7 +2343,12 @@ async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
     res.sendFile(swPath);
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const isProduction =
+    process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start' ||
+    Boolean(process.env.K_SERVICE);
+
+  if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1176,19 +2357,33 @@ async function fetchTmdbEntertainmentNews(): Promise<AggregatedNewsArticle[]> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const indexFile = path.join(distDir, 'index.html');
     app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      const indexFile = path.join(distDir, 'index.html');
+    app.get('/', (_req: Request, res: Response) => {
       if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
+        res.status(200).sendFile(indexFile);
       } else {
-        res.status(404).send('Build output not found. Run npm run build.');
+        res.status(200).send('LetChat FLOW OK');
+      }
+    });
+    app.get('*', (_req: Request, res: Response) => {
+      if (fs.existsSync(indexFile)) {
+        res.status(200).sendFile(indexFile);
+      } else {
+        res.status(200).send('LetChat FLOW OK');
       }
     });
   }
 
+  async function migrateLegacyOwnerAccountIfConfigured(): Promise<void> {
+    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    if (!serviceRoleKey) return;
+    await linkAndRepairOwnerAccount(serviceRoleKey);
+  }
+
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`LetChat FLOW server listening on http://0.0.0.0:${PORT}`);
+    void migrateLegacyOwnerAccountIfConfigured();
   });
 }
 

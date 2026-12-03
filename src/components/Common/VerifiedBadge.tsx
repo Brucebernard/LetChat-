@@ -10,8 +10,9 @@ import {
 } from '../../utils/appCache';
 
 export function VerifiedNameBadge({
+  isVerified,
   username,
-  size = 14,
+  size = 15,
   className = '',
 }: {
   isVerified?: boolean | null;
@@ -19,7 +20,7 @@ export function VerifiedNameBadge({
   size?: number;
   className?: string;
 }) {
-  if (!isVerifiedHandle(username)) return null;
+  if (!isVerified && !isVerifiedHandle(username)) return null;
   return (
     <span
       className={`inline-flex items-center justify-center shrink-0 ${className}`}
@@ -28,13 +29,14 @@ export function VerifiedNameBadge({
     >
       <BadgeCheck
         size={size}
-        className="text-[#1D9BF0] fill-[#1D9BF0]/25 drop-shadow-[0_0_6px_rgba(29,155,240,0.45)]"
+        className="text-white fill-[#1D9BF0] drop-shadow-[0_0_6px_rgba(29,155,240,0.5)]"
       />
     </span>
   );
 }
 
 export function VerifiedAvatarBadge({
+  isVerified,
   username,
   size = 15,
 }: {
@@ -42,7 +44,7 @@ export function VerifiedAvatarBadge({
   username?: string | null;
   size?: number;
 }) {
-  if (!isVerifiedHandle(username)) return null;
+  if (!isVerified && !isVerifiedHandle(username)) return null;
   return (
     <span
       className="absolute -bottom-0.5 -right-0.5 rounded-full bg-[#0A0A0A] p-[1px] flex items-center justify-center shadow-md"

@@ -1,3 +1,308 @@
+export const CHAT_MIGRATION_SQL = `-- LETCHAT SAFE ACCOUNT MERGE & CHAT HISTORY RECOVERY SQL
+-- Moves all chats, messages, Chronicles/posts, and user data from
+-- brucebernard635@letchat.app -> brucebernard635@gmail.com WITHOUT deleting messages.
+
+DO $$
+DECLARE
+  old_uid UUID;
+  new_uid UUID;
+  legacy_pid UUID;
+  kept_bio TEXT := '';
+  kept_about TEXT := '';
+  kept_status TEXT := '';
+  kept_avatar TEXT := '';
+  kept_dob TEXT := '';
+  tbl RECORD;
+  rec RECORD;
+  expected_dm_id TEXT;
+  has_col BOOLEAN;
+BEGIN
+  -- 1. Locate OLD user id (brucebernard635@letchat.app) and NEW user id (brucebernard635@gmail.com) in auth.users
+  SELECT id INTO old_uid FROM auth.users WHERE LOWER(email) = 'brucebernard635@letchat.app' LIMIT 1;
+  SELECT id INTO new_uid FROM auth.users WHERE LOWER(email) = 'brucebernard635@gmail.com' LIMIT 1;
+
+  -- Fallback: if old auth row already had its email updated or a legacy profile holds the old handle
+  IF old_uid IS NULL THEN
+    SELECT id INTO legacy_pid
+    FROM profiles
+    WHERE (new_uid IS NULL OR id <> new_uid)
+      AND (
+        LOWER(COALESCE(email, '')) = 'brucebernard635@letchat.app'
+        OR LOWER(COALESCE(username, '')) IN ('brucebernard635', 'brucebernard')
+        OR LOWER(COALESCE(username, '')) LIKE 'brucebernard635_legacy_%'
+        OR LOWER(COALESCE(username, '')) LIKE 'brucebernard635_old_%'
+      )
+    LIMIT 1;
+    old_uid := legacy_pid;
+  END IF;
+
+  IF old_uid IS NOT NULL AND new_uid IS NULL THEN
+    UPDATE auth.users
+    SET
+      email = 'brucebernard635@gmail.com',
+      email_confirmed_at = COALESCE(email_confirmed_at, NOW()),
+      raw_user_meta_data = COALESCE(raw_user_meta_data, '{}'::jsonb) || '{"email":"brucebernard635@gmail.com","email_verified":true,"display_name":"Bruce Bernard","full_name":"Bruce Bernard","name":"Bruce Bernard"}'::jsonb,
+      updated_at = NOW()
+    WHERE id = old_uid;
+
+    UPDATE auth.identities
+    SET
+      identity_data = COALESCE(identity_data, '{}'::jsonb) || '{"email":"brucebernard635@gmail.com","email_verified":true}'::jsonb,
+      provider_id = CASE WHEN provider = 'email' THEN 'brucebernard635@gmail.com' ELSE provider_id END,
+      updated_at = NOW()
+    WHERE user_id = old_uid;
+
+    new_uid := old_uid;
+  ELSIF new_uid IS NOT NULL THEN
+    UPDATE auth.users
+    SET
+      email_confirmed_at = COALESCE(email_confirmed_at, NOW()),
+      raw_user_meta_data = COALESCE(raw_user_meta_data, '{}'::jsonb) || '{"email":"brucebernard635@gmail.com","email_verified":true,"display_name":"Bruce Bernard","full_name":"Bruce Bernard","name":"Bruce Bernard"}'::jsonb,
+      updated_at = NOW()
+    WHERE id = new_uid;
+  END IF;
+
+  -- 2. Preserve real bio, about, status, avatar, and date_of_birth before updating profiles
+  IF old_uid IS NOT NULL THEN
+    SELECT
+      COALESCE(NULLIF(TRIM(bio), ''), NULLIF(TRIM(about), ''), ''),
+      COALESCE(NULLIF(TRIM(about), ''), NULLIF(TRIM(bio), ''), ''),
+      COALESCE(NULLIF(TRIM(status_text), ''), ''),
+      COALESCE(NULLIF(TRIM(avatar_url), ''), ''),
+      COALESCE(NULLIF(TRIM(date_of_birth), ''), '')
+    INTO kept_bio, kept_about, kept_status, kept_avatar, kept_dob
+    FROM profiles
+    WHERE id = old_uid
+      AND LOWER(COALESCE(username, '')) NOT IN ('letchat', 'letchat_seed', 'letchat_official', 'letchat_app');
+  END IF;
+
+  IF new_uid IS NOT NULL THEN
+    SELECT
+      COALESCE(NULLIF(TRIM(kept_bio), ''), NULLIF(TRIM(bio), ''), NULLIF(TRIM(about), ''), ''),
+      COALESCE(NULLIF(TRIM(kept_about), ''), NULLIF(TRIM(about), ''), NULLIF(TRIM(bio), ''), ''),
+      COALESCE(NULLIF(TRIM(kept_status), ''), NULLIF(TRIM(status_text), ''), ''),
+      COALESCE(NULLIF(TRIM(kept_avatar), ''), NULLIF(TRIM(avatar_url), ''), ''),
+      COALESCE(NULLIF(TRIM(kept_dob), ''), NULLIF(TRIM(date_of_birth), ''), '')
+    INTO kept_bio, kept_about, kept_status, kept_avatar, kept_dob
+    FROM profiles
+    WHERE id = new_uid
+      AND LOWER(COALESCE(username, '')) NOT IN ('letchat', 'letchat_seed', 'letchat_official', 'letchat_app');
+  END IF;
+
+  -- 3. Move ALL relational data from old_uid -> new_uid safely (NEVER delete messages)
+  IF old_uid IS NOT NULL AND new_uid IS NOT NULL AND old_uid <> new_uid THEN
+    -- A) Messages: migrate sender_id, receiver_id, and optional user_id column
+    IF to_regclass('public.messages') IS NOT NULL THEN
+      UPDATE messages SET sender_id = new_uid WHERE sender_id = old_uid;
+      UPDATE messages SET receiver_id = new_uid WHERE receiver_id = old_uid;
+
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'messages' AND column_name = 'user_id'
+      ) INTO has_col;
+      IF has_col THEN
+        EXECUTE 'UPDATE messages SET user_id = $1 WHERE user_id = $2' USING new_uid, old_uid;
+      END IF;
+    END IF;
+
+    -- B) Conversations / chats / chat_members / chat_participants
+    IF to_regclass('public.chats') IS NOT NULL THEN
+      BEGIN UPDATE chats SET created_by = new_uid WHERE created_by = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+
+    IF to_regclass('public.chat_members') IS NOT NULL THEN
+      DELETE FROM chat_members old_cm
+      USING chat_members new_cm
+      WHERE old_cm.user_id = old_uid
+        AND new_cm.user_id = new_uid
+        AND old_cm.chat_id = new_cm.chat_id;
+      BEGIN UPDATE chat_members SET user_id = new_uid WHERE user_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+
+    IF to_regclass('public.conversations') IS NOT NULL THEN
+      BEGIN EXECUTE 'UPDATE conversations SET user_id = $1 WHERE user_id = $2' USING new_uid, old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+      BEGIN EXECUTE 'UPDATE conversations SET created_by = $1 WHERE created_by = $2' USING new_uid, old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+
+    IF to_regclass('public.chat_participants') IS NOT NULL THEN
+      BEGIN EXECUTE 'UPDATE chat_participants SET user_id = $1 WHERE user_id = $2' USING new_uid, old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+      BEGIN EXECUTE 'UPDATE chat_participants SET member_id = $1 WHERE member_id = $2' USING new_uid, old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+
+    -- C) Chronicles / moments / posts (user_id and author_id)
+    IF to_regclass('public.moments') IS NOT NULL THEN
+      BEGIN UPDATE moments SET user_id = new_uid WHERE user_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'moments' AND column_name = 'author_id'
+      ) INTO has_col;
+      IF has_col THEN
+        EXECUTE 'UPDATE moments SET author_id = $1 WHERE author_id = $2' USING new_uid, old_uid;
+      END IF;
+    END IF;
+
+    IF to_regclass('public.chronicles') IS NOT NULL THEN
+      BEGIN EXECUTE 'UPDATE chronicles SET user_id = $1 WHERE user_id = $2' USING new_uid, old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+      BEGIN EXECUTE 'UPDATE chronicles SET author_id = $1 WHERE author_id = $2' USING new_uid, old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+
+    IF to_regclass('public.posts') IS NOT NULL THEN
+      BEGIN EXECUTE 'UPDATE posts SET user_id = $1 WHERE user_id = $2' USING new_uid, old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+      BEGIN EXECUTE 'UPDATE posts SET author_id = $1 WHERE author_id = $2' USING new_uid, old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+
+    -- D) Calls, groups, sounds, comments, friends, follows, likes, saves, notifications, settings
+    IF to_regclass('public.comments') IS NOT NULL THEN
+      BEGIN UPDATE comments SET user_id = new_uid WHERE user_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.moment_comments') IS NOT NULL THEN
+      BEGIN UPDATE moment_comments SET user_id = new_uid WHERE user_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.calls') IS NOT NULL THEN
+      BEGIN UPDATE calls SET caller_id = new_uid WHERE caller_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+      BEGIN UPDATE calls SET receiver_id = new_uid WHERE receiver_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.groups') IS NOT NULL THEN
+      BEGIN UPDATE groups SET created_by = new_uid WHERE created_by = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.group_messages') IS NOT NULL THEN
+      BEGIN UPDATE group_messages SET sender_id = new_uid WHERE sender_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.notifications') IS NOT NULL THEN
+      BEGIN UPDATE notifications SET user_id = new_uid WHERE user_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.original_sounds') IS NOT NULL THEN
+      BEGIN UPDATE original_sounds SET creator_id = new_uid WHERE creator_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.friends') IS NOT NULL THEN
+      BEGIN UPDATE friends SET user_id = new_uid WHERE user_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+      BEGIN UPDATE friends SET friend_id = new_uid WHERE friend_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.follows') IS NOT NULL THEN
+      BEGIN UPDATE follows SET follower_id = new_uid WHERE follower_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+      BEGIN UPDATE follows SET following_id = new_uid WHERE following_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.moment_likes') IS NOT NULL THEN
+      BEGIN UPDATE moment_likes SET user_id = new_uid WHERE user_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.moment_saves') IS NOT NULL THEN
+      BEGIN UPDATE moment_saves SET user_id = new_uid WHERE user_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.group_members') IS NOT NULL THEN
+      BEGIN UPDATE group_members SET user_id = new_uid WHERE user_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+    IF to_regclass('public.user_settings') IS NOT NULL THEN
+      BEGIN UPDATE user_settings SET user_id = new_uid WHERE user_id = old_uid; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END IF;
+
+    -- E) Catch-all safe UPDATE across any other public table with a user_id / author_id / member_id column
+    FOR tbl IN
+      SELECT table_name, column_name
+      FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND column_name IN ('user_id', 'author_id', 'member_id')
+        AND table_name NOT IN ('profiles', 'messages', 'moments', 'comments', 'moment_comments', 'friends', 'follows', 'moment_likes', 'moment_saves', 'group_members', 'chat_members', 'notifications', 'user_settings')
+        AND data_type = 'uuid'
+    LOOP
+      BEGIN
+        EXECUTE format('UPDATE %I SET %I = $1 WHERE %I = $2', tbl.table_name, tbl.column_name, tbl.column_name)
+        USING new_uid, old_uid;
+      EXCEPTION WHEN OTHERS THEN
+        NULL;
+      END;
+    END LOOP;
+  END IF;
+
+  -- 4. Recompute DM messages.chat_id and ensure chats/chat_members rows exist for ALL new_uid conversations
+  IF new_uid IS NOT NULL AND to_regclass('public.messages') IS NOT NULL THEN
+    FOR rec IN
+      SELECT DISTINCT
+        CASE WHEN sender_id = new_uid THEN receiver_id ELSE sender_id END AS peer_id
+      FROM messages
+      WHERE (sender_id = new_uid OR receiver_id = new_uid)
+        AND sender_id IS NOT NULL
+        AND receiver_id IS NOT NULL
+        AND COALESCE(chat_id, '') NOT LIKE 'grp_%'
+    LOOP
+      IF rec.peer_id IS NOT NULL AND rec.peer_id <> new_uid THEN
+        expected_dm_id := 'dm_' || LEAST(new_uid::text, rec.peer_id::text) || '_' || GREATEST(new_uid::text, rec.peer_id::text);
+
+        IF to_regclass('public.chats') IS NOT NULL THEN
+          INSERT INTO chats (id, is_group, created_by)
+          VALUES (expected_dm_id, false, new_uid)
+          ON CONFLICT (id) DO NOTHING;
+        END IF;
+
+        IF to_regclass('public.chat_members') IS NOT NULL THEN
+          INSERT INTO chat_members (chat_id, user_id)
+          VALUES (expected_dm_id, new_uid), (expected_dm_id, rec.peer_id)
+          ON CONFLICT (chat_id, user_id) DO NOTHING;
+        END IF;
+
+        UPDATE messages
+        SET chat_id = expected_dm_id
+        WHERE COALESCE(chat_id, '') NOT LIKE 'grp_%'
+          AND (
+            (sender_id = new_uid AND receiver_id = rec.peer_id)
+            OR (sender_id = rec.peer_id AND receiver_id = new_uid)
+          )
+          AND COALESCE(chat_id, '') <> expected_dm_id;
+      END IF;
+    END LOOP;
+  END IF;
+
+  -- 5. Keep ONLY the canonical Bruce Bernard profile on new_uid (safe after moving all data)
+  IF old_uid IS NOT NULL AND new_uid IS NOT NULL AND old_uid <> new_uid THEN
+    DELETE FROM profiles WHERE id = old_uid;
+  END IF;
+
+  DELETE FROM profiles
+  WHERE LOWER(COALESCE(username, '')) IN ('letchat', 'letchat_seed', 'letchat_official', 'letchat_app')
+    AND (new_uid IS NULL OR id <> new_uid);
+
+  IF new_uid IS NOT NULL THEN
+    INSERT INTO profiles (
+      id, username, display_name, full_name, name, email,
+      bio, about, status_text, avatar_url, date_of_birth,
+      is_verified, role
+    )
+    VALUES (
+      new_uid,
+      'brucebernard635',
+      'Bruce Bernard',
+      'Bruce Bernard',
+      'Bruce Bernard',
+      'brucebernard635@gmail.com',
+      COALESCE(kept_bio, ''),
+      COALESCE(kept_about, ''),
+      COALESCE(NULLIF(kept_status, ''), 'On LetChat FLOW'),
+      COALESCE(kept_avatar, ''),
+      COALESCE(kept_dob, ''),
+      true,
+      'admin'
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      username = 'brucebernard635',
+      display_name = 'Bruce Bernard',
+      full_name = 'Bruce Bernard',
+      name = 'Bruce Bernard',
+      email = 'brucebernard635@gmail.com',
+      bio = CASE WHEN COALESCE(NULLIF(TRIM(EXCLUDED.bio), ''), '') <> '' THEN EXCLUDED.bio ELSE profiles.bio END,
+      about = CASE WHEN COALESCE(NULLIF(TRIM(EXCLUDED.about), ''), '') <> '' THEN EXCLUDED.about ELSE profiles.about END,
+      status_text = CASE WHEN COALESCE(NULLIF(TRIM(EXCLUDED.status_text), ''), '') <> '' THEN EXCLUDED.status_text ELSE profiles.status_text END,
+      avatar_url = CASE WHEN COALESCE(NULLIF(TRIM(EXCLUDED.avatar_url), ''), '') <> '' THEN EXCLUDED.avatar_url ELSE profiles.avatar_url END,
+      date_of_birth = CASE WHEN COALESCE(NULLIF(TRIM(EXCLUDED.date_of_birth), ''), '') <> '' THEN EXCLUDED.date_of_birth ELSE profiles.date_of_birth END,
+      is_verified = true,
+      role = 'admin';
+  END IF;
+END $$;
+
+UPDATE profiles
+SET is_verified = true, role = 'admin', username = 'brucebernard635', display_name = 'Bruce Bernard', full_name = 'Bruce Bernard', name = 'Bruce Bernard', email = 'brucebernard635@gmail.com'
+WHERE id IN (
+  SELECT id FROM auth.users WHERE LOWER(email) = 'brucebernard635@gmail.com'
+);`;
+
 export const SETUP_SQL = `-- LETCHAT FLOW DATABASE SETUP (Project: lqgixqbciaperisapfnm)
 -- Run this script in your Supabase SQL Editor
 
@@ -8,6 +313,7 @@ CREATE TABLE IF NOT EXISTS profiles (
   display_name TEXT DEFAULT '',
   full_name TEXT DEFAULT '',
   name TEXT NOT NULL DEFAULT '',
+  email TEXT DEFAULT '',
   avatar_url TEXT DEFAULT '',
   date_of_birth TEXT DEFAULT '',
   about TEXT DEFAULT 'On LetChat FLOW',
@@ -24,6 +330,7 @@ CREATE TABLE IF NOT EXISTS profiles (
 ALTER TABLE profiles ADD COLUMN IF NOT EXISTS display_name TEXT DEFAULT '';
 ALTER TABLE profiles ADD COLUMN IF NOT EXISTS full_name TEXT DEFAULT '';
 ALTER TABLE profiles ADD COLUMN IF NOT EXISTS name TEXT DEFAULT '';
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS email TEXT DEFAULT '';
 ALTER TABLE profiles ADD COLUMN IF NOT EXISTS date_of_birth TEXT DEFAULT '';
 ALTER TABLE profiles DROP COLUMN IF EXISTS phone;
 ALTER TABLE profiles ADD COLUMN IF NOT EXISTS about TEXT DEFAULT 'On LetChat FLOW';
@@ -70,15 +377,33 @@ CREATE TRIGGER trg_sync_flow_profile_fields
   BEFORE INSERT OR UPDATE ON profiles
   FOR EACH ROW EXECUTE FUNCTION sync_flow_profile_fields();
 
-UPDATE profiles
-SET is_verified = true
-WHERE id IN (
-  SELECT id FROM auth.users WHERE LOWER(email) = 'brucebernard635@gmail.com'
-);
+-- Migrate & link legacy brucebernard635@letchat.app -> brucebernard635@gmail.com, preserve ALL chat history/bio/data, remove fake LetChat seed, and set Bruce Bernard + blue badge + admin
+${CHAT_MIGRATION_SQL}
 
 ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "profiles_all" ON profiles;
 CREATE POLICY "profiles_all" ON profiles FOR ALL TO authenticated USING (true) WITH CHECK (true);
+
+-- 1B. USER SETTINGS (Persisted Preferences Across Devices & Logouts)
+CREATE TABLE IF NOT EXISTS user_settings (
+  user_id UUID PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+  theme TEXT DEFAULT 'glassy_dark',
+  privacy JSONB DEFAULT '{}'::jsonb,
+  notifications JSONB DEFAULT '{}'::jsonb,
+  chats_backup JSONB DEFAULT '{}'::jsonb,
+  storage JSONB DEFAULT '{}'::jsonb,
+  language TEXT DEFAULT 'English',
+  accessibility JSONB DEFAULT '{}'::jsonb,
+  extra JSONB DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+ALTER TABLE user_settings ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "user_settings_owner_all" ON user_settings;
+CREATE POLICY "user_settings_owner_all" ON user_settings
+  FOR ALL TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
 
 -- 2. FRIENDS
 CREATE TABLE IF NOT EXISTS friends (

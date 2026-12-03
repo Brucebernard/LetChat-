@@ -29,8 +29,6 @@ import {
   User,
   Ban,
   ShieldCheck,
-  Image as ImageIcon,
-  Video,
   ChevronLeft,
   ChevronRight,
   Compass,
@@ -1161,31 +1159,6 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
             className="h-full w-full overflow-y-auto overscroll-y-contain bg-transparent"
           >
             <div className="max-w-2xl mx-auto px-3 sm:px-4 py-3 space-y-4 pb-10">
-              {/* Quick Share Bar: Photos (up to 9) or Video / Camera */}
-              <section
-                aria-label="Quick share composer"
-                className="liquid-glass-card overflow-hidden"
-              >
-                <div className="p-3 sm:p-4 flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => handleOpenCreateModal(null, null, 'upload')}
-                    className="flex-1 min-w-[140px] min-h-[44px] px-3.5 rounded-2xl bg-white/[0.06] hover:bg-white/[0.11] border border-white/15 text-left text-xs font-semibold text-white liquid-glass-title flex items-center gap-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-                  >
-                    <ImageIcon size={17} className="text-emerald-400 shrink-0" />
-                    <span>Share Photos (up to 9)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenCreateModal(null, null, 'camera')}
-                    className="flex-1 min-w-[140px] min-h-[44px] px-3.5 rounded-2xl bg-gradient-to-b from-emerald-500/25 to-emerald-800/35 hover:from-emerald-500/35 hover:to-emerald-800/45 border border-emerald-400/40 text-xs font-bold text-white flex items-center justify-center gap-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-                  >
-                    <Video size={17} className="text-emerald-400 shrink-0" />
-                    <span>Record / Upload Video</span>
-                  </button>
-                </div>
-              </section>
-
               {/* Feed States */}
               {loading ? (
                 <div className="space-y-4">
@@ -1939,7 +1912,7 @@ export default function MomentsTab({ onBack, onOpenProfile, onDetailViewChange }
         <div className="flex items-center justify-center">
           <button
             type="button"
-            onClick={() => handleOpenCreateModal(null, null, 'camera')}
+            onClick={() => handleOpenCreateModal(null, null, 'upload')}
             className="letchat-leaf-send w-12 h-10 text-white flex items-center justify-center hover:brightness-110 active:scale-95 transition"
             aria-label="Create Chronicle"
             title="Create Chronicle (Photos & Video)"

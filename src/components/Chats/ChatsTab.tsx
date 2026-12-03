@@ -139,18 +139,27 @@ export default function ChatsTab({
     const messagePeerIds = new Set<string>();
 
     for (const m of msgs) {
-      if (!m.chat_id || m.chat_id.startsWith('grp_')) continue;
-      if (!lastMap[m.chat_id]) {
-        lastMap[m.chat_id] = m;
-      }
+      if (m.chat_id?.startsWith('grp_')) continue;
       const peerId = m.sender_id === profile.id ? m.receiver_id : m.sender_id;
+      const canonicalChatId =
+        peerId && peerId !== profile.id ? getDmChatId(profile.id, peerId) : m.chat_id || '';
+      if (!canonicalChatId) continue;
+
+      const existing = lastMap[canonicalChatId];
+      if (
+        !existing ||
+        new Date(m.created_at).getTime() >= new Date(existing.created_at).getTime()
+      ) {
+        lastMap[canonicalChatId] = m;
+      }
+
       if (peerId && peerId !== profile.id) {
         messagePeerIds.add(peerId);
       }
       const alreadyRead =
         Boolean(m.is_read) || Boolean(m.read_at) || (m.read_by || []).includes(profile.id);
       if (m.sender_id !== profile.id && !alreadyRead) {
-        unreadMap[m.chat_id] = (unreadMap[m.chat_id] || 0) + 1;
+        unreadMap[canonicalChatId] = (unreadMap[canonicalChatId] || 0) + 1;
       }
     }
 
@@ -830,7 +839,14 @@ export default function ChatsTab({
                   badgeSize={12}
                 />
                 <div className="min-w-0">
-                  <p className="font-extrabold text-sm text-white truncate">{menuChat.title}</p>
+                  <p className="font-extrabold text-sm text-white truncate flex items-center gap-1">
+                    <span className="truncate">{menuChat.title}</span>
+                    <VerifiedNameBadge
+                      isVerified={menuChat.peer?.is_verified}
+                      username={menuChat.peer?.username}
+                      size={13}
+                    />
+                  </p>
                   {menuChat.subtitle && (
                     <p className="text-[11px] text-[#00E5FF] truncate">{menuChat.subtitle}</p>
                   )}

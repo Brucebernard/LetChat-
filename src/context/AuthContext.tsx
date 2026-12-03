@@ -1,15 +1,9 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useState } from 'react';
 import { Session, User } from '@supabase/supabase-js';
 import { supabase, verifyRequiredTables, uploadWithProgress } from '../supabaseClient';
 import { Profile } from '../types';
 import { compressImage } from '../utils/mediaUtils';
-
-interface PendingSignupMeta {
-  fullName: string;
-  email: string;
-  password: string;
-  dateOfBirth: string;
-}
+import { isSeedPlaceholderProfile, setCachedProfile } from '../utils/appCache';
 
 interface AuthContextValue {
   session: Session | null;
@@ -17,19 +11,37 @@ interface AuthContextValue {
   loading: boolean;
   needsProfileSetup: boolean;
   isPasswordRecovery: boolean;
-  pendingVerificationEmail: string | null;
-  otpSentAt: number | null;
+  pendingConfirmationEmail: string | null;
+  pendingVerificationFlow: 'signup' | 'login' | null;
+  confirmationSentAt: number | null;
   missingTables: string[];
   checkSchema: () => Promise<string[]>;
-  sendSignupVerificationCode: (params: {
+  signUpWithEmail: (params: {
     fullName: string;
     email: string;
     password: string;
     dateOfBirth: string;
+  }) => Promise<{ confirmedImmediately: boolean }>;
+  signInWithEmail: (params: {
+    email: string;
+    password: string;
+  }) => Promise<{ profile: Profile | null; needsEmailConfirmation: boolean }>;
+  sendLoginVerificationCode: (email: string) => Promise<void>;
+  sendMagicLink: (email: string) => Promise<void>;
+  verifyEmailOtpCode: (params: {
+    email: string;
+    code: string;
+    flow?: 'signup' | 'login';
   }) => Promise<void>;
-  signInWithEmail: (params: { email: string; password: string }) => Promise<Profile | null>;
-  verifyEmailOtp: (email: string, code: string) => Promise<Profile | null>;
-  resendVerificationEmail: (email: string) => Promise<void>;
+  changeAccountEmail: (newEmail: string) => Promise<{
+    migratedDirectly: boolean;
+    pendingEmail: string;
+  }>;
+  resendVerificationForCurrentUser: (emailOverride?: string) => Promise<void>;
+  resendConfirmationEmail: (
+    email: string,
+    flowOverride?: 'signup' | 'login'
+  ) => Promise<{ alreadyConfirmed?: boolean }>;
   sendPasswordReset: (email: string) => Promise<void>;
   updateRecoveryPassword: (newPassword: string) => Promise<void>;
   completeProfileSetup: (params: {
@@ -38,7 +50,8 @@ interface AuthContextValue {
     about?: string;
     avatarFile?: File | null;
   }) => Promise<Profile>;
-  clearPendingVerification: () => void;
+  clearPendingConfirmation: () => void;
+  setPasswordRecoveryMode: (active: boolean) => void;
   signOut: () => Promise<void>;
   deleteAccount: () => Promise<void>;
   refreshProfile: () => Promise<Profile | null>;
@@ -46,12 +59,35 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue>({} as AuthContextValue);
 
-const OWNER_VERIFIED_EMAIL = 'brucebernard635@gmail.com';
-const OTP_EXPIRY_MS = 10 * 60 * 1000;
+export const APP_PUBLIC_ORIGIN = 'https://let-chat-ten.vercel.app';
+export const AUTH_CALLBACK_URL = `${APP_PUBLIC_ORIGIN}/auth/callback`;
+
+const OWNER_VERIFIED_EMAILS = new Set([
+  'brucebernard635@gmail.com',
+  'brucebernard635@letchat.app',
+]);
+
+const BLOCKED_FAKE_EMAIL_DOMAINS = new Set([
+  'letchat.app',
+  'letchat.local',
+  'example.com',
+  'example.org',
+  'example.net',
+  'test.com',
+  'localhost',
+]);
 
 export function isValidEmailAddress(raw: string): boolean {
   const clean = raw.trim();
   return clean.includes('@') && clean.includes('.') && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean);
+}
+
+export function isBlockedSyntheticEmail(raw: string): boolean {
+  const clean = raw.trim().toLowerCase();
+  const atIdx = clean.lastIndexOf('@');
+  if (atIdx < 0) return false;
+  const domain = clean.slice(atIdx + 1);
+  return BLOCKED_FAKE_EMAIL_DOMAINS.has(domain) || domain.endsWith('.letchat.app');
 }
 
 export function isAtLeast18(dobString: string): boolean {
@@ -81,13 +117,26 @@ export function isAtLeast18(dobString: string): boolean {
 }
 
 function isOwnerUser(user?: User | null): boolean {
-  return Boolean(user?.email && user.email.trim().toLowerCase() === OWNER_VERIFIED_EMAIL);
+  const cleanEmail = user?.email?.trim().toLowerCase() || '';
+  const metaUsername =
+    typeof user?.user_metadata?.username === 'string'
+      ? user.user_metadata.username.trim().toLowerCase()
+      : '';
+  return OWNER_VERIFIED_EMAILS.has(cleanEmail) || metaUsername === 'brucebernard635';
+}
+
+function isEmailConfirmedUser(user?: User | null): boolean {
+  if (!user) return false;
+  return Boolean(user.email_confirmed_at || user.confirmed_at);
 }
 
 function formatRateLimitError(message: string): string {
   const match = message.match(/after\s+(\d+)\s+seconds/i);
   if (match) {
     return `Please wait ${match[1]} seconds before requesting another email.`;
+  }
+  if (/rate limit|too many requests|email rate limit exceeded/i.test(message)) {
+    return 'Email limit reached on default Supabase mailer. Configure Resend Custom SMTP in Setup -> Resend SMTP & Email Template.';
   }
   return message;
 }
@@ -96,23 +145,24 @@ function normalizeProfileRow(raw: Record<string, unknown>, ownerOverride = false
   const username = String(raw.username || '').trim();
   const handle = username ? `@${username.replace(/^@+/, '')}` : '';
   const rawName = String(raw.display_name || raw.full_name || raw.name || '').trim();
-  const displayName =
-    rawName && rawName.toLowerCase() !== 'user' ? rawName : handle;
+  const displayName = rawName && rawName.toLowerCase() !== 'user' ? rawName : handle;
   const about = String(raw.about || raw.bio || '');
   const isOwnerHandle = username.replace(/^@+/, '').toLowerCase() === 'brucebernard635';
+  const isOwner = ownerOverride || isOwnerHandle;
   return {
     id: String(raw.id || ''),
     username,
     display_name: displayName,
     name: String(raw.name || '').trim() || displayName,
     full_name: String(raw.full_name || '').trim() || displayName,
+    email: typeof raw.email === 'string' ? raw.email : undefined,
     bio: String(raw.bio || about),
     about,
     date_of_birth: typeof raw.date_of_birth === 'string' ? raw.date_of_birth : null,
     avatar_url: String(raw.avatar_url || ''),
     status_text: typeof raw.status_text === 'string' ? raw.status_text : undefined,
-    role: String(raw.role || 'user'),
-    is_verified: ownerOverride || isOwnerHandle,
+    role: isOwner ? 'admin' : String(raw.role || 'user'),
+    is_verified: Boolean(raw.is_verified) || isOwner,
     is_banned: Boolean(raw.is_banned),
     is_muted: Boolean(raw.is_muted),
     last_seen: typeof raw.last_seen === 'string' ? raw.last_seen : undefined,
@@ -166,13 +216,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState<boolean>(true);
   const [needsProfileSetup, setNeedsProfileSetup] = useState<boolean>(false);
   const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(false);
-  const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
-  const [otpSentAt, setOtpSentAt] = useState<number | null>(null);
+  const [pendingConfirmationEmail, setPendingConfirmationEmail] = useState<string | null>(null);
+  const [pendingVerificationFlow, setPendingVerificationFlow] = useState<'signup' | 'login' | null>(
+    null
+  );
+  const [confirmationSentAt, setConfirmationSentAt] = useState<number | null>(null);
   const [missingTables, setMissingTables] = useState<string[]>([]);
-
-  const pendingSignupMetaRef = useRef<PendingSignupMeta | null>(null);
-  const otpSentAtRef = useRef<number | null>(null);
-  const completingSignupRef = useRef<boolean>(false);
 
   const checkSchema = async () => {
     const missing = await verifyRequiredTables();
@@ -188,7 +237,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       dateOfBirth?: string;
       about?: string;
       avatar_url?: string;
-    }
+    },
+    accessTokenOverride?: string
   ): Promise<Profile | null> => {
     if (!user) {
       setProfile(null);
@@ -196,13 +246,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return null;
     }
 
+    if (!isEmailConfirmedUser(user)) {
+      if (user.email) {
+        setPendingConfirmationEmail(user.email.toLowerCase());
+        setPendingVerificationFlow((prev) => prev || 'signup');
+      }
+      setProfile(null);
+      setNeedsProfileSetup(false);
+      return null;
+    }
+
     const owner = isOwnerUser(user);
 
-    const { data, error } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', user.id)
-      .maybeSingle();
+    const fetchMyProfileRow = async () =>
+      supabase.from('profiles').select('*').eq('id', user.id).maybeSingle();
+
+    let { data, error } = await fetchMyProfileRow();
 
     if (error) {
       if (error.code === '42P01' || error.message?.includes('does not exist')) {
@@ -211,8 +270,231 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
+    // Best-effort cleanup of any stale localStorage seed profile for this user
+    if (data && isSeedPlaceholderProfile(data as Record<string, unknown>)) {
+      try {
+        localStorage.removeItem(`letchat_flow_cache_v1_profile_${user.id}`);
+      } catch {
+        // ignore storage errors cleanly
+      }
+    }
+
+    if (owner) {
+      const currentRaw = (data as Record<string, unknown> | null) || null;
+      const currentUsername = String(currentRaw?.username || '').trim().toLowerCase();
+      const currentDisplay = String(
+        currentRaw?.display_name || currentRaw?.full_name || currentRaw?.name || ''
+      ).trim();
+      const currentBio = String(currentRaw?.bio || currentRaw?.about || '').trim();
+      const currentIsSeed = Boolean(currentRaw && isSeedPlaceholderProfile(currentRaw));
+      const needsOwnerRepair =
+        !currentRaw ||
+        currentIsSeed ||
+        currentUsername === 'letchat' ||
+        currentDisplay !== 'Bruce Bernard' ||
+        !Boolean(currentRaw.is_verified) ||
+        String(currentRaw.role || '') !== 'admin' ||
+        !currentBio;
+
+      if (needsOwnerRepair) {
+        // 1. Try server-side full link (merges auth users + transfers all tables when service role key is present)
+        const token =
+          accessTokenOverride ||
+          (await supabase.auth.getSession().then((r) => r.data.session?.access_token)) ||
+          '';
+        if (token) {
+          try {
+            const linkRes = await fetch('/api/auth/link-owner-account', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+            });
+            if (linkRes.ok) {
+              const linkBody = (await linkRes.json().catch(() => ({}))) as {
+                handledByServer?: boolean;
+              };
+              if (linkBody.handledByServer) {
+                const reloaded = await fetchMyProfileRow();
+                if (!reloaded.error && reloaded.data) {
+                  data = reloaded.data;
+                }
+              }
+            }
+          } catch {
+            // Fall through to direct Supabase repair
+          }
+        }
+
+        // 2. Client-side link & profile repair (preserves bio/avatar from old brucebernard635 row & deletes seed profile)
+        const refreshedRaw = (data as Record<string, unknown> | null) || null;
+        const stillNeedsRepair =
+          !refreshedRaw ||
+          isSeedPlaceholderProfile(refreshedRaw) ||
+          String(refreshedRaw.display_name || '').trim() !== 'Bruce Bernard' ||
+          !Boolean(refreshedRaw.is_verified) ||
+          String(refreshedRaw.role || '') !== 'admin' ||
+          !['brucebernard635', 'brucebernard'].includes(
+            String(refreshedRaw.username || '').trim().toLowerCase()
+          );
+
+        if (stillNeedsRepair) {
+          const { data: legacyCandidates } = await supabase
+            .from('profiles')
+            .select('*')
+            .neq('id', user.id)
+            .or('username.ilike.brucebernard635,username.ilike.brucebernard,display_name.ilike.Bruce Bernard')
+            .limit(5);
+
+          const legacyRow = ((legacyCandidates || []) as Record<string, unknown>[]).find(
+            (r) => !isSeedPlaceholderProfile(r)
+          );
+
+          const existingValidRaw =
+            refreshedRaw && !isSeedPlaceholderProfile(refreshedRaw) ? refreshedRaw : null;
+
+          const preservedBio =
+            String(existingValidRaw?.bio || existingValidRaw?.about || '').trim() ||
+            String(legacyRow?.bio || legacyRow?.about || '').trim() ||
+            preferred?.about ||
+            '';
+          const preservedAbout =
+            String(existingValidRaw?.about || existingValidRaw?.bio || '').trim() ||
+            String(legacyRow?.about || legacyRow?.bio || '').trim() ||
+            preservedBio;
+          const preservedStatus =
+            String(existingValidRaw?.status_text || '').trim() ||
+            String(legacyRow?.status_text || '').trim() ||
+            preservedAbout;
+          const preservedAvatar =
+            String(existingValidRaw?.avatar_url || '').trim() ||
+            String(legacyRow?.avatar_url || '').trim() ||
+            preferred?.avatar_url ||
+            '';
+          const preservedDob =
+            String(existingValidRaw?.date_of_birth || '').trim() ||
+            String(legacyRow?.date_of_birth || '').trim() ||
+            '';
+
+          // Pick target username: prefer 'brucebernard635', release from legacy row if possible, else 'brucebernard'
+          let targetUsername = 'brucebernard635';
+          const { data: holder635 } = await supabase
+            .from('profiles')
+            .select('id, username')
+            .ilike('username', 'brucebernard635')
+            .neq('id', user.id)
+            .maybeSingle();
+
+          if (holder635?.id) {
+            // Try freeing brucebernard635 from the legacy duplicate row so the gmail account owns it cleanly
+            const { error: releaseErr } = await supabase
+              .from('profiles')
+              .update({
+                username: `brucebernard635_legacy_${String(holder635.id).slice(0, 4)}`,
+                is_verified: false,
+              })
+              .eq('id', holder635.id);
+            if (releaseErr) {
+              const { data: holderPlain } = await supabase
+                .from('profiles')
+                .select('id')
+                .ilike('username', 'brucebernard')
+                .neq('id', user.id)
+                .maybeSingle();
+              targetUsername = holderPlain?.id ? `brucebernard_${user.id.slice(0, 4)}` : 'brucebernard';
+            }
+          }
+
+          const ownerEmail =
+            user.email && !isBlockedSyntheticEmail(user.email)
+              ? user.email.trim().toLowerCase()
+              : 'brucebernard635@gmail.com';
+
+          const ownerPayload: Record<string, unknown> = {
+            id: user.id,
+            username: targetUsername,
+            display_name: 'Bruce Bernard',
+            full_name: 'Bruce Bernard',
+            name: 'Bruce Bernard',
+            email: ownerEmail,
+            bio: preservedBio,
+            about: preservedAbout,
+            status_text: preservedStatus || preservedBio || 'On LetChat FLOW',
+            avatar_url: preservedAvatar,
+            date_of_birth: preservedDob,
+            is_verified: true,
+            role: 'admin',
+          };
+
+          let { data: repaired, error: repairErr } = await supabase
+            .from('profiles')
+            .upsert(ownerPayload, { onConflict: 'id' })
+            .select('*')
+            .single();
+
+          if (repairErr) {
+            const msg = (repairErr.message || '').toLowerCase();
+            if (msg.includes('date_of_birth') || msg.includes('email')) {
+              const fallbackPayload = { ...ownerPayload };
+              if (msg.includes('date_of_birth')) delete fallbackPayload.date_of_birth;
+              if (msg.includes('email')) delete fallbackPayload.email;
+              const retry = await supabase
+                .from('profiles')
+                .upsert(fallbackPayload, { onConflict: 'id' })
+                .select('*')
+                .single();
+              repaired = retry.data;
+              repairErr = retry.error;
+              if (repairErr && repairErr.message?.toLowerCase().includes('email')) {
+                delete fallbackPayload.email;
+                const retry2 = await supabase
+                  .from('profiles')
+                  .upsert(fallbackPayload, { onConflict: 'id' })
+                  .select('*')
+                  .single();
+                repaired = retry2.data;
+                repairErr = retry2.error;
+              }
+            }
+          }
+
+          if (!repairErr && repaired) {
+            data = repaired;
+          }
+        }
+
+        // Remove any lingering fake seed profile ("LetChat @letchat")
+        await supabase
+          .from('profiles')
+          .delete()
+          .neq('id', user.id)
+          .or('username.ilike.letchat,username.ilike.letchat_seed,username.ilike.letchat_official')
+          .then(() => undefined, () => undefined);
+      }
+    }
+
     if (data) {
+      if (isSeedPlaceholderProfile(data as Record<string, unknown>)) {
+        // Never display the fake seed "LetChat @letchat" profile as a real logged-in user
+        setProfile(null);
+        setNeedsProfileSetup(true);
+        return null;
+      }
+
       const normalized = normalizeProfileRow(data as Record<string, unknown>, owner);
+      const authRealEmail =
+        user.email && !isBlockedSyntheticEmail(user.email)
+          ? user.email.trim().toLowerCase()
+          : '';
+      if (authRealEmail && normalized.email !== authRealEmail) {
+        normalized.email = authRealEmail;
+        supabase
+          .from('profiles')
+          .update({ email: authRealEmail })
+          .eq('id', user.id)
+          .then(() => undefined, () => undefined);
+      }
       if (normalized.is_banned) {
         await supabase.auth.signOut();
         setSession(null);
@@ -221,16 +503,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return null;
       }
 
+      setCachedProfile(normalized);
       setProfile(normalized);
       setNeedsProfileSetup(isProfileIncomplete(normalized));
-
-      if (owner && !Boolean((data as Record<string, unknown>).is_verified)) {
-        supabase
-          .from('profiles')
-          .update({ is_verified: true })
-          .eq('id', user.id)
-          .then(() => {});
-      }
       return normalized;
     }
 
@@ -255,24 +530,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       preferred?.avatar_url ||
       (typeof user.user_metadata?.avatar_url === 'string' ? user.user_metadata.avatar_url : '');
 
-    const cleanName = metaName.trim();
+    const cleanName = owner ? 'Bruce Bernard' : metaName.trim();
     let cleanUsername = metaUsername.trim().toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24);
+    if (cleanUsername === 'letchat' || cleanUsername === 'letchat_seed') {
+      cleanUsername = '';
+    }
+    if (owner && cleanUsername.length < 3) {
+      cleanUsername = 'brucebernard635';
+    }
     if (cleanUsername.length < 3 && cleanName.length > 0 && user.email) {
       cleanUsername = await generateUniqueUsername(cleanName, user.email);
     }
 
     if (cleanUsername.length >= 3 && cleanName.length > 0) {
+      const authRealEmail =
+        user.email && !isBlockedSyntheticEmail(user.email)
+          ? user.email.trim().toLowerCase()
+          : '';
       const payload: Record<string, unknown> = {
         id: user.id,
         username: cleanUsername,
         display_name: cleanName,
         name: cleanName,
         full_name: cleanName,
+        email: authRealEmail,
         bio: preferred?.about || '',
         about: preferred?.about || '',
         date_of_birth: metaDob || '',
         avatar_url: metaAvatar || '',
-        role: 'user',
+        role: owner ? 'admin' : 'user',
         is_verified: owner,
       };
 
@@ -282,19 +568,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         .select('*')
         .single();
 
-      if (createErr && createErr.message?.toLowerCase().includes('date_of_birth')) {
-        const { date_of_birth: _ignored, ...fallbackPayload } = payload;
-        const retry = await supabase
-          .from('profiles')
-          .upsert(fallbackPayload, { onConflict: 'id' })
-          .select('*')
-          .single();
-        created = retry.data;
-        createErr = retry.error;
+      if (createErr) {
+        const msg = (createErr.message || '').toLowerCase();
+        if (msg.includes('date_of_birth') || msg.includes('email')) {
+          const fallbackPayload = { ...payload };
+          if (msg.includes('date_of_birth')) delete fallbackPayload.date_of_birth;
+          if (msg.includes('email')) delete fallbackPayload.email;
+          const retry = await supabase
+            .from('profiles')
+            .upsert(fallbackPayload, { onConflict: 'id' })
+            .select('*')
+            .single();
+          created = retry.data;
+          createErr = retry.error;
+        }
       }
 
       if (!createErr && created) {
         const normalized = normalizeProfileRow(created as Record<string, unknown>, owner);
+        setCachedProfile(normalized);
         setProfile(normalized);
         setNeedsProfileSetup(false);
         return normalized;
@@ -312,6 +604,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       checkSchema().catch(() => []);
       const { data } = await supabase.auth.getSession();
       if (!mounted) return;
+      if (data.session?.user && !isEmailConfirmedUser(data.session.user)) {
+        setPendingConfirmationEmail(data.session.user.email?.toLowerCase() || null);
+        setPendingVerificationFlow('signup');
+        await supabase.auth.signOut();
+        if (mounted) {
+          setSession(null);
+          setLoading(false);
+        }
+        return;
+      }
       setSession(data.session);
       if (data.session?.user) {
         await loadOrSyncUserProfile(data.session.user);
@@ -323,12 +625,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (event === 'PASSWORD_RECOVERY') {
         setIsPasswordRecovery(true);
       }
-      setSession(newSession);
-      if (completingSignupRef.current) {
+      if (newSession?.user && !isEmailConfirmedUser(newSession.user)) {
+        setPendingConfirmationEmail(newSession.user.email?.toLowerCase() || null);
+        setPendingVerificationFlow((prev) => prev || 'signup');
+        setSession(null);
+        setProfile(null);
+        setNeedsProfileSetup(false);
         return;
       }
+      setSession(newSession);
       if (newSession?.user) {
-        setPendingVerificationEmail(null);
+        setPendingConfirmationEmail(null);
+        setPendingVerificationFlow(null);
+        setConfirmationSentAt(null);
         await loadOrSyncUserProfile(newSession.user);
       } else {
         setProfile(null);
@@ -342,7 +651,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const sendSignupVerificationCode = async ({
+  const signUpWithEmail = async ({
     fullName,
     email,
     password,
@@ -352,7 +661,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     email: string;
     password: string;
     dateOfBirth: string;
-  }) => {
+  }): Promise<{ confirmedImmediately: boolean }> => {
     const cleanName = fullName.trim();
     const cleanEmail = email.trim().toLowerCase();
 
@@ -360,7 +669,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       throw new Error('Full name is required.');
     }
     if (!isValidEmailAddress(cleanEmail)) {
-      throw new Error('Please enter a valid email address (must contain @ and .).');
+      throw new Error('Please enter a valid real email address (e.g. Gmail, Yahoo, iCloud).');
+    }
+    if (isBlockedSyntheticEmail(cleanEmail)) {
+      throw new Error(
+        'Please use a real email address (like Gmail, Yahoo, or iCloud). Fake @letchat.app emails are not allowed.'
+      );
     }
     if (password.length < 8) {
       throw new Error('Password must be at least 8 characters.');
@@ -376,11 +690,60 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       );
     }
 
-    const { error } = await supabase.auth.signInWithOtp({
+    const chosenUsername = await generateUniqueUsername(cleanName, cleanEmail);
+    const redirectUrl = AUTH_CALLBACK_URL;
+
+    // 1. Prefer server-side Resend Custom SMTP confirmation route when configured
+    try {
+      const serverRes = await fetch('/api/auth/signup-confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: cleanName,
+          email: cleanEmail,
+          password,
+          dateOfBirth,
+          username: chosenUsername,
+          redirectTo: redirectUrl,
+        }),
+      });
+      const serverBody = (await serverRes.json().catch(() => ({}))) as {
+        handledByServer?: boolean;
+        error?: string;
+      };
+      if (serverRes.ok && serverBody.handledByServer) {
+        setPendingConfirmationEmail(cleanEmail);
+        setPendingVerificationFlow('signup');
+        setConfirmationSentAt(Date.now());
+        return { confirmedImmediately: false };
+      }
+      if (!serverRes.ok) {
+        throw new Error(serverBody.error || 'Unable to create account.');
+      }
+    } catch (err) {
+      // Only fall back to direct Supabase client signUp if the server returned handledByServer=false or network error
+      if (
+        err instanceof Error &&
+        !err.message.includes('Failed to fetch') &&
+        !err.message.includes('NetworkError')
+      ) {
+        throw err;
+      }
+    }
+
+    // 2. Standard Supabase Auth Sign Up (sends 6-digit OTP when Confirm signup template uses {{ .Token }})
+    const { data, error } = await supabase.auth.signUp({
       email: cleanEmail,
+      password,
       options: {
-        shouldCreateUser: true,
-        emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+        emailRedirectTo: redirectUrl,
+        data: {
+          username: chosenUsername,
+          display_name: cleanName,
+          name: cleanName,
+          full_name: cleanName,
+          date_of_birth: dateOfBirth,
+        },
       },
     });
 
@@ -388,16 +751,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       throw new Error(formatRateLimitError(error.message));
     }
 
-    const now = Date.now();
-    pendingSignupMetaRef.current = {
+    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      throw new Error('An account with this email already exists. Please log in instead.');
+    }
+
+    if (!data.session || !isEmailConfirmedUser(data.user)) {
+      if (data.session) {
+        await supabase.auth.signOut();
+      }
+      setPendingConfirmationEmail(cleanEmail);
+      setPendingVerificationFlow('signup');
+      setConfirmationSentAt(Date.now());
+      return { confirmedImmediately: false };
+    }
+
+    setSession(data.session);
+    await loadOrSyncUserProfile(data.user, {
+      username: chosenUsername,
       fullName: cleanName,
-      email: cleanEmail,
-      password,
       dateOfBirth,
-    };
-    otpSentAtRef.current = now;
-    setOtpSentAt(now);
-    setPendingVerificationEmail(cleanEmail);
+    });
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({}, '', '/');
+      window.dispatchEvent(new CustomEvent('flow:land-on-chats'));
+    }
+    return { confirmedImmediately: true };
   };
 
   const signInWithEmail = async ({
@@ -406,7 +784,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }: {
     email: string;
     password: string;
-  }): Promise<Profile | null> => {
+  }): Promise<{ profile: Profile | null; needsEmailConfirmation: boolean }> => {
     const cleanEmail = email.trim().toLowerCase();
     if (!isValidEmailAddress(cleanEmail)) {
       throw new Error('Please enter a valid email address.');
@@ -429,109 +807,330 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     if (error) {
       const msg = error.message.toLowerCase();
+      if (msg.includes('email not confirmed') || error.code === 'email_not_confirmed') {
+        setPendingConfirmationEmail(cleanEmail);
+        setPendingVerificationFlow('signup');
+        setConfirmationSentAt(null);
+        await resendConfirmationEmail(cleanEmail, 'signup').catch(() => undefined);
+        return { profile: null, needsEmailConfirmation: true };
+      }
       if (msg.includes('invalid login credentials')) {
         throw new Error('Incorrect email or password.');
-      }
-      if (msg.includes('email not confirmed')) {
-        throw new Error('Please verify your email first before logging in.');
       }
       throw new Error(error.message);
     }
 
+    if (!isEmailConfirmedUser(data.user)) {
+      await supabase.auth.signOut();
+      setPendingConfirmationEmail(cleanEmail);
+      setPendingVerificationFlow('signup');
+      setConfirmationSentAt(null);
+      await resendConfirmationEmail(cleanEmail, 'signup').catch(() => undefined);
+      return { profile: null, needsEmailConfirmation: true };
+    }
+
     setIsPasswordRecovery(false);
-    return loadOrSyncUserProfile(data.user);
+    setPendingConfirmationEmail(null);
+    setPendingVerificationFlow(null);
+    setConfirmationSentAt(null);
+    const prof = await loadOrSyncUserProfile(data.user);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({}, '', '/');
+      window.dispatchEvent(new CustomEvent('flow:land-on-chats'));
+    }
+    return { profile: prof, needsEmailConfirmation: false };
   };
 
-  const verifyEmailOtp = async (email: string, code: string): Promise<Profile | null> => {
-    const cleanEmail = email.trim().toLowerCase();
-    const cleanToken = code.replace(/\D/g, '');
-    if (!cleanEmail) throw new Error('Email address is required.');
-    if (cleanToken.length !== 6) {
-      throw new Error('Wrong code, try again');
-    }
-
-    if (otpSentAtRef.current && Date.now() - otpSentAtRef.current > OTP_EXPIRY_MS) {
-      throw new Error('Code expired, tap Resend');
-    }
-
-    completingSignupRef.current = true;
-    try {
-      const authResult = await supabase.auth.verifyOtp({
-        email: cleanEmail,
-        token: cleanToken,
-        type: 'email',
-      });
-
-      if (authResult.error || !authResult.data.user) {
-        const errMsg = (authResult.error?.message || '').toLowerCase();
-        const isExpiredOnly =
-          (otpSentAtRef.current && Date.now() - otpSentAtRef.current > OTP_EXPIRY_MS) ||
-          (errMsg.includes('expired') && !errMsg.includes('invalid'));
-        throw new Error(isExpiredOnly ? 'Code expired, tap Resend' : 'Wrong code, try again');
-      }
-
-      let verifiedUser = authResult.data.user;
-      const stashedMeta = pendingSignupMetaRef.current;
-      let chosenUsername =
-        typeof verifiedUser.user_metadata?.username === 'string'
-          ? verifiedUser.user_metadata.username
-          : '';
-
-      if (stashedMeta) {
-        if (!chosenUsername || chosenUsername.length < 3) {
-          chosenUsername = await generateUniqueUsername(stashedMeta.fullName, cleanEmail);
-        }
-        const { data: updatedUserRes } = await supabase.auth.updateUser({
-          password: stashedMeta.password,
-          data: {
-            username: chosenUsername,
-            display_name: stashedMeta.fullName,
-            name: stashedMeta.fullName,
-            full_name: stashedMeta.fullName,
-            date_of_birth: stashedMeta.dateOfBirth,
-          },
-        });
-        if (updatedUserRes?.user) {
-          verifiedUser = updatedUserRes.user;
-        }
-      }
-
-      pendingSignupMetaRef.current = null;
-      otpSentAtRef.current = null;
-      setOtpSentAt(null);
-      setPendingVerificationEmail(null);
-      setSession(authResult.data.session ?? null);
-
-      return await loadOrSyncUserProfile(verifiedUser, {
-        username: chosenUsername || undefined,
-        fullName: stashedMeta?.fullName,
-        dateOfBirth: stashedMeta?.dateOfBirth,
-      });
-    } finally {
-      completingSignupRef.current = false;
-    }
-  };
-
-  const resendVerificationEmail = async (email: string) => {
+  const sendLoginVerificationCode = async (email: string) => {
     const cleanEmail = email.trim().toLowerCase();
     if (!isValidEmailAddress(cleanEmail)) {
-      throw new Error('Valid email address is required.');
+      throw new Error('Please enter a valid email address.');
+    }
+    if (isBlockedSyntheticEmail(cleanEmail)) {
+      throw new Error(
+        cleanEmail === 'brucebernard635@letchat.app'
+          ? 'Your account migrated to brucebernard635@gmail.com. Enter brucebernard635@gmail.com to get your 6-digit verification code.'
+          : 'Verification codes cannot be sent to @letchat.app addresses. Please enter your real email (e.g. Gmail, Yahoo, iCloud).'
+      );
+    }
+
+    try {
+      const serverRes = await fetch('/api/auth/send-login-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          redirectTo: AUTH_CALLBACK_URL,
+        }),
+      });
+      const serverBody = (await serverRes.json().catch(() => ({}))) as {
+        handledByServer?: boolean;
+        error?: string;
+      };
+      if (serverRes.ok && serverBody.handledByServer) {
+        setPendingConfirmationEmail(cleanEmail);
+        setPendingVerificationFlow('login');
+        setConfirmationSentAt(Date.now());
+        return;
+      }
+      if (!serverRes.ok) {
+        throw new Error(serverBody.error || 'Unable to send 6-digit verification code.');
+      }
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        !err.message.includes('Failed to fetch') &&
+        !err.message.includes('NetworkError')
+      ) {
+        throw err;
+      }
     }
 
     const { error } = await supabase.auth.signInWithOtp({
       email: cleanEmail,
       options: {
-        shouldCreateUser: true,
-        emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+        shouldCreateUser: false,
+      },
+    });
+    if (error) {
+      if (/signups not allowed for otp/i.test(error.message)) {
+        throw new Error(
+          'No confirmed LetChat account found for this email yet. Check the email or sign up first.'
+        );
+      }
+      throw new Error(formatRateLimitError(error.message));
+    }
+
+    setPendingConfirmationEmail(cleanEmail);
+    setPendingVerificationFlow('login');
+    setConfirmationSentAt(Date.now());
+  };
+
+  const resendConfirmationEmail = async (
+    email: string,
+    flowOverride?: 'signup' | 'login'
+  ): Promise<{ alreadyConfirmed?: boolean }> => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!isValidEmailAddress(cleanEmail)) {
+      throw new Error('Valid email address is required.');
+    }
+
+    const activeFlow = flowOverride || pendingVerificationFlow || 'signup';
+    if (activeFlow === 'login') {
+      await sendLoginVerificationCode(cleanEmail);
+      return {};
+    }
+
+    const redirectUrl = AUTH_CALLBACK_URL;
+
+    try {
+      const serverRes = await fetch('/api/auth/resend-confirmation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          redirectTo: redirectUrl,
+        }),
+      });
+      const serverBody = (await serverRes.json().catch(() => ({}))) as {
+        handledByServer?: boolean;
+        alreadyConfirmed?: boolean;
+        error?: string;
+      };
+      if (serverRes.ok && serverBody.handledByServer) {
+        if (serverBody.alreadyConfirmed) {
+          return { alreadyConfirmed: true };
+        }
+        setConfirmationSentAt(Date.now());
+        return {};
+      }
+      if (!serverRes.ok) {
+        throw new Error(serverBody.error || 'Failed to resend 6-digit verification code.');
+      }
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        !err.message.includes('Failed to fetch') &&
+        !err.message.includes('NetworkError')
+      ) {
+        throw err;
+      }
+    }
+
+    const { error } = await supabase.auth.resend({
+      type: 'signup',
+      email: cleanEmail,
+      options: {
+        emailRedirectTo: redirectUrl,
       },
     });
     if (error) {
       throw new Error(formatRateLimitError(error.message));
     }
 
-    const now = Date.now();
-    otpSentAtRef.current = now;
-    setOtpSentAt(now);
+    setConfirmationSentAt(Date.now());
+    return {};
+  };
+
+  const sendMagicLink = async (email: string) => {
+    await sendLoginVerificationCode(email);
+  };
+
+  const verifyEmailOtpCode = async ({
+    email,
+    code,
+    flow,
+  }: {
+    email: string;
+    code: string;
+    flow?: 'signup' | 'login';
+  }): Promise<void> => {
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = code.replace(/\D/g, '');
+    if (!isValidEmailAddress(cleanEmail)) {
+      throw new Error('Valid email address is required.');
+    }
+    if (!/^\d{6}$/.test(cleanCode)) {
+      throw new Error('Enter the 6-digit verification code sent to your email.');
+    }
+
+    const activeFlow = flow || pendingVerificationFlow || 'signup';
+    const candidateTypes: Array<'signup' | 'email' | 'magiclink'> =
+      activeFlow === 'login' ? ['email', 'magiclink'] : ['signup', 'email', 'magiclink'];
+
+    let verifiedSession: Session | null = null;
+    let verifiedUser: User | null = null;
+    let lastErrorMessage = '';
+
+    for (const otpType of candidateTypes) {
+      const { data, error } = await supabase.auth.verifyOtp({
+        email: cleanEmail,
+        token: cleanCode,
+        type: otpType,
+      });
+      if (!error && data?.user) {
+        verifiedUser = data.user;
+        verifiedSession = data.session || (await supabase.auth.getSession()).data.session;
+        break;
+      }
+      if (error?.message) {
+        lastErrorMessage = error.message;
+      }
+    }
+
+    if (!verifiedUser || !verifiedSession) {
+      throw new Error(
+        lastErrorMessage ||
+          'Invalid or expired 6-digit verification code. Tap Resend Code and try the newest code.'
+      );
+    }
+
+    setIsPasswordRecovery(false);
+    setPendingConfirmationEmail(null);
+    setPendingVerificationFlow(null);
+    setConfirmationSentAt(null);
+    setSession(verifiedSession);
+    await loadOrSyncUserProfile(verifiedUser);
+
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({}, '', '/');
+      window.dispatchEvent(new CustomEvent('flow:land-on-chats'));
+    }
+  };
+
+  const changeAccountEmail = async (
+    newEmail: string
+  ): Promise<{ migratedDirectly: boolean; pendingEmail: string }> => {
+    const cleanEmail = newEmail.trim().toLowerCase();
+    if (!isValidEmailAddress(cleanEmail)) {
+      throw new Error('Please enter a valid real email address.');
+    }
+    if (isBlockedSyntheticEmail(cleanEmail)) {
+      throw new Error(
+        'Please enter a real email address (Gmail, Yahoo, iCloud, etc.). Fake @letchat.app addresses are not allowed.'
+      );
+    }
+    const { data: sessionData } = await supabase.auth.getSession();
+    const activeSession = sessionData.session || session;
+    if (!activeSession?.access_token || !activeSession.user) {
+      throw new Error('You must be signed in to change your email.');
+    }
+    if (activeSession.user.email?.toLowerCase() === cleanEmail) {
+      throw new Error('That is already your current email address.');
+    }
+
+    try {
+      const res = await fetch('/api/account/change-email', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${activeSession.access_token}`,
+        },
+        body: JSON.stringify({
+          newEmail: cleanEmail,
+          redirectTo: AUTH_CALLBACK_URL,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        handledByServer?: boolean;
+        migratedDirectly?: boolean;
+        error?: string;
+      };
+      if (res.ok && body.handledByServer) {
+        if (body.migratedDirectly) {
+          await supabase.auth.refreshSession().catch(() => undefined);
+          const refreshed = await supabase.auth.getSession();
+          if (refreshed.data.session?.user) {
+            setSession(refreshed.data.session);
+            await loadOrSyncUserProfile(refreshed.data.session.user);
+          }
+          return { migratedDirectly: true, pendingEmail: cleanEmail };
+        }
+        return { migratedDirectly: false, pendingEmail: cleanEmail };
+      }
+      if (!res.ok) {
+        throw new Error(body.error || 'Unable to update email address.');
+      }
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        !err.message.includes('Failed to fetch') &&
+        !err.message.includes('NetworkError')
+      ) {
+        throw err;
+      }
+    }
+
+    const { error } = await supabase.auth.updateUser(
+      { email: cleanEmail },
+      { emailRedirectTo: AUTH_CALLBACK_URL }
+    );
+    if (error) {
+      throw new Error(formatRateLimitError(error.message));
+    }
+    return { migratedDirectly: false, pendingEmail: cleanEmail };
+  };
+
+  const resendVerificationForCurrentUser = async (emailOverride?: string) => {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const activeSession = sessionData.session || session;
+    const targetEmail = (
+      emailOverride ||
+      activeSession?.user?.new_email ||
+      activeSession?.user?.email ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+
+    if (!isValidEmailAddress(targetEmail) || isBlockedSyntheticEmail(targetEmail)) {
+      throw new Error('Enter a real email address first before sending a verification link.');
+    }
+
+    const res = await resendConfirmationEmail(targetEmail);
+    if (res.alreadyConfirmed) {
+      await sendMagicLink(targetEmail);
+    }
   };
 
   const sendPasswordReset = async (email: string) => {
@@ -540,7 +1139,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       throw new Error('Please enter a valid email address.');
     }
     const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
-      redirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+      redirectTo: AUTH_CALLBACK_URL,
     });
     if (error) {
       throw new Error(formatRateLimitError(error.message));
@@ -582,6 +1181,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
       throw new Error('Username must be 3-24 characters (letters, numbers, underscore only).');
     }
+    if (cleanUsername === 'letchat' || cleanUsername === 'letchat_seed' || cleanUsername === 'letchat_official') {
+      throw new Error('That username is reserved. Please choose your own @username.');
+    }
 
     const { data: existingUsername } = await supabase
       .from('profiles')
@@ -604,52 +1206,67 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     const owner = isOwnerUser(session.user);
+    const authRealEmail =
+      session.user.email && !isBlockedSyntheticEmail(session.user.email)
+        ? session.user.email.trim().toLowerCase()
+        : '';
     const payload: Record<string, unknown> = {
       id: session.user.id,
       username: cleanUsername,
       display_name: cleanName,
       name: cleanName,
       full_name: cleanName,
+      email: authRealEmail,
       bio: about?.trim() || '',
       about: about?.trim() || '',
       avatar_url: avatarUrl,
-      role: profile?.role || 'user',
-      is_verified: owner || cleanUsername === 'brucebernard635',
+      role: owner ? 'admin' : profile?.role || 'user',
+      is_verified: owner || cleanUsername === 'brucebernard635' || Boolean(profile?.is_verified),
     };
 
-    const { data: upserted, error } = await supabase
+    let { data: upserted, error } = await supabase
       .from('profiles')
       .upsert(payload, { onConflict: 'id' })
       .select('*')
       .single();
+
+    if (error && error.message?.toLowerCase().includes('email')) {
+      const { email: _ignoredEmail, ...withoutEmail } = payload;
+      const retry = await supabase
+        .from('profiles')
+        .upsert(withoutEmail, { onConflict: 'id' })
+        .select('*')
+        .single();
+      upserted = retry.data;
+      error = retry.error;
+    }
 
     if (error || !upserted) {
       throw new Error(error?.message || 'Could not save profile.');
     }
 
     const normalized = normalizeProfileRow(upserted as Record<string, unknown>, owner);
+    setCachedProfile(normalized);
     setProfile(normalized);
     setNeedsProfileSetup(false);
     return normalized;
   };
 
-  const clearPendingVerification = () => {
-    pendingSignupMetaRef.current = null;
-    otpSentAtRef.current = null;
-    setOtpSentAt(null);
-    setPendingVerificationEmail(null);
+  const clearPendingConfirmation = () => {
+    setConfirmationSentAt(null);
+    setPendingConfirmationEmail(null);
+    setPendingVerificationFlow(null);
   };
 
   const signOut = async () => {
     await supabase.auth.signOut();
-    pendingSignupMetaRef.current = null;
-    otpSentAtRef.current = null;
-    setOtpSentAt(null);
+    setConfirmationSentAt(null);
     setSession(null);
     setProfile(null);
     setNeedsProfileSetup(false);
     setIsPasswordRecovery(false);
-    setPendingVerificationEmail(null);
+    setPendingConfirmationEmail(null);
+    setPendingVerificationFlow(null);
   };
 
   const deleteAccount = async () => {
@@ -670,8 +1287,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await signOut();
   };
 
+  const setPasswordRecoveryMode = (active: boolean) => {
+    setIsPasswordRecovery(active);
+  };
+
   const refreshProfile = async () => {
     if (session?.user) return loadOrSyncUserProfile(session.user);
+    const { data } = await supabase.auth.getSession();
+    if (data.session?.user) {
+      setSession(data.session);
+      setPendingConfirmationEmail(null);
+      setPendingVerificationFlow(null);
+      setConfirmationSentAt(null);
+      return loadOrSyncUserProfile(data.session.user);
+    }
     return null;
   };
 
@@ -683,18 +1312,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         loading,
         needsProfileSetup,
         isPasswordRecovery,
-        pendingVerificationEmail,
-        otpSentAt,
+        pendingConfirmationEmail,
+        pendingVerificationFlow,
+        confirmationSentAt,
         missingTables,
         checkSchema,
-        sendSignupVerificationCode,
+        signUpWithEmail,
         signInWithEmail,
-        verifyEmailOtp,
-        resendVerificationEmail,
+        sendLoginVerificationCode,
+        sendMagicLink,
+        verifyEmailOtpCode,
+        changeAccountEmail,
+        resendVerificationForCurrentUser,
+        resendConfirmationEmail,
         sendPasswordReset,
         updateRecoveryPassword,
         completeProfileSetup,
-        clearPendingVerification,
+        clearPendingConfirmation,
+        setPasswordRecoveryMode,
         signOut,
         deleteAccount,
         refreshProfile,

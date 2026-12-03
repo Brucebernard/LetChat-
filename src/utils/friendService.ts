@@ -1,6 +1,10 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 import { FriendRecord, Profile } from '../types';
-import { setCachedProfile, setCachedProfiles } from './appCache';
+import {
+  isSeedPlaceholderProfile,
+  setCachedProfile,
+  setCachedProfiles,
+} from './appCache';
 
 export type RelationshipStatus =
   | 'accepted'
@@ -22,19 +26,22 @@ export function normalizeProfileRecord(raw: Record<string, unknown>): Profile {
     display_name: displayName,
     name: String(raw.name || '').trim() || displayName,
     full_name: String(raw.full_name || '').trim() || displayName,
+    email: typeof raw.email === 'string' ? raw.email : undefined,
     bio: String(raw.bio || about),
     about,
     date_of_birth: typeof raw.date_of_birth === 'string' ? raw.date_of_birth : null,
     avatar_url: String(raw.avatar_url || ''),
     status_text: typeof raw.status_text === 'string' ? raw.status_text : undefined,
     role: String(raw.role || 'user'),
-    is_verified: isOwnerHandle,
+    is_verified: Boolean(raw.is_verified) || isOwnerHandle,
     is_banned: Boolean(raw.is_banned),
     is_muted: Boolean(raw.is_muted),
     last_seen: typeof raw.last_seen === 'string' ? raw.last_seen : undefined,
     created_at: typeof raw.created_at === 'string' ? raw.created_at : undefined,
   };
-  setCachedProfile(normalized);
+  if (!isSeedPlaceholderProfile(normalized)) {
+    setCachedProfile(normalized);
+  }
   return normalized;
 }
 
@@ -65,10 +72,14 @@ export async function searchRealProfiles(
       .neq('id', myId)
       .or(`username.ilike.%${safePattern}%,name.ilike.%${safePattern}%`)
       .limit(20);
-    return ((fallback.data || []) as Record<string, unknown>[]).map(normalizeProfileRecord);
+    return ((fallback.data || []) as Record<string, unknown>[])
+      .map(normalizeProfileRecord)
+      .filter((p) => !isSeedPlaceholderProfile(p));
   }
 
-  return ((data || []) as Record<string, unknown>[]).map(normalizeProfileRecord);
+  return ((data || []) as Record<string, unknown>[])
+    .map(normalizeProfileRecord)
+    .filter((p) => !isSeedPlaceholderProfile(p));
 }
 
 export async function loadFriendshipsAndRequests(

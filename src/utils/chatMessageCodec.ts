@@ -358,7 +358,7 @@ export async function fetchConversationMessages(
   if (canTryV2) {
     let query = supabase
       .from('messages')
-      .select('*, sender:profiles!messages_sender_id_fkey(id, username, name, avatar_url)');
+      .select('*, sender:profiles!messages_sender_id_fkey(id, username, display_name, full_name, name, avatar_url, is_verified)');
     query = dmOrFilter ? query.or(dmOrFilter) : query.eq('chat_id', chatId);
     const joined = await query.order('created_at', { ascending: true });
 

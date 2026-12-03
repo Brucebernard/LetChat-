@@ -1242,14 +1242,14 @@ export function CreateMomentModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#0A0A0A] flex flex-col text-white">
-      <div className="h-14 px-4 border-b border-white/10 flex items-center justify-between bg-[#0A0A0A]/95 shrink-0">
+    <div className="fixed inset-0 z-50 liquid-glass-backdrop-dark flex flex-col text-white">
+      <div className="letchat-glass-capsule mx-3 mt-2 mb-1 h-12 px-4 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <h3 className="font-extrabold text-base truncate">
             {initialDraft ? 'Edit Draft Chronicle' : 'Create Chronicle'}
           </h3>
           {autoSaveStatus !== 'idle' && (
-            <span className="text-[11px] font-semibold text-[#00E5FF] whitespace-nowrap shrink-0">
+            <span className="text-[11px] font-semibold text-emerald-400 whitespace-nowrap shrink-0">
               {autoSaveStatus === 'saving' ? 'Saving draft...' : 'Draft auto-saved'}
             </span>
           )}
@@ -1263,10 +1263,10 @@ export function CreateMomentModal({
             }
             onClose();
           }}
-          className="min-w-[44px] min-h-[44px] rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+          className="w-9 h-9 rounded-full liquid-glass-control flex items-center justify-center shrink-0 hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
           aria-label="Close Create Chronicle"
         >
-          <X size={18} />
+          <X size={17} />
         </button>
       </div>
 
@@ -1297,6 +1297,39 @@ export function CreateMomentModal({
               </button>
             </div>
           )}
+          {/* Upload 9 Photos & Video Bar inside Post Page */}
+          {!previewUrl && (
+            <section
+              aria-label="Upload 9 photos and video bar"
+              className="liquid-glass-card overflow-hidden p-3 sm:p-4 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('upload');
+                    imageInputRef.current?.click();
+                  }}
+                  className="flex-1 min-w-[140px] min-h-[46px] px-3.5 rounded-2xl bg-white/[0.06] hover:bg-white/[0.11] border border-white/15 text-left text-xs font-semibold text-white liquid-glass-title flex items-center justify-center gap-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                >
+                  <ImageIcon size={17} className="text-emerald-400 shrink-0" />
+                  <span>Share Photos (up to 9)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('upload');
+                    videoInputRef.current?.click();
+                  }}
+                  className="flex-1 min-w-[140px] min-h-[46px] px-3.5 rounded-2xl bg-gradient-to-b from-emerald-500/25 to-emerald-800/35 hover:from-emerald-500/35 hover:to-emerald-800/45 border border-emerald-400/40 text-xs font-bold text-white flex items-center justify-center gap-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                >
+                  <Video size={17} className="text-emerald-400 shrink-0" />
+                  <span>Upload Video</span>
+                </button>
+              </div>
+            </section>
+          )}
+
           {/* Mode Switcher */}
           {!previewUrl && (
             <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-white/[0.05] border border-white/10">
@@ -1317,7 +1350,7 @@ export function CreateMomentModal({
                 onClick={() => setMode('upload')}
                 className={`py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
                   mode === 'upload'
-                    ? 'bg-gradient-to-r from-[#7C3AED] to-[#00E5FF] text-white'
+                    ? 'bg-gradient-to-r from-[#34D399] via-[#10B981] to-[#059669] text-white'
                     : 'text-zinc-300'
                 }`}
               >
@@ -1826,34 +1859,14 @@ export function CreateMomentModal({
               </div>
             </div>
           ) : (
-            <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => videoInputRef.current?.click()}
-                  className="min-h-[48px] px-3 py-3 rounded-2xl bg-[#7C3AED]/20 hover:bg-[#7C3AED]/30 border border-[#7C3AED]/45 text-white font-bold text-xs flex items-center justify-center gap-2 transition"
-                >
-                  <Video size={17} className="text-[#00E5FF]" />
-                  <span>Choose Video</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => imageInputRef.current?.click()}
-                  className="min-h-[48px] px-3 py-3 rounded-2xl bg-[#F59E0B]/20 hover:bg-[#F59E0B]/30 border border-[#F59E0B]/45 text-white font-bold text-xs flex items-center justify-center gap-2 transition"
-                >
-                  <ImageIcon size={17} className="text-[#FDE047]" />
-                  <span>Choose Pictures (up to 9)</span>
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="w-full py-8 rounded-3xl border-2 border-dashed border-white/15 hover:border-[#00E5FF]/60 bg-[#121218] flex flex-col items-center justify-center gap-2 transition"
-              >
-                <p className="font-bold text-sm">Or tap here to browse photos &amp; videos</p>
-                <p className="text-xs text-zinc-400">Up to 9 Pictures or Original Videos (up to 15 min)</p>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="liquid-glass-card w-full py-8 px-4 flex flex-col items-center justify-center gap-2 text-center hover:border-emerald-400/50 transition"
+            >
+              <p className="font-bold text-sm text-white">Or tap here to browse photos &amp; videos</p>
+              <p className="text-xs text-zinc-400">Up to 9 Pictures or Original Videos (up to 15 min)</p>
+            </button>
           )}
           <input
             ref={fileInputRef}
